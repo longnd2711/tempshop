@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
+  buildCategorySidebarTree,
   calculateCartSummary,
   clampCartQuantity,
   clampOrderQuantity,
@@ -2740,6 +2741,91 @@ test('customer merge preview, debt maps, cashbook summary, voucher codes, and ro
   assert.equal(mappedVoucher.amount, 250000);
   assert.equal(mappedVoucher.customerId, 'c1');
 });
+
+test('buildCategorySidebarTree builds hierarchical parent/child counts and falls back cleanly', () => {
+  const sampleTree = [
+    {
+      id: 'cat-vpp',
+      name: 'Văn phòng phẩm',
+      slug: 'van-phong-pham',
+      parentId: null,
+      sortOrder: 1,
+      isActive: true,
+    },
+    {
+      id: 'cat-but',
+      name: 'Bút viết',
+      slug: 'but-viet',
+      parentId: 'cat-vpp',
+      sortOrder: 1,
+      isActive: true,
+    },
+    {
+      id: 'cat-vo',
+      name: 'Vở học sinh',
+      slug: 'vo-hoc-sinh',
+      parentId: null,
+      sortOrder: 2,
+      isActive: true,
+    },
+  ];
+  const sampleProducts = [
+    {
+      id: 'p1',
+      sku: 'B1',
+      name: 'Bút bi TL',
+      category: 'Bút viết',
+      categoryId: 'cat-but',
+      categoryLabel: 'Bút viết',
+      price: 5000,
+      unit: 'Cây',
+      stock: 10,
+      popularRank: 1,
+      variants: ['Xanh'],
+      image: '',
+      description: '',
+    },
+    {
+      id: 'p2',
+      sku: 'V1',
+      name: 'Vở 48 trang',
+      category: 'Vở học sinh',
+      categoryId: 'cat-vo',
+      categoryLabel: 'Vở học sinh',
+      price: 8000,
+      unit: 'Quyển',
+      stock: 20,
+      popularRank: 2,
+      variants: ['Tiêu chuẩn'],
+      image: '',
+      description: '',
+    },
+  ];
+
+  const treeGroups = buildCategorySidebarTree(
+    sampleProducts,
+    ['Văn phòng phẩm', 'Vở học sinh'],
+    sampleTree,
+  );
+  assert.equal(treeGroups.length, 2);
+  assert.equal(treeGroups[0].name, 'Văn phòng phẩm');
+  assert.equal(treeGroups[0].count, 1);
+  assert.equal(treeGroups[0].children.length, 1);
+  assert.equal(treeGroups[0].children[0].name, 'Bút viết');
+  assert.equal(treeGroups[0].children[0].count, 1);
+  assert.equal(treeGroups[1].name, 'Vở học sinh');
+  assert.equal(treeGroups[1].count, 1);
+
+  const flatGroups = buildCategorySidebarTree(
+    sampleProducts,
+    ['Bút viết', 'Vở học sinh'],
+    [],
+  );
+  assert.equal(flatGroups.length, 2);
+  assert.equal(flatGroups[0].count, 1);
+  assert.equal(flatGroups[0].children.length, 0);
+});
+
 
 
 

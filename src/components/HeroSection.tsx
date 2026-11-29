@@ -8,8 +8,8 @@ interface HeroSectionProps {
 
 export function HeroSection({ onExploreCatalog }: HeroSectionProps) {
   return (
-    <section id="hero" className="bg-white border-b border-slate-200">
-      <div className="max-w-[1200px] mx-auto px-4 sm:px-6 pt-6 pb-8 sm:pt-10 sm:pb-10 lg:pt-14 lg:pb-12">
+    <section id="hero" className="hidden md:block bg-white border-b border-slate-200">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 pt-6 pb-8 sm:pt-10 sm:pb-10 lg:pt-14 lg:pb-12">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 lg:gap-10 items-stretch">
           <div className="lg:col-span-6 flex flex-col justify-between py-1">
             <div>

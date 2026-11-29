@@ -13,7 +13,7 @@ export function StoreInfoSection({
 }: StoreInfoSectionProps) {
   return (
     <section id="store-info" className="scroll-mt-20 py-12 lg:py-16">
-      <div className="max-w-[1200px] mx-auto px-4 sm:px-6">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           <div className="lg:col-span-7">
             <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">

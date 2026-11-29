@@ -483,3 +483,100 @@ export function clearSavedGuestCheckout(
     // Ignore storage errors
   }
 }
+
+export interface CategorySidebarChild {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface CategorySidebarGroup {
+  id: string;
+  name: string;
+  count: number;
+  children: CategorySidebarChild[];
+}
+
+function countMatchingProductsForCategory(
+  products: Product[],
+  categoryName: string,
+  categoryTree: CategoryNode[],
+): number {
+  const normalizedTarget = normalizeCategoryKey(categoryName);
+  const descendants =
+    categoryTree.length > 0
+      ? buildCategoryDescendantSet(categoryTree, categoryName)
+      : null;
+
+  let count = 0;
+  for (const product of products) {
+    const normProdCat = normalizeCategoryKey(
+      product.category || product.categoryLabel || '',
+    );
+    const matchesTree =
+      descendants !== null &&
+      ((product.categoryId && descendants.ids.has(product.categoryId)) ||
+        descendants.keys.has(normProdCat));
+    const matchesName =
+      normProdCat === normalizedTarget ||
+      (normProdCat.length > 0 &&
+        (normalizedTarget.includes(normProdCat) ||
+          normProdCat.includes(normalizedTarget)));
+    if (matchesTree || matchesName) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function buildCategorySidebarTree(
+  products: Product[],
+  categories: string[],
+  categoryTree: CategoryNode[] = [],
+): CategorySidebarGroup[] {
+  const activeNodes = categoryTree.filter((node) => node.isActive);
+  const topNodes = activeNodes
+    .filter((node) => !node.parentId)
+    .sort(
+      (a, b) =>
+        a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'vi'),
+    );
+
+  if (topNodes.length > 0) {
+    return topNodes.map((parent) => {
+      const childNodes = activeNodes
+        .filter((node) => node.parentId === parent.id)
+        .sort(
+          (a, b) =>
+            a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'vi'),
+        );
+
+      return {
+        id: parent.id,
+        name: parent.name,
+        count: countMatchingProductsForCategory(
+          products,
+          parent.name,
+          categoryTree,
+        ),
+        children: childNodes.map((child) => ({
+          id: child.id,
+          name: child.name,
+          count: countMatchingProductsForCategory(
+            products,
+            child.name,
+            categoryTree,
+          ),
+        })),
+      };
+    });
+  }
+
+  return categories.map((catName) => ({
+    id: catName,
+    name: catName,
+    count: countMatchingProductsForCategory(products, catName, []),
+    children: [],
+  }));
+}
+

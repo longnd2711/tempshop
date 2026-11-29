@@ -13,7 +13,7 @@ export function Footer({
 }: FooterProps) {
   return (
     <footer className="bg-white border-t border-slate-200 pt-8 pb-24 md:pb-8">
-      <div className="max-w-[1200px] mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs sm:text-sm text-slate-500">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs sm:text-sm text-slate-500">
         <div>
           <p className="font-display font-semibold text-slate-900">
             Shop VPP Hương Long

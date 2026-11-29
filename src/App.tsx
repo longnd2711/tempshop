@@ -912,6 +912,7 @@ export default function App() {
 
             <CatalogSection
               products={filteredProducts}
+              allProducts={catalogProducts}
               allProductsCount={catalogProducts.length}
               categories={availableCategories}
               categoryTree={categoryTree}
