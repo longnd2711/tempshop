@@ -67,6 +67,9 @@ export interface CartItem {
   variant: string;
   unitPrice: number;
   quantity: number;
+  conversionFactor?: number;
+  discountPercent?: number;
+  discountAmount?: number;
   image: string;
 }
 
@@ -118,6 +121,9 @@ export interface OrderRecord {
   deliveredAt?: string | null;
   paidAt?: string | null;
   syncedToSupabase?: boolean;
+  orderType?: 'retail' | 'wholesale';
+  priceTierId?: string | null;
+  priceTierName?: string;
 }
 
 export interface PosDraftTab {
@@ -147,11 +153,13 @@ export type UserRole = 'staff' | 'manager' | 'admin';
 
 export type AdminTab =
   | 'orders'
+  | 'wholesale'
   | 'customers'
   | 'products'
   | 'purchases'
   | 'cashbook'
-  | 'users';
+  | 'users'
+  | 'bulk';
 
 export interface AdminUser {
   id: string;
@@ -231,11 +239,67 @@ export interface CustomerRecord {
   bankName?: string | null;
   email?: string | null;
   creditLimit?: number | null;
+  defaultPriceTierId?: string | null;
   notes: string;
   totalOrders: number;
   totalSpent: number;
   lastOrderAt: string;
   lastOrderAtIso?: string;
+}
+
+export interface PriceTierRecord {
+  id: string;
+  code: string;
+  name: string;
+  discountPercent: number;
+  sortOrder: number;
+  isDefault: boolean;
+  isActive: boolean;
+  notes: string;
+}
+
+export interface ProductTierPriceRecord {
+  id?: string;
+  productId: string;
+  priceTierId: string;
+  price: number;
+}
+
+export interface WholesaleOrderItemDraft {
+  id: string;
+  productId: string;
+  sku: string;
+  name: string;
+  categoryLabel: string;
+  unitLabel: string;
+  conversionFactor: number;
+  variant: string;
+  unitPrice: number;
+  discountPercent: number;
+  discountAmount: number;
+  quantity: number;
+  costPrice: number;
+  image: string;
+}
+
+export interface WholesaleDraftTab {
+  id: string;
+  label: string;
+  orderCode: string;
+  customerId?: string | null;
+  customerName: string;
+  phone: string;
+  address: string;
+  note: string;
+  priceTierId: string;
+  deliveryMethod: DeliveryMethod;
+  paymentMethod: PaymentMethod;
+  items: WholesaleOrderItemDraft[];
+  discountPercent: number;
+  discountAmount: number;
+  extraFees: ExtraFeeItem[];
+  paidAmount: number | null;
+  createdAtIso: string;
 }
 
 export interface SupplierRecord {

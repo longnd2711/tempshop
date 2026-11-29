@@ -90,7 +90,23 @@ export function normalizeOrderRecord(raw: Partial<OrderRecord>): OrderRecord {
     note: raw.note ?? '',
     deliveryMethod: raw.deliveryMethod === 'pickup' ? 'pickup' : 'delivery',
     paymentMethod: raw.paymentMethod === 'cod' ? 'cod' : 'transfer',
-    items: Array.isArray(raw.items) ? raw.items : [],
+    items: Array.isArray(raw.items)
+      ? raw.items.map((item) => ({
+          ...item,
+          conversionFactor:
+            item.conversionFactor !== undefined
+              ? Math.max(0.01, Number(item.conversionFactor) || 1)
+              : undefined,
+          discountPercent:
+            item.discountPercent !== undefined
+              ? Math.max(0, Number(item.discountPercent) || 0)
+              : undefined,
+          discountAmount:
+            item.discountAmount !== undefined
+              ? Math.max(0, Number(item.discountAmount) || 0)
+              : undefined,
+        }))
+      : [],
     subtotal: Number(raw.subtotal ?? 0),
     discountAmount: Number(raw.discountAmount ?? 0),
     shippingFee: Number(raw.shippingFee ?? 0),
@@ -106,6 +122,15 @@ export function normalizeOrderRecord(raw: Partial<OrderRecord>): OrderRecord {
     deliveredAt: raw.deliveredAt ?? null,
     paidAt: raw.paidAt ?? null,
     syncedToSupabase: raw.syncedToSupabase,
+    orderType: raw.orderType === 'wholesale' ? 'wholesale' : 'retail',
+    priceTierId:
+      typeof raw.priceTierId === 'string' && raw.priceTierId
+        ? raw.priceTierId
+        : null,
+    priceTierName:
+      typeof raw.priceTierName === 'string' && raw.priceTierName
+        ? raw.priceTierName
+        : undefined,
   };
 }
 
@@ -134,6 +159,36 @@ export function saveStoredOrders(
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function removeOrdersFromList(
+  orders: OrderRecord[],
+  orderIds: string[],
+  orderCodes: string[],
+): OrderRecord[] {
+  const idSet = new Set(orderIds.map((v) => v.trim()).filter(Boolean));
+  const codeSet = new Set(
+    orderCodes.map((v) => v.trim().toUpperCase()).filter(Boolean),
+  );
+  if (idSet.size === 0 && codeSet.size === 0) return orders;
+  return orders.filter((order) => {
+    const idMatch = order.id ? idSet.has(order.id.trim()) : false;
+    const codeMatch = order.orderCode
+      ? codeSet.has(order.orderCode.trim().toUpperCase())
+      : false;
+    return !idMatch && !codeMatch;
+  });
+}
+
+export function removeOrdersFromStoredCache(
+  orderIds: string[],
+  orderCodes: string[],
+  storage: StorageLike | null = getDefaultStorage(),
+): OrderRecord[] {
+  const existing = loadStoredOrders(storage);
+  const next = removeOrdersFromList(existing, orderIds, orderCodes);
+  saveStoredOrders(next, storage);
+  return next;
 }
 
 export function mergeOrders(
@@ -187,6 +242,9 @@ export function mapSupabaseOrderRow(
       variant: String(item.variant ?? 'Tiêu chuẩn'),
       unitPrice: Number(item.unit_price ?? 0),
       quantity: Number(item.quantity ?? 1),
+      conversionFactor: Math.max(0.01, Number(item.conversion_factor ?? 1) || 1),
+      discountPercent: Math.max(0, Number(item.discount_percent ?? 0) || 0),
+      discountAmount: Math.max(0, Number(item.discount_amount ?? 0) || 0),
       image: typeof item.image_url === 'string' ? item.image_url : '',
     }));
 
@@ -246,6 +304,15 @@ export function mapSupabaseOrderRow(
       typeof row.delivered_at === 'string' ? row.delivered_at : null,
     paidAt: typeof row.paid_at === 'string' ? row.paid_at : null,
     syncedToSupabase: true,
+    orderType: row.order_type === 'wholesale' ? 'wholesale' : 'retail',
+    priceTierId:
+      typeof row.price_tier_id === 'string' && row.price_tier_id
+        ? row.price_tier_id
+        : null,
+    priceTierName:
+      typeof row.price_tier_name === 'string' && row.price_tier_name
+        ? row.price_tier_name
+        : undefined,
   };
 }
 
@@ -463,6 +530,9 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
       unit: item.unit,
       unit_price: item.unitPrice,
       quantity: item.quantity,
+      conversion_factor: Math.max(0.01, Number(item.conversionFactor ?? 1) || 1),
+      discount_percent: Math.max(0, Number(item.discountPercent ?? 0) || 0),
+      discount_amount: Math.max(0, Number(item.discountAmount ?? 0) || 0),
       line_total: item.unitPrice * item.quantity,
       image_url: item.image || null,
     }));
@@ -774,6 +844,9 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
       unit: item.unit,
       unit_price: item.unitPrice,
       quantity: item.quantity,
+      conversion_factor: Math.max(0.01, Number(item.conversionFactor ?? 1) || 1),
+      discount_percent: Math.max(0, Number(item.discountPercent ?? 0) || 0),
+      discount_amount: Math.max(0, Number(item.discountAmount ?? 0) || 0),
       line_total: item.unitPrice * item.quantity,
       image_url: item.image || null,
     }));

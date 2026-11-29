@@ -9,6 +9,8 @@
 Mỗi lần nâng cấp cấu trúc database, hệ thống sẽ thêm 1 file đánh số tăng dần:
 - `db_creat/upgrade_schema_01.sql`: Nâng cấp nền tảng (3 vai trò `staff`/`manager`/`admin`, `user_profiles`, `discount_amount` cho đơn hàng, module nhập hàng `purchase_orders`, Storage `product-images`).
 - `db_creat/upgrade_schema_02.sql`: Thêm cột `variants` cho `products` và cập nhật view `public_products` (thêm `variants`, ẩn `stock_quantity` với khách chưa đăng nhập).
-- Các phiên bản sau tiếp tục đánh số `upgrade_schema_03.sql`, `upgrade_schema_04.sql`, ...
+- `db_creat/upgrade_schema_03.sql` – `upgrade_schema_06.sql`: Mở rộng POS nhiều đơn, trạng thái giao hàng/thanh toán, phụ phí, Sổ quỹ Thu/Chi & Công nợ, xóa/gộp khách hàng.
+- `db_creat/upgrade_schema_07.sql`: Bổ sung RPC quản lý hàng loạt dành riêng cho `admin` (`admin_bulk_delete_orders`, `admin_bulk_delete_purchase_orders`) hỗ trợ tùy chọn điều chỉnh tồn kho.
+- `db_creat/upgrade_schema_08.sql`: Bổ sung hệ thống nhiều bảng giá bán buôn (`price_tiers`, `product_tier_prices`, `customers.default_price_tier_id`), RPC `create_wholesale_order` dành cho `manager`/`admin`, và tự động trừ/hoàn tồn kho theo đơn hàng (`stock_deducted`, nhân hệ số `conversion_factor`).
 
 > Nếu DB trước đó đã chạy bản gộp cũ (`supabase_schema.sql` hoặc `upgrade_schema.sql`), khi có nâng cấp mới chỉ cần chạy các file `upgrade_schema_XX.sql` từ mốc mới trở đi.

@@ -20,6 +20,7 @@ import {
 import type {
   CustomerRecord,
   OrderRecord,
+  PriceTierRecord,
   QuickVoucherDraft,
   UserRole,
 } from '../types/shop';
@@ -34,6 +35,7 @@ import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
 interface CustomersAdminPanelProps {
   customers: CustomerRecord[];
   orders?: OrderRecord[];
+  priceTiers?: PriceTierRecord[];
   userRole: UserRole;
   isLoading: boolean;
   notice?: string;
@@ -48,6 +50,7 @@ interface CustomerFormState {
   defaultAddress: string;
   area: string;
   customerGroup: string;
+  defaultPriceTierId: string;
   taxCode: string;
   bankAccount: string;
   bankName: string;
@@ -62,6 +65,7 @@ const EMPTY_CUSTOMER_FORM: CustomerFormState = {
   defaultAddress: '',
   area: '',
   customerGroup: 'Khách lẻ',
+  defaultPriceTierId: '',
   taxCode: '',
   bankAccount: '',
   bankName: '',
@@ -94,6 +98,7 @@ const NO_SPINNER_CLASS =
 export function CustomersAdminPanel({
   customers,
   orders = [],
+  priceTiers = [],
   userRole,
   isLoading,
   notice,
@@ -126,6 +131,11 @@ export function CustomersAdminPanel({
   const customerDebtMap = useMemo(
     () => calculateCustomerDebtMap(orders, customers),
     [orders, customers],
+  );
+
+  const priceTierById = useMemo(
+    () => new Map(priceTiers.map((t) => [t.id, t])),
+    [priceTiers],
   );
 
   const availableAreas = useMemo(() => {
@@ -227,6 +237,7 @@ export function CustomersAdminPanel({
       defaultAddress: customer.defaultAddress,
       area: customer.area ?? '',
       customerGroup: customer.customerGroup || 'Khách lẻ',
+      defaultPriceTierId: customer.defaultPriceTierId ?? '',
       taxCode: customer.taxCode ?? '',
       bankAccount: customer.bankAccount ?? '',
       bankName: customer.bankName ?? '',
@@ -266,6 +277,7 @@ export function CustomersAdminPanel({
         defaultAddress: form.defaultAddress,
         area: form.area.trim() || null,
         customerGroup: form.customerGroup.trim() || 'Khách lẻ',
+        defaultPriceTierId: form.defaultPriceTierId.trim() || null,
         taxCode: form.taxCode.trim() || null,
         bankAccount: form.bankAccount.trim() || null,
         bankName: form.bankName.trim() || null,
@@ -755,6 +767,14 @@ export function CustomersAdminPanel({
                         <span className="inline-block px-2 py-0.5 font-semibold rounded bg-slate-100 text-slate-800 border border-slate-200">
                           {c.customerGroup || 'Khách lẻ'}
                         </span>
+                        {c.defaultPriceTierId &&
+                          priceTierById.get(c.defaultPriceTierId) && (
+                            <p>
+                              <span className="inline-block px-2 py-0.5 font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                Giá: {priceTierById.get(c.defaultPriceTierId)?.name}
+                              </span>
+                            </p>
+                          )}
                         {c.area && (
                           <p className="text-slate-600">{c.area}</p>
                         )}
@@ -982,7 +1002,7 @@ export function CustomersAdminPanel({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Nhóm khách hàng
@@ -1002,6 +1022,34 @@ export function CustomersAdminPanel({
                         {grp}
                       </option>
                     ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Bảng giá áp dụng mặc định
+                  </label>
+                  <select
+                    value={form.defaultPriceTierId}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        defaultPriceTierId: e.target.value,
+                      }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                  >
+                    <option value="">-- Theo bảng giá chọn khi xuất --</option>
+                    {priceTiers
+                      .filter((t) => t.isActive || t.id === form.defaultPriceTierId)
+                      .map((tier) => (
+                        <option key={tier.id} value={tier.id}>
+                          {tier.name}
+                          {tier.discountPercent > 0
+                            ? ` (-${tier.discountPercent}%)`
+                            : ''}
+                        </option>
+                      ))}
                   </select>
                 </div>
 

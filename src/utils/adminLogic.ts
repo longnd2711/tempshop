@@ -30,7 +30,7 @@ export function canAccessAdminTab(
 ): boolean {
   if (!role) return false;
   if (role === 'admin') return true;
-  if (role === 'manager') return tab !== 'users';
+  if (role === 'manager') return tab !== 'users' && tab !== 'bulk';
   return tab === 'orders' || tab === 'customers' || tab === 'cashbook';
 }
 
@@ -38,10 +38,10 @@ export function getAllowedAdminTabs(
   role: UserRole | null | undefined,
 ): AdminTab[] {
   if (role === 'admin') {
-    return ['orders', 'customers', 'products', 'purchases', 'cashbook', 'users'];
+    return ['orders', 'wholesale', 'customers', 'products', 'purchases', 'cashbook', 'users', 'bulk'];
   }
   if (role === 'manager') {
-    return ['orders', 'customers', 'products', 'purchases', 'cashbook'];
+    return ['orders', 'wholesale', 'customers', 'products', 'purchases', 'cashbook'];
   }
   if (role === 'staff') return ['orders', 'customers', 'cashbook'];
   return [];
@@ -49,6 +49,14 @@ export function getAllowedAdminTabs(
 
 export function canManageUsers(role: UserRole | null | undefined): boolean {
   return role === 'admin';
+}
+
+export function canBulkManageShop(role: UserRole | null | undefined): boolean {
+  return role === 'admin';
+}
+
+export function canManageWholesale(role: UserRole | null | undefined): boolean {
+  return role === 'admin' || role === 'manager';
 }
 
 export function canManageInventory(role: UserRole | null | undefined): boolean {
@@ -70,6 +78,9 @@ export function parseAdminRouteFromHash(hash: string): {
   tab: AdminTab;
 } {
   const normalized = hash.trim().toLowerCase();
+  if (normalized.startsWith('#/admin/wholesale')) {
+    return { page: 'admin', tab: 'wholesale' };
+  }
   if (normalized.startsWith('#/admin/customers')) {
     return { page: 'admin', tab: 'customers' };
   }
@@ -84,6 +95,9 @@ export function parseAdminRouteFromHash(hash: string): {
   }
   if (normalized.startsWith('#/admin/users')) {
     return { page: 'admin', tab: 'users' };
+  }
+  if (normalized.startsWith('#/admin/bulk')) {
+    return { page: 'admin', tab: 'bulk' };
   }
   if (
     normalized.startsWith('#/admin') ||
@@ -1663,5 +1677,271 @@ export function buildMergedCustomerPreview(
     combinedTotalSpent: allOrdered.reduce((s, c) => s + (c.totalSpent || 0), 0),
   };
 }
+
+export interface BulkStockAdjustmentLine {
+  productId: string;
+  sku: string;
+  productName: string;
+  unit: string;
+  currentStock: number;
+  deltaQty: number;
+  projectedStock: number;
+  affectedDocCount: number;
+}
+
+function resolveMatchedProductForBulk(
+  productId: string | undefined,
+  sku: string | undefined,
+  productsById: Map<string, Product>,
+  productsBySku: Map<string, Product>,
+): Product | undefined {
+  const cleanId = (productId ?? '').trim();
+  if (cleanId && productsById.has(cleanId)) {
+    return productsById.get(cleanId);
+  }
+  const cleanSku = (sku ?? '').trim().toUpperCase();
+  if (cleanSku && productsBySku.has(cleanSku)) {
+    return productsBySku.get(cleanSku);
+  }
+  return undefined;
+}
+
+export function calculateOrderBulkStockDelta(
+  selectedOrders: OrderRecord[],
+  products: Product[],
+): BulkStockAdjustmentLine[] {
+  const productsById = new Map<string, Product>();
+  const productsBySku = new Map<string, Product>();
+  for (const p of products) {
+    if (p.id) productsById.set(p.id, p);
+    if (p.sku) productsBySku.set(p.sku.trim().toUpperCase(), p);
+  }
+
+  const agg = new Map<
+    string,
+    {
+      productId: string;
+      sku: string;
+      productName: string;
+      unit: string;
+      currentStock: number;
+      deltaQty: number;
+      docKeys: Set<string>;
+    }
+  >();
+
+  for (const order of selectedOrders) {
+    if (order.status === 'cancelled') continue;
+    const docKey = order.id || order.orderCode;
+    for (const item of order.items) {
+      const matched = resolveMatchedProductForBulk(
+        item.productId,
+        item.sku,
+        productsById,
+        productsBySku,
+      );
+      if (!matched) continue;
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
+      const restoreBaseQty = Number((qty * conv).toFixed(2));
+      if (restoreBaseQty <= 0) continue;
+
+      const existing = agg.get(matched.id) ?? {
+        productId: matched.id,
+        sku: matched.sku,
+        productName: matched.name,
+        unit: matched.baseUnit || matched.unit || item.unit || 'Cái',
+        currentStock: Math.max(0, Number(matched.stock) || 0),
+        deltaQty: 0,
+        docKeys: new Set<string>(),
+      };
+      existing.deltaQty = Number((existing.deltaQty + restoreBaseQty).toFixed(2));
+      existing.docKeys.add(docKey);
+      agg.set(matched.id, existing);
+    }
+  }
+
+  return Array.from(agg.values())
+    .map((entry) => ({
+      productId: entry.productId,
+      sku: entry.sku,
+      productName: entry.productName,
+      unit: entry.unit,
+      currentStock: entry.currentStock,
+      deltaQty: entry.deltaQty,
+      projectedStock: Number((entry.currentStock + entry.deltaQty).toFixed(2)),
+      affectedDocCount: entry.docKeys.size,
+    }))
+    .sort((a, b) => Math.abs(b.deltaQty) - Math.abs(a.deltaQty));
+}
+
+export function calculatePurchaseBulkStockDelta(
+  selectedPurchaseOrders: PurchaseOrderRecord[],
+  products: Product[],
+): BulkStockAdjustmentLine[] {
+  const productsById = new Map<string, Product>();
+  const productsBySku = new Map<string, Product>();
+  for (const p of products) {
+    if (p.id) productsById.set(p.id, p);
+    if (p.sku) productsBySku.set(p.sku.trim().toUpperCase(), p);
+  }
+
+  const agg = new Map<
+    string,
+    {
+      productId: string;
+      sku: string;
+      productName: string;
+      unit: string;
+      currentStock: number;
+      deltaQty: number;
+      docKeys: Set<string>;
+    }
+  >();
+
+  for (const po of selectedPurchaseOrders) {
+    const docKey = po.id || po.poCode;
+    for (const item of po.items) {
+      const matched = resolveMatchedProductForBulk(
+        item.productId,
+        item.sku,
+        productsById,
+        productsBySku,
+      );
+      if (!matched) continue;
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
+      const baseDelta = Number((qty * conv).toFixed(2));
+      if (baseDelta <= 0) continue;
+
+      const existing = agg.get(matched.id) ?? {
+        productId: matched.id,
+        sku: matched.sku,
+        productName: matched.name,
+        unit: matched.baseUnit || matched.unit || item.unitLabel || 'Cái',
+        currentStock: Math.max(0, Number(matched.stock) || 0),
+        deltaQty: 0,
+        docKeys: new Set<string>(),
+      };
+      existing.deltaQty = Number((existing.deltaQty - baseDelta).toFixed(2));
+      existing.docKeys.add(docKey);
+      agg.set(matched.id, existing);
+    }
+  }
+
+  return Array.from(agg.values())
+    .map((entry) => ({
+      productId: entry.productId,
+      sku: entry.sku,
+      productName: entry.productName,
+      unit: entry.unit,
+      currentStock: entry.currentStock,
+      deltaQty: entry.deltaQty,
+      projectedStock: Math.max(0, Number((entry.currentStock + entry.deltaQty).toFixed(2))),
+      affectedDocCount: entry.docKeys.size,
+    }))
+    .sort((a, b) => Math.abs(b.deltaQty) - Math.abs(a.deltaQty));
+}
+
+export function filterOrdersForBulk(
+  orders: OrderRecord[],
+  opts: {
+    query?: string;
+    status?: string;
+    paymentState?: 'all' | 'paid' | 'unpaid';
+    fromDate?: string;
+    toDate?: string;
+  },
+): OrderRecord[] {
+  const normQuery = normalizeVietnameseText((opts.query ?? '').trim());
+  const fromTs = opts.fromDate ? new Date(`${opts.fromDate}T00:00:00`).getTime() : null;
+  const toTs = opts.toDate ? new Date(`${opts.toDate}T23:59:59.999`).getTime() : null;
+
+  return orders.filter((order) => {
+    if (opts.status && opts.status !== 'all') {
+      const st = order.status ?? (order.isConfirmed ? 'confirmed' : 'pending');
+      if (st !== opts.status) return false;
+    }
+    if (opts.paymentState === 'paid' && !order.isPaid) return false;
+    if (opts.paymentState === 'unpaid' && order.isPaid) return false;
+
+    if (fromTs !== null || toTs !== null) {
+      const ts = parseOrderTimestamp(order);
+      if (!ts) return false;
+      if (fromTs !== null && ts < fromTs) return false;
+      if (toTs !== null && ts > toTs) return false;
+    }
+
+    if (normQuery) {
+      const haystack = normalizeVietnameseText(
+        `${order.orderCode} ${order.customerName} ${order.phone} ${order.address} ${order.note}`,
+      );
+      if (!haystack.includes(normQuery)) return false;
+    }
+    return true;
+  });
+}
+
+export function filterPurchaseOrdersForBulk(
+  purchaseOrders: PurchaseOrderRecord[],
+  opts: {
+    query?: string;
+    paymentState?: 'all' | 'paid' | 'unpaid';
+    fromDate?: string;
+    toDate?: string;
+  },
+): PurchaseOrderRecord[] {
+  const normQuery = normalizeVietnameseText((opts.query ?? '').trim());
+  const fromTs = opts.fromDate ? new Date(`${opts.fromDate}T00:00:00`).getTime() : null;
+  const toTs = opts.toDate ? new Date(`${opts.toDate}T23:59:59.999`).getTime() : null;
+
+  return purchaseOrders.filter((po) => {
+    const isPaid = po.isPaid !== false;
+    if (opts.paymentState === 'paid' && !isPaid) return false;
+    if (opts.paymentState === 'unpaid' && isPaid) return false;
+
+    if (fromTs !== null || toTs !== null) {
+      const rawIso = po.importedAtIso || po.importedAt;
+      const ts = rawIso ? new Date(rawIso).getTime() : NaN;
+      if (!Number.isFinite(ts)) return false;
+      if (fromTs !== null && ts < fromTs) return false;
+      if (toTs !== null && ts > toTs) return false;
+    }
+
+    if (normQuery) {
+      const haystack = normalizeVietnameseText(
+        `${po.poCode} ${po.supplierName} ${po.note} ${po.createdByEmail}`,
+      );
+      if (!haystack.includes(normQuery)) return false;
+    }
+    return true;
+  });
+}
+
+export function filterCustomersForBulk(
+  customers: CustomerRecord[],
+  opts: {
+    query?: string;
+    group?: string;
+    onlyZeroOrders?: boolean;
+  },
+): CustomerRecord[] {
+  const normQuery = normalizeVietnameseText((opts.query ?? '').trim());
+  return customers.filter((c) => {
+    if (opts.group && opts.group !== 'all') {
+      const grp = (c.customerGroup ?? 'Khách lẻ').trim() || 'Khách lẻ';
+      if (grp !== opts.group) return false;
+    }
+    if (opts.onlyZeroOrders && (c.totalOrders || 0) > 0) return false;
+    if (normQuery) {
+      const haystack = normalizeVietnameseText(
+        `${c.fullName} ${c.phone} ${c.defaultAddress} ${c.area ?? ''} ${c.notes}`,
+      );
+      if (!haystack.includes(normQuery)) return false;
+    }
+    return true;
+  });
+}
+
 
 

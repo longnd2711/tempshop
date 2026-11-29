@@ -3,11 +3,13 @@ import {
   ArrowLeft,
   Briefcase,
   ClipboardList,
+  Layers,
   Lock,
   LogOut,
   Package,
   PackagePlus,
   ShieldCheck,
+  Truck,
   UserCheck,
   UserCog,
   Users,
@@ -20,7 +22,9 @@ import type {
   CategoryNode,
   CustomerRecord,
   OrderRecord,
+  PriceTierRecord,
   Product,
+  ProductTierPriceRecord,
   PurchaseOrderRecord,
   QuickVoucherDraft,
   SupplierRecord,
@@ -28,8 +32,10 @@ import type {
 } from '../types/shop';
 import {
   canAccessAdminTab,
+  canBulkManageShop,
   canManageInventory,
   canManageUsers,
+  canManageWholesale,
   resolveAllowedAdminTab,
 } from '../utils/adminLogic';
 import { CashbookAdminPanel } from './CashbookAdminPanel';
@@ -37,7 +43,9 @@ import { CustomersAdminPanel } from './CustomersAdminPanel';
 import { OrdersPage } from './OrdersPage';
 import { ProductsAdminPanel } from './ProductsAdminPanel';
 import { PurchasesAdminPanel } from './PurchasesAdminPanel';
+import { ShopBulkAdminPanel } from './ShopBulkAdminPanel';
 import { UsersAdminPanel } from './UsersAdminPanel';
+import { WholesaleExportPanel } from './WholesaleExportPanel';
 
 interface AdminPortalProps {
   requestedTab: AdminTab;
@@ -97,6 +105,18 @@ interface AdminPortalProps {
   isLoadingUsers: boolean;
   usersNotice?: string;
   onRefreshUsers: () => Promise<void>;
+
+  priceTiers: PriceTierRecord[];
+  productTierPrices: ProductTierPriceRecord[];
+  isLoadingPriceTiers?: boolean;
+  priceTiersNotice?: string;
+  onRefreshPriceTiers: () => Promise<void>;
+  onCreateWholesaleOrder: (order: OrderRecord) => Promise<{
+    synced: boolean;
+    errorMessage?: string;
+  }>;
+
+  onRefreshBulkData?: () => Promise<void>;
 }
 
 const TAB_CONFIG: Array<{
@@ -105,11 +125,13 @@ const TAB_CONFIG: Array<{
   icon: typeof ClipboardList;
 }> = [
   { id: 'orders', label: 'Quản lý đơn hàng', icon: ClipboardList },
+  { id: 'wholesale', label: 'Xuất bán buôn', icon: Truck },
   { id: 'customers', label: 'Khách hàng', icon: Users },
   { id: 'products', label: 'Quản lý hàng hóa', icon: Package },
   { id: 'purchases', label: 'Nhập hàng', icon: PackagePlus },
   { id: 'cashbook', label: 'Thu Chi & Công nợ', icon: Wallet },
   { id: 'users', label: 'Người dùng', icon: UserCog },
+  { id: 'bulk', label: 'Quản lý hàng loạt', icon: Layers },
 ];
 
 export function AdminPortal({
@@ -155,6 +177,13 @@ export function AdminPortal({
   isLoadingUsers,
   usersNotice,
   onRefreshUsers,
+  priceTiers,
+  productTierPrices,
+  isLoadingPriceTiers = false,
+  priceTiersNotice,
+  onRefreshPriceTiers,
+  onCreateWholesaleOrder,
+  onRefreshBulkData,
 }: AdminPortalProps) {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -224,7 +253,7 @@ export function AdminPortal({
               Đăng nhập Trang quản lý
             </h1>
             <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-              Nhân viên (<strong>staff</strong>) quản lý đơn hàng và khách hàng. Quản lý (<strong>manager</strong>) có thêm quyền hàng hóa và nhập hàng (không xem/sửa người dùng). Quản trị (<strong>admin</strong>) có toàn quyền hệ thống.
+              Nhân viên (<strong>staff</strong>) quản lý đơn hàng và khách hàng. Quản lý (<strong>manager</strong>) có thêm quyền xuất bán buôn, hàng hóa và nhập hàng (không xem/sửa người dùng). Quản trị (<strong>admin</strong>) có toàn quyền hệ thống.
             </p>
 
             <form
@@ -399,8 +428,8 @@ export function AdminPortal({
           >
             {adminUser.role === 'manager' ? (
               <>
-                Tài khoản Quản lý (<strong>manager</strong>) không có quyền xem hoặc chỉnh sửa{' '}
-                <strong>Người dùng</strong>. Mục này chỉ dành cho Quản trị (
+                Tài khoản Quản lý (<strong>manager</strong>) không có quyền truy cập{' '}
+                <strong>Người dùng</strong> hoặc <strong>Quản lý hàng loạt</strong>. Các mục này chỉ dành cho Quản trị (
                 <strong>admin</strong>).
               </>
             ) : (
@@ -408,8 +437,9 @@ export function AdminPortal({
                 Tài khoản nhân viên (<strong>staff</strong>) chỉ có quyền truy cập{' '}
                 <strong>Quản lý đơn hàng</strong>, <strong>Khách hàng</strong> và{' '}
                 <strong>Thu Chi &amp; Công nợ</strong>. Các mục{' '}
-                <strong>Quản lý hàng hóa</strong>, <strong>Nhập hàng</strong> và{' '}
-                <strong>Người dùng</strong> không nằm trong quyền của nhân viên.
+                <strong>Xuất bán buôn</strong>,{' '}
+                <strong>Quản lý hàng hóa</strong>, <strong>Nhập hàng</strong>,{' '}
+                <strong>Người dùng</strong> và <strong>Quản lý hàng loạt</strong> không nằm trong quyền của nhân viên.
               </>
             )}
           </div>
@@ -437,10 +467,26 @@ export function AdminPortal({
           />
         )}
 
+        {activeTab === 'wholesale' && canManageWholesale(adminUser.role) && (
+          <WholesaleExportPanel
+            products={adminProducts.length > 0 ? adminProducts : posProducts}
+            customers={customers}
+            orders={orders}
+            priceTiers={priceTiers}
+            productTierPrices={productTierPrices}
+            isLoading={isLoadingPriceTiers || isLoadingAdminProducts}
+            notice={priceTiersNotice}
+            onCreateWholesaleOrder={onCreateWholesaleOrder}
+            onRefreshPriceTiers={onRefreshPriceTiers}
+            onRefreshProducts={onRefreshAdminProducts}
+          />
+        )}
+
         {activeTab === 'customers' && (
           <CustomersAdminPanel
             customers={customers}
             orders={orders}
+            priceTiers={priceTiers}
             userRole={adminUser.role}
             isLoading={isLoadingCustomers}
             notice={customersNotice}
@@ -499,6 +545,36 @@ export function AdminPortal({
             isLoading={isLoadingUsers}
             notice={usersNotice}
             onRefresh={onRefreshUsers}
+          />
+        )}
+
+        {activeTab === 'bulk' && canBulkManageShop(adminUser.role) && (
+          <ShopBulkAdminPanel
+            orders={orders}
+            purchaseOrders={purchaseOrders}
+            customers={customers}
+            products={adminProducts.length > 0 ? adminProducts : posProducts}
+            cashVouchers={cashVouchers}
+            isLoading={
+              isLoadingOrders ||
+              isLoadingPurchases ||
+              isLoadingCustomers ||
+              isLoadingAdminProducts ||
+              isLoadingCashbook
+            }
+            onRefreshAll={async () => {
+              if (onRefreshBulkData) {
+                await onRefreshBulkData();
+                return;
+              }
+              await Promise.all([
+                onRefreshCustomers(),
+                onRefreshPurchases(),
+                onRefreshAdminProducts(),
+                onRefreshCashbook(),
+              ]);
+              onRefreshOrders();
+            }}
           />
         )}
       </div>

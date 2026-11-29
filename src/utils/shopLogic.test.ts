@@ -44,6 +44,7 @@ import {
   mapSupabaseOrderRow,
   mergeOrders,
   normalizeOrderRecord,
+  removeOrdersFromList,
   saveStoredOrders,
 } from '../lib/supabaseOrders';
 import {
@@ -59,16 +60,23 @@ import {
   buildRevenueChartData,
   calculateCashbookSummary,
   calculateCustomerDebtMap,
+  calculateOrderBulkStockDelta,
+  calculatePurchaseBulkStockDelta,
   calculatePurchaseSummary,
   calculateSuggestedImportQuantity,
   calculateSupplierDebtMap,
   canAccessAdminTab,
+  canBulkManageShop,
   canManageInventory,
   canManageUsers,
+  canManageWholesale,
   canViewAllRevenuePeriods,
   canViewRevenueChart,
   clampOrderFromDateForRole,
   computePurchaseLineTotal,
+  filterCustomersForBulk,
+  filterOrdersForBulk,
+  filterPurchaseOrdersForBulk,
   findMinimumPackSumAtLeast,
   formatStockBoundInput,
   formatVariantsInput,
@@ -116,6 +124,18 @@ import {
   sanitizeSkuForFilename,
   type ScannableImageFile,
 } from './imageSyncLogic';
+import {
+  applyPriceTierToWholesaleItems,
+  buildOrderRecordFromWholesaleTab,
+  buildProductTierPriceMap,
+  calculateWholesaleOrderTotals,
+  createNewWholesaleTab,
+  DEFAULT_PRICE_TIERS,
+  loadWholesaleTabsState,
+  resolveTierBaseUnitPrice,
+  resolveWholesalePackUnitPrice,
+  saveWholesaleTabsState,
+} from './wholesaleLogic';
 import {
   addPosItemToDraft,
   analyzePosQtyInputChange,
@@ -633,25 +653,35 @@ test('multi-level categoryTree filters parent category to include child categori
   );
 });
 
-test('RBAC adminLogic grants admin full access, manager inventory+orders without users, and staff orders+customers only', () => {
+test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesale without users, and staff orders+customers+cashbook only', () => {
   assert.equal(canAccessAdminTab(null, 'orders'), false);
   assert.equal(canAccessAdminTab('staff', 'orders'), true);
+  assert.equal(canAccessAdminTab('staff', 'wholesale'), false);
   assert.equal(canAccessAdminTab('staff', 'customers'), true);
   assert.equal(canAccessAdminTab('staff', 'products'), false);
   assert.equal(canAccessAdminTab('staff', 'purchases'), false);
   assert.equal(canAccessAdminTab('staff', 'users'), false);
+  assert.equal(canAccessAdminTab('staff', 'bulk'), false);
 
   assert.equal(canAccessAdminTab('manager', 'orders'), true);
+  assert.equal(canAccessAdminTab('manager', 'wholesale'), true);
   assert.equal(canAccessAdminTab('manager', 'customers'), true);
   assert.equal(canAccessAdminTab('manager', 'products'), true);
   assert.equal(canAccessAdminTab('manager', 'purchases'), true);
   assert.equal(canAccessAdminTab('manager', 'users'), false);
+  assert.equal(canAccessAdminTab('manager', 'bulk'), false);
 
   assert.equal(canAccessAdminTab('admin', 'orders'), true);
+  assert.equal(canAccessAdminTab('admin', 'wholesale'), true);
   assert.equal(canAccessAdminTab('admin', 'customers'), true);
   assert.equal(canAccessAdminTab('admin', 'products'), true);
   assert.equal(canAccessAdminTab('admin', 'purchases'), true);
   assert.equal(canAccessAdminTab('admin', 'users'), true);
+  assert.equal(canAccessAdminTab('admin', 'bulk'), true);
+
+  assert.equal(canManageWholesale('staff'), false);
+  assert.equal(canManageWholesale('manager'), true);
+  assert.equal(canManageWholesale('admin'), true);
 
   assert.equal(canManageInventory('staff'), false);
   assert.equal(canManageInventory('manager'), true);
@@ -661,6 +691,10 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders without
   assert.equal(canManageUsers('manager'), false);
   assert.equal(canManageUsers('admin'), true);
 
+  assert.equal(canBulkManageShop('staff'), false);
+  assert.equal(canBulkManageShop('manager'), false);
+  assert.equal(canBulkManageShop('admin'), true);
+
   assert.deepEqual(getAllowedAdminTabs('staff'), [
     'orders',
     'customers',
@@ -668,6 +702,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders without
   ]);
   assert.deepEqual(getAllowedAdminTabs('manager'), [
     'orders',
+    'wholesale',
     'customers',
     'products',
     'purchases',
@@ -675,33 +710,43 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders without
   ]);
   assert.deepEqual(getAllowedAdminTabs('admin'), [
     'orders',
+    'wholesale',
     'customers',
     'products',
     'purchases',
     'cashbook',
     'users',
+    'bulk',
   ]);
 
+  assert.equal(resolveAllowedAdminTab('staff', 'wholesale'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'products'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'purchases'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'users'), 'orders');
+  assert.equal(resolveAllowedAdminTab('staff', 'bulk'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'customers'), 'customers');
   assert.equal(resolveAllowedAdminTab('staff', 'cashbook'), 'cashbook');
+  assert.equal(resolveAllowedAdminTab('manager', 'wholesale'), 'wholesale');
   assert.equal(resolveAllowedAdminTab('manager', 'products'), 'products');
   assert.equal(resolveAllowedAdminTab('manager', 'purchases'), 'purchases');
   assert.equal(resolveAllowedAdminTab('manager', 'cashbook'), 'cashbook');
   assert.equal(resolveAllowedAdminTab('manager', 'users'), 'orders');
+  assert.equal(resolveAllowedAdminTab('manager', 'bulk'), 'orders');
+  assert.equal(resolveAllowedAdminTab('admin', 'wholesale'), 'wholesale');
   assert.equal(resolveAllowedAdminTab('admin', 'purchases'), 'purchases');
   assert.equal(resolveAllowedAdminTab('admin', 'cashbook'), 'cashbook');
   assert.equal(resolveAllowedAdminTab('admin', 'users'), 'users');
+  assert.equal(resolveAllowedAdminTab('admin', 'bulk'), 'bulk');
 
   assert.deepEqual(parseAdminRouteFromHash('#/admin'), { page: 'admin', tab: 'orders' });
   assert.deepEqual(parseAdminRouteFromHash('#/orders'), { page: 'admin', tab: 'orders' });
+  assert.deepEqual(parseAdminRouteFromHash('#/admin/wholesale'), { page: 'admin', tab: 'wholesale' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/customers'), { page: 'admin', tab: 'customers' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/products'), { page: 'admin', tab: 'products' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/purchases'), { page: 'admin', tab: 'purchases' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/cashbook'), { page: 'admin', tab: 'cashbook' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/users'), { page: 'admin', tab: 'users' });
+  assert.deepEqual(parseAdminRouteFromHash('#/admin/bulk'), { page: 'admin', tab: 'bulk' });
   assert.deepEqual(parseAdminRouteFromHash('#catalog'), { page: 'shop', tab: 'orders' });
 });
 
@@ -2825,6 +2870,361 @@ test('buildCategorySidebarTree builds hierarchical parent/child counts and falls
   assert.equal(flatGroups[0].count, 1);
   assert.equal(flatGroups[0].children.length, 0);
 });
+
+test('bulk shop management filters, stock adjustment delta preview, and local order cache removal behave accurately', () => {
+  const sampleProducts = [
+    {
+      id: 'p1',
+      sku: 'BUT-XANH',
+      name: 'Bút bi Thiên Long',
+      category: 'Bút viết',
+      categoryLabel: 'Bút viết',
+      price: 5000,
+      unit: 'Cây',
+      baseUnit: 'Cây',
+      stock: 10,
+      popularRank: 1,
+      variants: ['Xanh'],
+      image: '',
+      description: '',
+    },
+    {
+      id: 'p2',
+      sku: 'GIAY-A4',
+      name: 'Giấy A4 Double A',
+      category: 'Giấy in',
+      categoryLabel: 'Giấy in',
+      price: 75000,
+      unit: 'Ram',
+      baseUnit: 'Ram',
+      stock: 12,
+      popularRank: 2,
+      variants: ['70gsm'],
+      image: '',
+      description: '',
+    },
+  ];
+
+  const sampleOrders: OrderRecord[] = [
+    {
+      id: 'o1',
+      orderCode: 'DH-1128-01',
+      createdAt: '28/11/2026',
+      createdAtIso: '2026-11-28T09:00:00.000Z',
+      customerName: 'Trường Tiểu học A',
+      phone: '0901234567',
+      address: 'Hà Nội',
+      note: 'Đơn test 1',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'transfer',
+      subtotal: 165000,
+      shippingFee: 0,
+      total: 165000,
+      status: 'completed',
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: true,
+      items: [
+        {
+          productId: 'p1',
+          sku: 'BUT-XANH',
+          name: 'Bút bi Thiên Long',
+          categoryLabel: 'Bút viết',
+          unit: 'Cây',
+          variant: 'Xanh',
+          unitPrice: 5000,
+          quantity: 3,
+          image: '',
+        },
+        {
+          productId: '',
+          sku: 'giay-a4',
+          name: 'Giấy A4 Double A',
+          categoryLabel: 'Giấy in',
+          unit: 'Ram',
+          variant: '70gsm',
+          unitPrice: 75000,
+          quantity: 2,
+          image: '',
+        },
+      ],
+    },
+    {
+      id: 'o2',
+      orderCode: 'DH-1128-02',
+      createdAt: '28/11/2026',
+      createdAtIso: '2026-11-28T10:00:00.000Z',
+      customerName: 'Anh Bình',
+      phone: '0987654321',
+      address: 'CT2',
+      note: 'Đã hủy không cộng kho',
+      deliveryMethod: 'pickup',
+      paymentMethod: 'cod',
+      subtotal: 50000,
+      shippingFee: 0,
+      total: 50000,
+      status: 'cancelled',
+      isConfirmed: false,
+      isDelivered: false,
+      isPaid: false,
+      items: [
+        {
+          productId: 'p1',
+          sku: 'BUT-XANH',
+          name: 'Bút bi Thiên Long',
+          categoryLabel: 'Bút viết',
+          unit: 'Cây',
+          variant: 'Xanh',
+          unitPrice: 5000,
+          quantity: 10,
+          image: '',
+        },
+      ],
+    },
+  ];
+
+  const filteredOrders = filterOrdersForBulk(sampleOrders, {
+    query: 'tieu hoc',
+    paymentState: 'paid',
+  });
+  assert.equal(filteredOrders.length, 1);
+  assert.equal(filteredOrders[0].orderCode, 'DH-1128-01');
+
+  const orderDeltas = calculateOrderBulkStockDelta(sampleOrders, sampleProducts);
+  assert.equal(orderDeltas.length, 2);
+  const deltaP1 = orderDeltas.find((d) => d.productId === 'p1');
+  const deltaP2 = orderDeltas.find((d) => d.productId === 'p2');
+  assert.equal(deltaP1?.deltaQty, 3); // cancelled order skipped
+  assert.equal(deltaP1?.projectedStock, 13);
+  assert.equal(deltaP2?.deltaQty, 2); // matched by SKU fallback
+  assert.equal(deltaP2?.projectedStock, 14);
+
+  const samplePos: PurchaseOrderRecord[] = [
+    {
+      id: 'po1',
+      poCode: 'NH-1128-TL',
+      supplierName: 'Thiên Long',
+      note: '',
+      totalAmount: 1000000,
+      isPaid: false,
+      itemCount: 2,
+      createdByEmail: 'admin@shop.vn',
+      importedAt: '28/11/2026',
+      importedAtIso: '2026-11-28T08:00:00.000Z',
+      items: [
+        {
+          productId: 'p1',
+          sku: 'BUT-XANH',
+          productName: 'Bút bi Thiên Long',
+          unitLabel: 'Hộp 20 cây',
+          conversionFactor: 20,
+          quantity: 1,
+          unitCost: 60000,
+          discountPercent: 0,
+          discountAmount: 0,
+          netUnitCost: 60000,
+          lineTotal: 60000,
+        },
+        {
+          productId: 'p2',
+          sku: 'GIAY-A4',
+          productName: 'Giấy A4 Double A',
+          unitLabel: 'Thùng 5 ram',
+          conversionFactor: 5,
+          quantity: 1,
+          unitCost: 350000,
+          discountPercent: 0,
+          discountAmount: 0,
+          netUnitCost: 350000,
+          lineTotal: 350000,
+        },
+      ],
+    },
+  ];
+
+  const filteredPos = filterPurchaseOrdersForBulk(samplePos, {
+    query: 'thien long',
+    paymentState: 'unpaid',
+  });
+  assert.equal(filteredPos.length, 1);
+
+  const poDeltas = calculatePurchaseBulkStockDelta(samplePos, sampleProducts);
+  assert.equal(poDeltas.find((d) => d.productId === 'p1')?.deltaQty, -20);
+  assert.equal(poDeltas.find((d) => d.productId === 'p1')?.projectedStock, 0); // clamped >= 0
+  assert.equal(poDeltas.find((d) => d.productId === 'p2')?.deltaQty, -5);
+  assert.equal(poDeltas.find((d) => d.productId === 'p2')?.projectedStock, 7);
+
+  const sampleCustomers: CustomerRecord[] = [
+    {
+      id: 'c1',
+      phone: '0901234567',
+      fullName: 'Khách A',
+      defaultAddress: 'HN',
+      customerGroup: 'Khách sỉ',
+      notes: '',
+      totalOrders: 0,
+      totalSpent: 0,
+      lastOrderAt: '',
+    },
+    {
+      id: 'c2',
+      phone: '0911111111',
+      fullName: 'Khách B',
+      defaultAddress: 'HN',
+      customerGroup: 'Khách lẻ',
+      notes: '',
+      totalOrders: 5,
+      totalSpent: 500000,
+      lastOrderAt: '',
+    },
+  ];
+
+  const zeroOrderWholesale = filterCustomersForBulk(sampleCustomers, {
+    group: 'Khách sỉ',
+    onlyZeroOrders: true,
+  });
+  assert.deepEqual(
+    zeroOrderWholesale.map((c) => c.id),
+    ['c1'],
+  );
+
+  const remaining = removeOrdersFromList(sampleOrders, ['o1'], ['DH-1128-01']);
+  assert.deepEqual(
+    remaining.map((o) => o.orderCode),
+    ['DH-1128-02'],
+  );
+});
+
+test('wholesaleLogic resolves tier prices, pack prices, totals, tab persistence, and wholesale conversionFactor bulk stock delta', () => {
+  const wholesaleTier = DEFAULT_PRICE_TIERS.find((t) => t.code === 'wholesale');
+  const agent1Tier = DEFAULT_PRICE_TIERS.find((t) => t.code === 'agent_1');
+  assert.ok(wholesaleTier && agent1Tier);
+
+  const prodA = {
+    id: 'prod-a',
+    sku: 'VO-96',
+    name: 'Vở 96 trang',
+    category: 'tap-vo',
+    categoryLabel: 'Tập vở',
+    price: 10000,
+    costPrice: 7000,
+    unit: 'Quyển',
+    baseUnit: 'Quyển',
+    stock: 200,
+    popularRank: 1,
+    variants: ['Tiêu chuẩn'],
+    image: '',
+    description: '',
+  };
+
+  const tierPriceMap = buildProductTierPriceMap([
+    { productId: 'prod-a', priceTierId: agent1Tier.id, price: 7800 },
+  ]);
+
+  // Uses tier discount percentage when no product-specific override exists
+  const wholesaleRes = resolveTierBaseUnitPrice(prodA, wholesaleTier, tierPriceMap);
+  assert.equal(wholesaleRes.source, 'discount');
+  assert.equal(wholesaleRes.unitPrice, 9000);
+
+  // Uses custom product-tier override when configured
+  const agent1Res = resolveTierBaseUnitPrice(prodA, agent1Tier, tierPriceMap);
+  assert.equal(agent1Res.source, 'custom');
+  assert.equal(agent1Res.unitPrice, 7800);
+
+  // Pack unit price multiplies by conversion factor
+  const packPrice = resolveWholesalePackUnitPrice(
+    prodA,
+    agent1Tier,
+    10,
+    tierPriceMap,
+  );
+  assert.equal(packPrice, 78000);
+
+  const draftItems = [
+    {
+      id: 'line-1',
+      productId: 'prod-a',
+      sku: 'VO-96',
+      name: 'Vở 96 trang',
+      categoryLabel: 'Tập vở',
+      unitLabel: 'Lốc 10 quyển',
+      conversionFactor: 10,
+      variant: 'Tiêu chuẩn',
+      unitPrice: 90000,
+      discountPercent: 10,
+      discountAmount: 9000, // 81000 net per pack
+      quantity: 2,
+      costPrice: 7000,
+      image: '',
+    },
+  ];
+
+  // Re-applying agent_1 tier updates line unit price & discount amount
+  const productsById = new Map([[prodA.id, prodA]]);
+  const recalculated = applyPriceTierToWholesaleItems(
+    draftItems,
+    productsById,
+    agent1Tier,
+    tierPriceMap,
+  );
+  assert.equal(recalculated[0].unitPrice, 78000);
+  assert.equal(recalculated[0].discountAmount, 7800);
+
+  const totals = calculateWholesaleOrderTotals(recalculated, 5400, [
+    { label: 'Giao hàng', amount: 25000 },
+  ]);
+  // Gross: 2 * 78,000 = 156,000; Line disc: 15,600; Net items: 140,400
+  // Order disc: 5,400 => 135,000 + 25,000 fee = 160,000
+  assert.equal(totals.grossSubtotal, 156000);
+  assert.equal(totals.lineDiscountTotal, 15600);
+  assert.equal(totals.netItemsSubtotal, 140400);
+  assert.equal(totals.totalBaseUnits, 20);
+  assert.equal(totals.estimatedCost, 140000); // 20 * 7,000
+  assert.equal(totals.estimatedProfit, -5000); // 140,400 - 5,400 - 140,000
+  assert.equal(totals.total, 160000);
+
+  const mem = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+  const wsTab = createNewWholesaleTab(1, agent1Tier.id, [], new Date('2026-11-28T09:00:00Z'));
+  wsTab.customerId = 'cust-ws-1';
+  wsTab.customerName = 'Công ty ABC';
+  wsTab.phone = '0912345678';
+  wsTab.items = recalculated;
+  wsTab.discountAmount = 5400;
+  wsTab.extraFees = [{ label: 'Giao hàng', amount: 25000 }];
+  wsTab.paidAmount = 100000;
+
+  saveWholesaleTabsState({ tabs: [wsTab], activeTabId: wsTab.id }, storage);
+  const loaded = loadWholesaleTabsState(wholesaleTier.id, storage);
+  assert.equal(loaded.tabs.length, 1);
+  assert.equal(loaded.tabs[0].customerName, 'Công ty ABC');
+  assert.equal(loaded.tabs[0].paidAmount, 100000);
+
+  const builtOrder = buildOrderRecordFromWholesaleTab(wsTab, agent1Tier.name, {
+    markCompleted: true,
+    now: new Date('2026-11-28T09:00:00Z'),
+  });
+  assert.equal(builtOrder.orderType, 'wholesale');
+  assert.equal(builtOrder.priceTierName, 'Đại lý cấp 1');
+  assert.equal(builtOrder.total, 160000);
+  assert.equal(builtOrder.paidAmount, 100000);
+  assert.equal(builtOrder.isPaid, false);
+  assert.equal(builtOrder.items[0].conversionFactor, 10);
+  assert.equal(builtOrder.items[0].unitPrice, 70200); // 78,000 - 7,800
+
+  // Verify bulk delete order stock restore multiplies by conversionFactor
+  const wsDeltas = calculateOrderBulkStockDelta([builtOrder], [prodA]);
+  assert.equal(wsDeltas.length, 1);
+  assert.equal(wsDeltas[0].deltaQty, 20);
+  assert.equal(wsDeltas[0].projectedStock, 220);
+});
+
+
 
 
 

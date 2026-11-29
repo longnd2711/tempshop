@@ -11,12 +11,15 @@ import { ProductModal } from './components/ProductModal';
 import { StoreInfoSection } from './components/StoreInfoSection';
 import { PRODUCTS } from './data/catalog';
 import {
+  createWholesaleOrderInSupabase,
   fetchAdminCategories,
   fetchAdminCustomers,
   fetchAdminProducts,
   fetchAdminSuppliers,
   fetchAdminUsers,
   fetchCashVouchers,
+  fetchPriceTiers,
+  fetchProductTierPrices,
   fetchPurchaseOrders,
   getAdminSessionUser,
   onAdminUserAuthChange,
@@ -47,7 +50,9 @@ import type {
   CustomerRecord,
   OrderLifecycleStatus,
   OrderRecord,
+  PriceTierRecord,
   Product,
+  ProductTierPriceRecord,
   PurchaseOrderRecord,
   SortOption,
   SupplierRecord,
@@ -160,6 +165,15 @@ export default function App() {
   const [adminUsers, setAdminUsers] = useState<UserProfileRecord[]>([]);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
   const [usersNotice, setUsersNotice] = useState<string | undefined>(undefined);
+
+  const [priceTiers, setPriceTiers] = useState<PriceTierRecord[]>([]);
+  const [productTierPrices, setProductTierPrices] = useState<
+    ProductTierPriceRecord[]
+  >([]);
+  const [isLoadingPriceTiers, setIsLoadingPriceTiers] = useState(false);
+  const [priceTiersNotice, setPriceTiersNotice] = useState<string | undefined>(
+    undefined,
+  );
 
   const [selectedCategory, setSelectedCategory] = useState<CategoryId>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -301,6 +315,21 @@ export default function App() {
     }
   }, []);
 
+  const syncPriceTiers = useCallback(async () => {
+    setIsLoadingPriceTiers(true);
+    try {
+      const [tiersRes, prodPricesRes] = await Promise.all([
+        fetchPriceTiers(),
+        fetchProductTierPrices(),
+      ]);
+      setPriceTiers(tiersRes.priceTiers);
+      setProductTierPrices(prodPricesRes.productTierPrices);
+      setPriceTiersNotice(tiersRes.errorMessage ?? prodPricesRes.errorMessage);
+    } finally {
+      setIsLoadingPriceTiers(false);
+    }
+  }, []);
+
   const syncAuthorizedDataForUser = useCallback(
     async (user: AdminUser | null) => {
       if (!user) {
@@ -311,10 +340,17 @@ export default function App() {
         setSuppliers([]);
         setCashVouchers([]);
         setAdminUsers([]);
+        setPriceTiers([]);
+        setProductTierPrices([]);
         return;
       }
 
-      await Promise.all([syncOrders(), syncCustomers(), syncCashVouchers()]);
+      await Promise.all([
+        syncOrders(),
+        syncCustomers(),
+        syncCashVouchers(),
+        syncPriceTiers(),
+      ]);
       const inventoryAllowed = canManageInventory(user.role);
       const usersAllowed = canManageUsers(user.role);
 
@@ -344,6 +380,7 @@ export default function App() {
       syncCashVouchers,
       syncCustomers,
       syncOrders,
+      syncPriceTiers,
       syncPurchaseOrders,
     ],
   );
@@ -600,6 +637,33 @@ export default function App() {
     return { synced: result.synced, errorMessage: result.errorMessage };
   };
 
+  const handleCreateWholesaleOrder = async (
+    order: OrderRecord,
+  ): Promise<{ synced: boolean; errorMessage?: string }> => {
+    const result = await createWholesaleOrderInSupabase(order);
+    if (!result.synced && result.errorMessage) {
+      return { synced: false, errorMessage: result.errorMessage };
+    }
+
+    setOrders((prev) => {
+      const next = [
+        result.order,
+        ...prev.filter((o) => o.orderCode !== result.order.orderCode),
+      ];
+      saveStoredOrders(next);
+      return next;
+    });
+
+    if (adminUser) {
+      void syncCatalog(false);
+      void syncCustomers();
+      if (canManageInventory(adminUser.role)) {
+        void syncAdminInventory();
+      }
+    }
+    return { synced: result.synced, errorMessage: result.errorMessage };
+  };
+
   const handleToggleConfirm = async (order: OrderRecord) => {
     const nextConfirmed = !order.isConfirmed;
     const nowIso = new Date().toISOString();
@@ -730,6 +794,8 @@ export default function App() {
     setSuppliers([]);
     setCashVouchers([]);
     setAdminUsers([]);
+    setPriceTiers([]);
+    setProductTierPrices([]);
     await syncCatalog(false);
   };
 
@@ -790,6 +856,17 @@ export default function App() {
       syncOrders(),
       syncCustomers(),
       ...(canManageInventory(adminUser?.role) ? [syncPurchaseOrders()] : []),
+    ]);
+  };
+
+  const handleRefreshBulkData = async () => {
+    await Promise.all([
+      syncOrders(),
+      syncCustomers(),
+      syncCashVouchers(),
+      syncPurchaseOrders(),
+      syncAdminInventory(),
+      syncCatalog(false),
     ]);
   };
 
@@ -905,6 +982,13 @@ export default function App() {
                 setAdminUser(updated);
               }
             }}
+            priceTiers={priceTiers}
+            productTierPrices={productTierPrices}
+            isLoadingPriceTiers={isLoadingPriceTiers}
+            priceTiersNotice={priceTiersNotice}
+            onRefreshPriceTiers={syncPriceTiers}
+            onCreateWholesaleOrder={handleCreateWholesaleOrder}
+            onRefreshBulkData={handleRefreshBulkData}
           />
         ) : (
           <>

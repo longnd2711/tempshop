@@ -896,80 +896,88 @@ export function StaffPosPanel({
             </p>
           )}
 
-          {/* Product Quick-Pick List */}
-          <div className="border border-slate-200 rounded-xl divide-y divide-slate-200 max-h-[540px] overflow-y-auto">
-            {filteredProducts.length === 0 ? (
-              <div className="py-12 px-4 text-center">
-                <p className="text-sm font-medium text-slate-800">
-                  Không tìm thấy sản phẩm phù hợp
-                </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Thử tìm theo từ khóa khác, mã SKU hoặc chọn lại nhóm hàng.
-                </p>
-              </div>
-            ) : (
-              filteredProducts.map((product) => {
-                const isStaged = pendingProduct?.id === product.id;
-                return (
-                  <div
-                    key={product.id}
-                    className={`flex items-center justify-between gap-3 p-2.5 sm:px-3.5 transition-colors ${
-                      isStaged ? 'bg-blue-50/70' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => stageProductForQuantity(product)}
-                      className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
+          {/* Product Quick-Pick List (gọn 3-5 sản phẩm) */}
+          <div className="border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] text-slate-600">
+              <span className="font-semibold text-slate-700">
+                Chọn sản phẩm ({filteredProducts.length})
+              </span>
+              <span>Cuộn để xem thêm</span>
+            </div>
+            <div className="divide-y divide-slate-200 max-h-[248px] overflow-y-auto">
+              {filteredProducts.length === 0 ? (
+                <div className="py-8 px-4 text-center">
+                  <p className="text-sm font-medium text-slate-800">
+                    Không tìm thấy sản phẩm phù hợp
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Thử tìm theo từ khóa khác, mã SKU hoặc chọn lại nhóm hàng.
+                  </p>
+                </div>
+              ) : (
+                filteredProducts.map((product) => {
+                  const isStaged = pendingProduct?.id === product.id;
+                  return (
+                    <div
+                      key={product.id}
+                      className={`flex items-center justify-between gap-2.5 px-2.5 py-1.5 transition-colors ${
+                        isStaged ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                      }`}
                     >
-                      <div className="w-11 h-11 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden shrink-0">
-                        <SafeImage
-                          src={product.image}
-                          alt={product.name}
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-semibold text-slate-900 truncate">
-                          {product.name}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate tabular-nums">
-                          <span className="font-mono">{product.sku}</span>
-                          {product.barcode ? ` · ${product.barcode}` : ''}
-                          {' · '}
-                          Tồn: {product.stock} {product.unit}
-                        </p>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <p className="text-sm font-bold text-blue-700 tabular-nums">
-                          {formatVnd(product.price)}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          /{product.unit}
-                        </p>
-                      </div>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => stageProductForQuantity(product)}
+                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
+                      >
+                        <div className="w-9 h-9 rounded-md border border-slate-200 bg-slate-50 overflow-hidden shrink-0">
+                          <SafeImage
+                            src={product.image}
+                            alt={product.name}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate leading-tight">
+                            {product.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate tabular-nums leading-tight mt-0.5">
+                            <span className="font-mono">{product.sku}</span>
+                            {product.barcode ? ` · ${product.barcode}` : ''}
+                            {' · '}
+                            Tồn: {product.stock} {product.unit}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="text-xs sm:text-sm font-bold text-blue-700 tabular-nums leading-tight">
+                            {formatVnd(product.price)}
+                          </p>
+                          <p className="text-[10px] text-slate-500 leading-tight">
+                            /{product.unit}
+                          </p>
+                        </div>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        commitProductToActiveTab(
-                          product,
-                          product.variants[0] ?? 'Tiêu chuẩn',
-                          1,
-                        );
-                        setScanFeedback(`Đã thêm nhanh 1 × ${product.name}.`);
-                      }}
-                      aria-label={`Thêm nhanh 1 ${product.name}`}
-                      title="Thêm nhanh +1"
-                      className="inline-flex items-center justify-center min-w-[40px] min-h-[40px] px-2.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shrink-0 cursor-pointer"
-                    >
-                      +1
-                    </button>
-                  </div>
-                );
-              })
-            )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          commitProductToActiveTab(
+                            product,
+                            product.variants[0] ?? 'Tiêu chuẩn',
+                            1,
+                          );
+                          setScanFeedback(`Đã thêm nhanh 1 × ${product.name}.`);
+                        }}
+                        aria-label={`Thêm nhanh 1 ${product.name}`}
+                        title="Thêm nhanh +1"
+                        className="inline-flex items-center justify-center min-w-[36px] min-h-[34px] px-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shrink-0 cursor-pointer"
+                      >
+                        +1
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
         </div>
 

@@ -511,6 +511,11 @@ export function OrdersPage({
                           <p className="font-mono font-semibold text-slate-900">
                             {order.orderCode}
                           </p>
+                          {order.orderType === 'wholesale' && (
+                            <span className="mt-1 inline-block px-2 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                              Bán buôn · {order.priceTierName || 'Giá sỉ'}
+                            </span>
+                          )}
                           <p className="mt-1 text-xs text-slate-500 tabular-nums">
                             {order.createdAt || 'Vừa đặt'}
                           </p>

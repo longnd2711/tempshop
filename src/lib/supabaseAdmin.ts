@@ -1,7 +1,9 @@
 import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
 import { getSupabaseClient } from './supabaseClient';
+import { isValidUuid, removeOrdersFromStoredCache } from './supabaseOrders';
 import { mapSupabaseRowToCategory, mapSupabaseRowToProduct } from './supabaseProducts';
 import { normalizeExtraFees, sumExtraFees } from '../utils/adminLogic';
+import { DEFAULT_PRICE_TIERS } from '../utils/wholesaleLogic';
 import type {
   AdminUser,
   CashVoucherCategory,
@@ -11,7 +13,10 @@ import type {
   CategoryNode,
   CustomerRecord,
   ExtraFeeItem,
+  OrderRecord,
+  PriceTierRecord,
   Product,
+  ProductTierPriceRecord,
   PurchaseOrderItem,
   PurchaseOrderRecord,
   PurchasePackOption,
@@ -42,6 +47,11 @@ function getAdminConfig() {
     import.meta.env.VITE_SUPABASE_ORDERS_TABLE?.trim() || 'orders';
   const cashVouchersTable =
     import.meta.env.VITE_SUPABASE_CASH_VOUCHERS_TABLE?.trim() || 'cash_vouchers';
+  const priceTiersTable =
+    import.meta.env.VITE_SUPABASE_PRICE_TIERS_TABLE?.trim() || 'price_tiers';
+  const productTierPricesTable =
+    import.meta.env.VITE_SUPABASE_PRODUCT_TIER_PRICES_TABLE?.trim() ||
+    'product_tier_prices';
 
   return {
     supabaseUrl,
@@ -55,6 +65,8 @@ function getAdminConfig() {
     suppliersTable,
     ordersTable,
     cashVouchersTable,
+    priceTiersTable,
+    productTierPricesTable,
   };
 }
 
@@ -231,6 +243,7 @@ export function mapSupabaseCustomerRow(row: Record<string, unknown>): CustomerRe
       Number.isFinite(Number(row.credit_limit))
         ? Number(row.credit_limit)
         : null,
+    defaultPriceTierId: parseNullableText(row.default_price_tier_id),
     notes: String(row.notes ?? ''),
     totalOrders: Number(row.total_orders ?? 0),
     totalSpent: Number(row.total_spent ?? 0),
@@ -286,6 +299,7 @@ export interface UpsertCustomerInput {
   bankName?: string | null;
   email?: string | null;
   creditLimit?: number | null;
+  defaultPriceTierId?: string | null;
   notes: string;
 }
 
@@ -326,6 +340,9 @@ export async function upsertAdminCustomer(
         Number.isFinite(Number(input.creditLimit))
           ? Math.max(0, Number(input.creditLimit))
           : null,
+      default_price_tier_id: isValidUuid(input.defaultPriceTierId)
+        ? input.defaultPriceTierId
+        : null,
     };
 
     const runSave = (payloadToSend: Record<string, unknown>) =>
@@ -337,6 +354,21 @@ export async function upsertAdminCustomer(
         .single();
 
     let { data, error } = await runSave(extendedPayload);
+
+    if (error && /default_price_tier_id/i.test(error.message)) {
+      if (extendedPayload.default_price_tier_id === null) {
+        const withoutTier = { ...extendedPayload };
+        delete withoutTier.default_price_tier_id;
+        const retryWithoutTier = await runSave(withoutTier);
+        data = retryWithoutTier.data;
+        error = retryWithoutTier.error;
+      } else {
+        return {
+          errorMessage:
+            'Bảng customers trên Supabase chưa có cột default_price_tier_id. Vui lòng chạy script db_creat/upgrade_schema_08.sql trong Supabase SQL Editor.',
+        };
+      }
+    }
 
     if (
       error &&
@@ -1684,4 +1716,645 @@ export async function deleteCashVoucherInSupabase(
     };
   }
 }
+
+export interface BulkDeleteResult {
+  ok: boolean;
+  deletedCount: number;
+  adjustedProductCount: number;
+  deletedVoucherCount: number;
+  errorMessage?: string;
+}
+
+export async function adminBulkDeleteOrdersInSupabase(input: {
+  orderIds: string[];
+  orderCodes: string[];
+  adjustStock: boolean;
+  deleteLinkedVouchers?: boolean;
+}): Promise<BulkDeleteResult> {
+  const cleanOrderCodes = Array.from(
+    new Set(input.orderCodes.map((c) => c.trim()).filter(Boolean)),
+  );
+  const remoteUuids = Array.from(
+    new Set(input.orderIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+
+  if (remoteUuids.length === 0 && cleanOrderCodes.length === 0) {
+    return {
+      ok: true,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+    };
+  }
+
+  const { supabaseUrl, supabaseAnonKey, ordersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    removeOrdersFromStoredCache(input.orderIds, cleanOrderCodes);
+    return {
+      ok: true,
+      deletedCount: cleanOrderCodes.length || input.orderIds.length,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+    };
+  }
+
+  if (remoteUuids.length === 0) {
+    removeOrdersFromStoredCache(input.orderIds, cleanOrderCodes);
+    return {
+      ok: true,
+      deletedCount: cleanOrderCodes.length,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase.rpc('admin_bulk_delete_orders', {
+      p_order_ids: remoteUuids,
+      p_adjust_stock: Boolean(input.adjustStock),
+      p_delete_linked_vouchers: input.deleteLinkedVouchers !== false,
+    });
+
+    if (!error && data) {
+      removeOrdersFromStoredCache(input.orderIds, cleanOrderCodes);
+      const resObj = data as Record<string, unknown>;
+      return {
+        ok: true,
+        deletedCount: Number(resObj.deleted_count ?? remoteUuids.length),
+        adjustedProductCount: Number(resObj.adjusted_products ?? 0),
+        deletedVoucherCount: Number(resObj.deleted_vouchers ?? 0),
+      };
+    }
+
+    if (
+      error &&
+      /admin_bulk_delete_orders|function|schema cache/i.test(error.message)
+    ) {
+      if (input.adjustStock) {
+        return {
+          ok: false,
+          deletedCount: 0,
+          adjustedProductCount: 0,
+          deletedVoucherCount: 0,
+          errorMessage:
+            'Cần chạy script db_creat/upgrade_schema_07.sql trong Supabase SQL Editor để hỗ trợ xóa đơn hàng hàng loạt kèm điều chỉnh tồn kho.',
+        };
+      }
+      const delRes = await supabase
+        .from(ordersTable)
+        .delete()
+        .in('id', remoteUuids);
+      if (delRes.error) {
+        return {
+          ok: false,
+          deletedCount: 0,
+          adjustedProductCount: 0,
+          deletedVoucherCount: 0,
+          errorMessage: delRes.error.message,
+        };
+      }
+      removeOrdersFromStoredCache(input.orderIds, cleanOrderCodes);
+      return {
+        ok: true,
+        deletedCount: remoteUuids.length,
+        adjustedProductCount: 0,
+        deletedVoucherCount: 0,
+      };
+    }
+
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage: error?.message ?? 'Không thể xóa hàng loạt đơn hàng.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi xóa hàng loạt đơn hàng',
+    };
+  }
+}
+
+export async function adminBulkDeletePurchaseOrdersInSupabase(input: {
+  poIds: string[];
+  adjustStock: boolean;
+  deleteLinkedVouchers?: boolean;
+}): Promise<BulkDeleteResult> {
+  const remoteUuids = Array.from(
+    new Set(input.poIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteUuids.length === 0) {
+    return {
+      ok: true,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+    };
+  }
+
+  const { supabaseUrl, supabaseAnonKey, purchaseOrdersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage: 'Chưa cấu hình Supabase.',
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase.rpc(
+      'admin_bulk_delete_purchase_orders',
+      {
+        p_po_ids: remoteUuids,
+        p_adjust_stock: Boolean(input.adjustStock),
+        p_delete_linked_vouchers: input.deleteLinkedVouchers !== false,
+      },
+    );
+
+    if (!error && data) {
+      const resObj = data as Record<string, unknown>;
+      return {
+        ok: true,
+        deletedCount: Number(resObj.deleted_count ?? remoteUuids.length),
+        adjustedProductCount: Number(resObj.adjusted_products ?? 0),
+        deletedVoucherCount: Number(resObj.deleted_vouchers ?? 0),
+      };
+    }
+
+    if (
+      error &&
+      /admin_bulk_delete_purchase_orders|function|schema cache/i.test(
+        error.message,
+      )
+    ) {
+      if (input.adjustStock) {
+        return {
+          ok: false,
+          deletedCount: 0,
+          adjustedProductCount: 0,
+          deletedVoucherCount: 0,
+          errorMessage:
+            'Cần chạy script db_creat/upgrade_schema_07.sql trong Supabase SQL Editor để hỗ trợ xóa phiếu nhập hàng loạt kèm hoàn tác tồn kho.',
+        };
+      }
+      const delRes = await supabase
+        .from(purchaseOrdersTable)
+        .delete()
+        .in('id', remoteUuids);
+      if (delRes.error) {
+        return {
+          ok: false,
+          deletedCount: 0,
+          adjustedProductCount: 0,
+          deletedVoucherCount: 0,
+          errorMessage: delRes.error.message,
+        };
+      }
+      return {
+        ok: true,
+        deletedCount: remoteUuids.length,
+        adjustedProductCount: 0,
+        deletedVoucherCount: 0,
+      };
+    }
+
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage: error?.message ?? 'Không thể xóa hàng loạt phiếu nhập hàng.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : 'Lỗi xóa hàng loạt phiếu nhập hàng',
+    };
+  }
+}
+
+export function mapPriceTierRow(row: Record<string, unknown>): PriceTierRecord {
+  return {
+    id: String(row.id ?? ''),
+    code: String(row.code ?? ''),
+    name: String(row.name ?? ''),
+    discountPercent: Math.min(100, Math.max(0, Number(row.discount_percent ?? 0) || 0)),
+    sortOrder: Number(row.sort_order ?? 0) || 0,
+    isDefault: Boolean(row.is_default),
+    isActive: row.is_active !== false,
+    notes: String(row.notes ?? ''),
+  };
+}
+
+export async function fetchPriceTiers(): Promise<{
+  priceTiers: PriceTierRecord[];
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey, priceTiersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return {
+      priceTiers: DEFAULT_PRICE_TIERS,
+      errorMessage: 'Chưa cấu hình Supabase, đang dùng bảng giá mặc định trên máy.',
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase
+      .from(priceTiersTable)
+      .select('*')
+      .order('sort_order', { ascending: true })
+      .order('name', { ascending: true });
+
+    if (error) {
+      return {
+        priceTiers: DEFAULT_PRICE_TIERS,
+        errorMessage: /price_tiers|schema cache|does not exist/i.test(error.message)
+          ? 'Chưa có bảng price_tiers trên Supabase. Hãy chạy script db_creat/upgrade_schema_08.sql trong Supabase SQL Editor (hiện đang dùng bảng giá mẫu tạm thời).'
+          : error.message,
+      };
+    }
+
+    const mapped = (data ?? []).map((row) =>
+      mapPriceTierRow(row as Record<string, unknown>),
+    );
+    return {
+      priceTiers: mapped.length > 0 ? mapped : DEFAULT_PRICE_TIERS,
+    };
+  } catch (err) {
+    return {
+      priceTiers: DEFAULT_PRICE_TIERS,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi tải danh sách bảng giá',
+    };
+  }
+}
+
+export async function upsertPriceTier(input: {
+  id?: string;
+  code: string;
+  name: string;
+  discountPercent: number;
+  sortOrder: number;
+  isDefault: boolean;
+  isActive: boolean;
+  notes: string;
+}): Promise<{ priceTier?: PriceTierRecord; errorMessage?: string }> {
+  const { supabaseUrl, supabaseAnonKey, priceTiersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const cleanCode = input.code
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_');
+    if (!cleanCode || !input.name.trim()) {
+      return { errorMessage: 'Cần nhập mã bảng giá và tên bảng giá.' };
+    }
+
+    if (input.isDefault) {
+      await supabase
+        .from(priceTiersTable)
+        .update({ is_default: false })
+        .neq('code', cleanCode);
+    }
+
+    const payload = {
+      code: cleanCode,
+      name: input.name.trim(),
+      discount_percent: Math.min(
+        100,
+        Math.max(0, Number(input.discountPercent) || 0),
+      ),
+      sort_order: Number(input.sortOrder) || 0,
+      is_default: Boolean(input.isDefault),
+      is_active: Boolean(input.isActive),
+      notes: input.notes.trim(),
+    };
+
+    const query =
+      input.id && isValidUuid(input.id)
+        ? supabase
+            .from(priceTiersTable)
+            .update(payload)
+            .eq('id', input.id)
+            .select()
+            .single()
+        : supabase.from(priceTiersTable).insert(payload).select().single();
+
+    const { data, error } = await query;
+    if (error || !data) {
+      return {
+        errorMessage: /price_tiers|schema cache|does not exist/i.test(
+          error?.message ?? '',
+        )
+          ? 'Chưa có bảng price_tiers trên Supabase. Hãy chạy script db_creat/upgrade_schema_08.sql trong Supabase SQL Editor.'
+          : error?.message ?? 'Không thể lưu bảng giá.',
+      };
+    }
+
+    return { priceTier: mapPriceTierRow(data as Record<string, unknown>) };
+  } catch (err) {
+    return {
+      errorMessage: err instanceof Error ? err.message : 'Lỗi lưu bảng giá',
+    };
+  }
+}
+
+export async function deletePriceTier(
+  tierId: string,
+): Promise<{ errorMessage?: string }> {
+  if (!isValidUuid(tierId)) {
+    return { errorMessage: 'Không thể xóa bảng giá mẫu chưa đồng bộ Supabase.' };
+  }
+  const { supabaseUrl, supabaseAnonKey, priceTiersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { error } = await supabase
+      .from(priceTiersTable)
+      .delete()
+      .eq('id', tierId);
+    return error ? { errorMessage: error.message } : {};
+  } catch (err) {
+    return {
+      errorMessage: err instanceof Error ? err.message : 'Lỗi xóa bảng giá',
+    };
+  }
+}
+
+export async function fetchProductTierPrices(): Promise<{
+  productTierPrices: ProductTierPriceRecord[];
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey, productTierPricesTable } =
+    getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { productTierPrices: [] };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase
+      .from(productTierPricesTable)
+      .select('id, product_id, price_tier_id, price');
+
+    if (error) {
+      return {
+        productTierPrices: [],
+        errorMessage: /product_tier_prices|schema cache|does not exist/i.test(
+          error.message,
+        )
+          ? undefined
+          : error.message,
+      };
+    }
+
+    return {
+      productTierPrices: (data ?? []).map((row) => {
+        const rec = row as Record<string, unknown>;
+        return {
+          id: typeof rec.id === 'string' ? rec.id : undefined,
+          productId: String(rec.product_id ?? ''),
+          priceTierId: String(rec.price_tier_id ?? ''),
+          price: Math.max(0, Number(rec.price ?? 0) || 0),
+        };
+      }),
+    };
+  } catch (err) {
+    return {
+      productTierPrices: [],
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi tải giá sỉ theo sản phẩm',
+    };
+  }
+}
+
+export async function upsertProductTierPrices(
+  entries: Array<{ productId: string; priceTierId: string; price: number | null }>,
+): Promise<{ savedCount: number; deletedCount: number; errorMessage?: string }> {
+  const { supabaseUrl, supabaseAnonKey, productTierPricesTable } =
+    getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { savedCount: 0, deletedCount: 0, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  const toUpsert = entries.filter(
+    (e) =>
+      isValidUuid(e.productId) &&
+      isValidUuid(e.priceTierId) &&
+      e.price !== null &&
+      Number.isFinite(Number(e.price)) &&
+      Number(e.price) >= 0,
+  );
+  const toDelete = entries.filter(
+    (e) => isValidUuid(e.productId) && isValidUuid(e.priceTierId) && e.price === null,
+  );
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+
+    if (toUpsert.length > 0) {
+      const payload = toUpsert.map((e) => ({
+        product_id: e.productId,
+        price_tier_id: e.priceTierId,
+        price: Math.max(0, Math.round(Number(e.price))),
+      }));
+      const { error } = await supabase
+        .from(productTierPricesTable)
+        .upsert(payload, { onConflict: 'product_id,price_tier_id' });
+      if (error) {
+        return {
+          savedCount: 0,
+          deletedCount: 0,
+          errorMessage: /product_tier_prices|schema cache|does not exist/i.test(
+            error.message,
+          )
+            ? 'Chưa có bảng product_tier_prices trên Supabase. Hãy chạy script db_creat/upgrade_schema_08.sql trong Supabase SQL Editor.'
+            : error.message,
+        };
+      }
+    }
+
+    for (const del of toDelete) {
+      const { error } = await supabase
+        .from(productTierPricesTable)
+        .delete()
+        .eq('product_id', del.productId)
+        .eq('price_tier_id', del.priceTierId);
+      if (error) {
+        return {
+          savedCount: toUpsert.length,
+          deletedCount: 0,
+          errorMessage: error.message,
+        };
+      }
+    }
+
+    return {
+      savedCount: toUpsert.length,
+      deletedCount: toDelete.length,
+    };
+  } catch (err) {
+    return {
+      savedCount: 0,
+      deletedCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi lưu bảng giá sản phẩm',
+    };
+  }
+}
+
+export async function createWholesaleOrderInSupabase(
+  order: OrderRecord,
+): Promise<{
+  order: OrderRecord;
+  synced: boolean;
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { order, synced: false };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) {
+      return {
+        order,
+        synced: false,
+        errorMessage: 'Phiên đăng nhập quản lý đã hết hạn.',
+      };
+    }
+
+    const itemPayloads = order.items.map((item) => ({
+      product_id: isValidUuid(item.productId) ? item.productId : null,
+      sku: item.sku,
+      product_name: item.name,
+      variant: item.variant,
+      unit: item.unit,
+      unit_price: item.unitPrice,
+      quantity: item.quantity,
+      conversion_factor: Math.max(0.01, Number(item.conversionFactor ?? 1) || 1),
+      discount_percent: Math.max(0, Number(item.discountPercent ?? 0) || 0),
+      discount_amount: Math.max(0, Number(item.discountAmount ?? 0) || 0),
+      line_total: Math.round(item.unitPrice * item.quantity),
+      image_url: item.image || null,
+    }));
+
+    const normalizedExtraFees = normalizeExtraFees(order.extraFees);
+    const { data, error } = await supabase.rpc('create_wholesale_order', {
+      p_order_code: order.orderCode,
+      p_customer_id: isValidUuid(order.customerId) ? order.customerId : null,
+      p_customer_name: order.customerName,
+      p_phone: order.phone,
+      p_delivery_method: order.deliveryMethod,
+      p_address: order.address,
+      p_note: order.note,
+      p_payment_method: order.paymentMethod,
+      p_price_tier_id: isValidUuid(order.priceTierId) ? order.priceTierId : null,
+      p_price_tier_name: order.priceTierName ?? 'Bán buôn',
+      p_items: itemPayloads,
+      p_discount_amount: Math.max(0, Number(order.discountAmount ?? 0)),
+      p_extra_fees: normalizedExtraFees,
+      p_paid_amount:
+        order.paidAmount !== undefined && order.paidAmount !== null
+          ? Math.max(0, Number(order.paidAmount))
+          : null,
+      p_mark_completed: order.status === 'completed',
+    });
+
+    if (error || !data) {
+      const msg = error?.message ?? 'Không thể lưu phiếu xuất bán buôn.';
+      return {
+        order,
+        synced: false,
+        errorMessage: /create_wholesale_order|function|schema cache/i.test(msg)
+          ? 'Chưa có hàm create_wholesale_order trên Supabase. Vui lòng chạy script db_creat/upgrade_schema_08.sql trong Supabase SQL Editor.'
+          : msg,
+      };
+    }
+
+    const rpcData = data as Record<string, unknown>;
+    const orderUuid =
+      typeof rpcData.id === 'string' && rpcData.id ? rpcData.id : order.id;
+    const customerUuid =
+      typeof rpcData.customer_id === 'string' && rpcData.customer_id
+        ? rpcData.customer_id
+        : order.customerId;
+
+    return {
+      order: {
+        ...order,
+        id: orderUuid,
+        customerId: customerUuid ?? null,
+        subtotal:
+          rpcData.subtotal !== undefined
+            ? Number(rpcData.subtotal)
+            : order.subtotal,
+        discountAmount:
+          rpcData.discount_amount !== undefined
+            ? Number(rpcData.discount_amount)
+            : order.discountAmount,
+        extraFeeTotal:
+          rpcData.extra_fee_total !== undefined
+            ? Number(rpcData.extra_fee_total)
+            : order.extraFeeTotal,
+        total:
+          rpcData.total_amount !== undefined
+            ? Number(rpcData.total_amount)
+            : order.total,
+        paidAmount:
+          rpcData.paid_amount !== undefined
+            ? Number(rpcData.paid_amount)
+            : order.paidAmount,
+        isPaid:
+          rpcData.is_paid !== undefined ? Boolean(rpcData.is_paid) : order.isPaid,
+        orderType: 'wholesale',
+        priceTierId:
+          typeof rpcData.price_tier_id === 'string' && rpcData.price_tier_id
+            ? rpcData.price_tier_id
+            : order.priceTierId,
+        priceTierName:
+          typeof rpcData.price_tier_name === 'string' && rpcData.price_tier_name
+            ? rpcData.price_tier_name
+            : order.priceTierName,
+        syncedToSupabase: true,
+      },
+      synced: true,
+    };
+  } catch (err) {
+    return {
+      order,
+      synced: false,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi kết nối Supabase khi xuất bán buôn',
+    };
+  }
+}
+
+
 
