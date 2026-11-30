@@ -82,7 +82,7 @@ jobs:
 
       - name: Build for https://longnd2711.github.io/shop/
         env:
-          VITE_BASE_PATH: "/shop/"
+          VITE_BASE_PATH: "/"
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_SUPABASE_PRODUCTS_TABLE: ${{ secrets.VITE_SUPABASE_PRODUCTS_TABLE || 'public_products' }}
@@ -100,3 +100,4 @@ jobs:
           publish_dir: ./dist
           force_orphan: true
           commit_message: "chore: deploy production build from private repo"
+          cname: vpphuonglong.com
