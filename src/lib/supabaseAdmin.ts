@@ -2,7 +2,13 @@ import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
 import { getSupabaseClient } from './supabaseClient';
 import { isValidUuid, removeOrdersFromStoredCache } from './supabaseOrders';
 import { mapSupabaseRowToCategory, mapSupabaseRowToProduct } from './supabaseProducts';
-import { normalizeExtraFees, sumExtraFees } from '../utils/adminLogic';
+import {
+  generateVoucherCode,
+  getPurchaseOrderRemainingDebt,
+  normalizeExtraFees,
+  sumExtraFees,
+} from '../utils/adminLogic';
+import { sortProductsByNewest } from '../utils/shopLogic';
 import { DEFAULT_PRICE_TIERS } from '../utils/wholesaleLogic';
 import type {
   AdminUser,
@@ -679,34 +685,42 @@ export async function fetchAdminProducts(
 
   try {
     const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from(adminProductsTable)
       .select('*')
       .order('updated_at', { ascending: false });
+
+    if (error && /updated_at/i.test(error.message)) {
+      const retry = await supabase.from(adminProductsTable).select('*');
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       return { products: [], errorMessage: error.message };
     }
 
     const categoryMap = new Map(categories.map((c) => [c.id, c]));
-    const products = (data ?? []).map((row, idx) => {
-      const rec = row as Record<string, unknown>;
-      const catId =
-        typeof rec.category_id === 'string' ? rec.category_id : null;
-      const matchedCat = catId ? categoryMap.get(catId) : undefined;
-      const mapped = mapSupabaseRowToProduct(
-        {
-          ...rec,
-          category_name: matchedCat?.name ?? rec.category_name,
-          category_slug: matchedCat?.slug ?? rec.category_slug,
-        },
-        idx,
-      );
-      return {
-        ...mapped,
-        isActive: rec.is_active !== false,
-      };
-    });
+    const products = sortProductsByNewest(
+      (data ?? []).map((row, idx) => {
+        const rec = row as Record<string, unknown>;
+        const catId =
+          typeof rec.category_id === 'string' ? rec.category_id : null;
+        const matchedCat = catId ? categoryMap.get(catId) : undefined;
+        const mapped = mapSupabaseRowToProduct(
+          {
+            ...rec,
+            category_name: matchedCat?.name ?? rec.category_name,
+            category_slug: matchedCat?.slug ?? rec.category_slug,
+          },
+          idx,
+        );
+        return {
+          ...mapped,
+          isActive: rec.is_active !== false,
+        };
+      }),
+    );
 
     return { products };
   } catch (err) {
@@ -2355,6 +2369,272 @@ export async function createWholesaleOrderInSupabase(
     };
   }
 }
+
+export async function bulkUpdateAdminProducts(input: {
+  productIds: string[];
+  isActive?: boolean;
+  minStock?: number | null;
+  maxStock?: number | null;
+}): Promise<{ updatedCount: number; errorMessage?: string }> {
+  const remoteIds = Array.from(
+    new Set(input.productIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteIds.length === 0) {
+    return { updatedCount: 0, errorMessage: 'Không có mã hàng hợp lệ để cập nhật.' };
+  }
+
+  const { supabaseUrl, supabaseAnonKey, adminProductsTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { updatedCount: 0, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  const payload: Record<string, unknown> = {};
+  if (typeof input.isActive === 'boolean') {
+    payload.is_active = input.isActive;
+  }
+  if (input.minStock !== undefined) {
+    payload.min_stock =
+      input.minStock !== null && Number.isFinite(Number(input.minStock))
+        ? Math.max(0, Number(input.minStock))
+        : null;
+  }
+  if (input.maxStock !== undefined) {
+    payload.max_stock =
+      input.maxStock !== null && Number.isFinite(Number(input.maxStock))
+        ? Math.max(0, Number(input.maxStock))
+        : null;
+  }
+
+  if (Object.keys(payload).length === 0) {
+    return { updatedCount: 0, errorMessage: 'Chưa có trường nào được chọn để cập nhật.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    let { error } = await supabase
+      .from(adminProductsTable)
+      .update(payload)
+      .in('id', remoteIds);
+
+    if (error && /min_stock/i.test(error.message) && payload.min_stock === null) {
+      const retry = await supabase
+        .from(adminProductsTable)
+        .update({ ...payload, min_stock: 0 })
+        .in('id', remoteIds);
+      error = retry.error;
+    }
+
+    if (error) {
+      return { updatedCount: 0, errorMessage: error.message };
+    }
+    return { updatedCount: remoteIds.length };
+  } catch (err) {
+    return {
+      updatedCount: 0,
+      errorMessage: err instanceof Error ? err.message : 'Lỗi cập nhật hàng loạt hàng hóa',
+    };
+  }
+}
+
+export async function bulkDeleteAdminProducts(
+  productIds: string[],
+): Promise<{ deletedCount: number; errorMessage?: string }> {
+  const remoteIds = Array.from(
+    new Set(productIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteIds.length === 0) {
+    return { deletedCount: 0, errorMessage: 'Không có hàng hóa hợp lệ để xóa.' };
+  }
+  const { supabaseUrl, supabaseAnonKey, adminProductsTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { deletedCount: 0, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { error } = await supabase
+      .from(adminProductsTable)
+      .delete()
+      .in('id', remoteIds);
+    if (error) {
+      return { deletedCount: 0, errorMessage: error.message };
+    }
+    return { deletedCount: remoteIds.length };
+  } catch (err) {
+    return {
+      deletedCount: 0,
+      errorMessage: err instanceof Error ? err.message : 'Lỗi xóa hàng loạt hàng hóa',
+    };
+  }
+}
+
+export async function bulkDeletePurchaseOrdersAutoStock(
+  poIds: string[],
+): Promise<BulkDeleteResult> {
+  const remoteUuids = Array.from(
+    new Set(poIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteUuids.length === 0) {
+    return {
+      ok: true,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+    };
+  }
+
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage: 'Chưa cấu hình Supabase.',
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase.rpc(
+      'bulk_delete_purchase_orders_auto_stock',
+      { p_po_ids: remoteUuids },
+    );
+
+    if (error) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        adjustedProductCount: 0,
+        deletedVoucherCount: 0,
+        errorMessage: /bulk_delete_purchase_orders_auto_stock|function|schema cache/i.test(
+          error.message,
+        )
+          ? 'Cần chạy script db_creat/upgrade_schema_10.sql trong Supabase SQL Editor để xóa phiếu nhập hàng kèm tự động hoàn tác tồn kho.'
+          : error.message,
+      };
+    }
+
+    const resObj = (data ?? {}) as Record<string, unknown>;
+    return {
+      ok: true,
+      deletedCount: Number(resObj.deleted_count ?? remoteUuids.length),
+      adjustedProductCount: Number(resObj.adjusted_products ?? 0),
+      deletedVoucherCount: Number(resObj.deleted_vouchers ?? 0),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : 'Lỗi xóa hàng loạt phiếu nhập hàng',
+    };
+  }
+}
+
+export async function bulkUpdatePurchaseOrdersNote(
+  poIds: string[],
+  note: string,
+): Promise<{ updatedCount: number; errorMessage?: string }> {
+  const remoteUuids = Array.from(
+    new Set(poIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteUuids.length === 0) {
+    return { updatedCount: 0, errorMessage: 'Chưa chọn phiếu nhập hợp lệ.' };
+  }
+  const { supabaseUrl, supabaseAnonKey, purchaseOrdersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { updatedCount: 0, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { error } = await supabase
+      .from(purchaseOrdersTable)
+      .update({ note: note.trim() })
+      .in('id', remoteUuids);
+    if (error) {
+      return { updatedCount: 0, errorMessage: error.message };
+    }
+    return { updatedCount: remoteUuids.length };
+  } catch (err) {
+    return {
+      updatedCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi cập nhật ghi chú phiếu nhập',
+    };
+  }
+}
+
+export async function bulkSettlePurchaseOrdersPaid(
+  purchaseOrders: PurchaseOrderRecord[],
+  existingVoucherCodes: string[],
+): Promise<{ settledCount: number; totalPaidAmount: number; errorMessage?: string }> {
+  const usedCodes = [...existingVoucherCodes];
+  let settledCount = 0;
+  let totalPaidAmount = 0;
+  const now = new Date();
+
+  for (const po of purchaseOrders) {
+    const debt = getPurchaseOrderRemainingDebt(po);
+    if (debt <= 0) continue;
+    const code = generateVoucherCode('payment', now, usedCodes);
+    usedCodes.push(code);
+    const res = await createCashVoucherInSupabase({
+      voucherCode: code,
+      voucherType: 'payment',
+      category: 'supplier_debt',
+      amount: debt,
+      paymentMethod: 'cash',
+      supplierId: po.supplierId ?? null,
+      purchaseOrderId: po.id ?? null,
+      relatedCode: po.poCode,
+      counterpartyName: po.supplierName || 'Nhà cung cấp',
+      note: `Chi trả công nợ phiếu nhập ${po.poCode}`,
+    });
+    if (res.errorMessage) {
+      return {
+        settledCount,
+        totalPaidAmount,
+        errorMessage: `Lỗi thanh toán phiếu ${po.poCode}: ${res.errorMessage}`,
+      };
+    }
+    settledCount += 1;
+    totalPaidAmount += debt;
+  }
+
+  return { settledCount, totalPaidAmount };
+}
+
+export async function bulkDeleteCashVouchersInSupabase(
+  voucherIds: string[],
+): Promise<{ deletedCount: number; errorMessage?: string }> {
+  const remoteUuids = Array.from(
+    new Set(voucherIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteUuids.length === 0) {
+    return { deletedCount: 0, errorMessage: 'Chưa chọn phiếu thu/chi hợp lệ.' };
+  }
+
+  let deletedCount = 0;
+  for (const id of remoteUuids) {
+    const res = await deleteCashVoucherInSupabase(id);
+    if (!res.ok) {
+      return {
+        deletedCount,
+        errorMessage: res.errorMessage ?? 'Không thể xóa phiếu thu/chi.',
+      };
+    }
+    deletedCount += 1;
+  }
+
+  return { deletedCount };
+}
+
 
 
 

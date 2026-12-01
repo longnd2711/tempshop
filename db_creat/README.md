@@ -12,5 +12,8 @@ Mỗi lần nâng cấp cấu trúc database, hệ thống sẽ thêm 1 file đ�
 - `db_creat/upgrade_schema_03.sql` – `upgrade_schema_06.sql`: Mở rộng POS nhiều đơn, trạng thái giao hàng/thanh toán, phụ phí, Sổ quỹ Thu/Chi & Công nợ, xóa/gộp khách hàng.
 - `db_creat/upgrade_schema_07.sql`: Bổ sung RPC quản lý hàng loạt dành riêng cho `admin` (`admin_bulk_delete_orders`, `admin_bulk_delete_purchase_orders`) hỗ trợ tùy chọn điều chỉnh tồn kho.
 - `db_creat/upgrade_schema_08.sql`: Bổ sung hệ thống nhiều bảng giá bán buôn (`price_tiers`, `product_tier_prices`, `customers.default_price_tier_id`), RPC `create_wholesale_order` dành cho `manager`/`admin`, và tự động trừ/hoàn tồn kho theo đơn hàng (`stock_deducted`, nhân hệ số `conversion_factor`).
+- `db_creat/upgrade_schema_09.sql`: Cập nhật view `public_products` để công khai `stock_quantity` (tồn kho) và `ordered_quantity` (khách đã đặt) cho tất cả khách truy cập trang chủ.
+- `db_creat/upgrade_schema_10.sql`: Thêm cột `updated_at` vào view `public_products` để hỗ trợ sắp xếp mặc định theo hàng hóa mới nhất / cập nhật gần nhất; bổ sung các hàm RPC thao tác hàng loạt tự động cộng trừ tồn kho và công nợ (`bulk_update_orders_status`, `bulk_delete_orders_auto_stock`, `bulk_delete_purchase_orders_auto_stock`).
+- `db_creat/upgrade_schema_11.sql`: Bổ sung bảng `public.shop_settings` lưu thông tin cửa hàng, SEO tiêu đề, nội dung/bật-tắt các khối trang chủ và mẫu in đặt hàng / mẫu in hóa đơn bán hàng (chỉ `admin` được chỉnh sửa).
 
 > Nếu DB trước đó đã chạy bản gộp cũ (`supabase_schema.sql` hoặc `upgrade_schema.sql`), khi có nâng cấp mới chỉ cần chạy các file `upgrade_schema_XX.sql` từ mốc mới trở đi.

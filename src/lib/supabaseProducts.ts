@@ -2,8 +2,9 @@ import { getSupabaseClient } from './supabaseClient';
 import { PRODUCTS } from '../data/catalog';
 import type { CategoryNode, Product } from '../types/shop';
 import { normalizePurchasePackOptions } from '../utils/adminLogic';
+import { sortProductsByNewest } from '../utils/shopLogic';
 
-export const CATALOG_CACHE_STORAGE_KEY = 'vpp_huong_long_catalog_cache_v3';
+export const CATALOG_CACHE_STORAGE_KEY = 'vpp_huong_long_catalog_cache_v5';
 export const BACKGROUND_SYNC_INTERVAL_MS = 10 * 60 * 1000;
 
 export interface CatalogCachePayload {
@@ -190,6 +191,8 @@ export function mapSupabaseRowToProduct(
     description: descriptionText,
     notes,
     featuredTag: parseOptionalString(row.featured_tag),
+    createdAtIso: parseOptionalString(row.created_at),
+    updatedAtIso: parseOptionalString(row.updated_at),
   };
 }
 
@@ -309,8 +312,10 @@ export async function fetchCatalogFromSupabase(): Promise<CatalogFetchResult> {
       };
     }
 
-    const mappedProducts = rawProductRows.map((row, idx) =>
-      mapSupabaseRowToProduct(row as Record<string, unknown>, idx),
+    const mappedProducts = sortProductsByNewest(
+      rawProductRows.map((row, idx) =>
+        mapSupabaseRowToProduct(row as Record<string, unknown>, idx),
+      ),
     );
 
     return {

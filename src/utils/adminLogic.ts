@@ -22,7 +22,7 @@ import type {
   SupplierRecord,
   UserRole,
 } from '../types/shop';
-import { normalizeVietnameseText } from './shopLogic';
+import { getProductActivityTimestamp, normalizeVietnameseText } from './shopLogic';
 
 export function canAccessAdminTab(
   role: UserRole | null | undefined,
@@ -30,7 +30,7 @@ export function canAccessAdminTab(
 ): boolean {
   if (!role) return false;
   if (role === 'admin') return true;
-  if (role === 'manager') return tab !== 'users' && tab !== 'bulk';
+  if (role === 'manager') return tab !== 'users' && tab !== 'bulk' && tab !== 'settings';
   return tab === 'orders' || tab === 'customers' || tab === 'cashbook';
 }
 
@@ -38,7 +38,17 @@ export function getAllowedAdminTabs(
   role: UserRole | null | undefined,
 ): AdminTab[] {
   if (role === 'admin') {
-    return ['orders', 'wholesale', 'customers', 'products', 'purchases', 'cashbook', 'users', 'bulk'];
+    return [
+      'orders',
+      'wholesale',
+      'customers',
+      'products',
+      'purchases',
+      'cashbook',
+      'users',
+      'bulk',
+      'settings',
+    ];
   }
   if (role === 'manager') {
     return ['orders', 'wholesale', 'customers', 'products', 'purchases', 'cashbook'];
@@ -52,6 +62,10 @@ export function canManageUsers(role: UserRole | null | undefined): boolean {
 }
 
 export function canBulkManageShop(role: UserRole | null | undefined): boolean {
+  return role === 'admin';
+}
+
+export function canManageShopSettings(role: UserRole | null | undefined): boolean {
   return role === 'admin';
 }
 
@@ -98,6 +112,9 @@ export function parseAdminRouteFromHash(hash: string): {
   }
   if (normalized.startsWith('#/admin/bulk')) {
     return { page: 'admin', tab: 'bulk' };
+  }
+  if (normalized.startsWith('#/admin/settings')) {
+    return { page: 'admin', tab: 'settings' };
   }
   if (
     normalized.startsWith('#/admin') ||
@@ -1339,6 +1356,7 @@ export function buildNeedImportCandidates(
     return (
       rank(a.reason) - rank(b.reason) ||
       a.netAvailable - b.netAvailable ||
+      getProductActivityTimestamp(b.product) - getProductActivityTimestamp(a.product) ||
       a.product.name.localeCompare(b.product.name, 'vi')
     );
   });
@@ -1942,6 +1960,89 @@ export function filterCustomersForBulk(
     return true;
   });
 }
+
+export type BulkProductActiveMode = 'keep' | 'show' | 'hide';
+export type BulkProductStockBoundMode = 'keep' | 'set' | 'clear';
+
+export interface BulkProductUpdateInput {
+  productIds: string[];
+  activeMode: BulkProductActiveMode;
+  minStockMode: BulkProductStockBoundMode;
+  minStockValue: string;
+  maxStockMode: BulkProductStockBoundMode;
+  maxStockValue: string;
+}
+
+export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
+  productIds: string[];
+  isActive?: boolean;
+  minStock?: number | null;
+  maxStock?: number | null;
+  errorMessage?: string;
+} {
+  const cleanIds = Array.from(
+    new Set(input.productIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (cleanIds.length === 0) {
+    return {
+      productIds: [],
+      errorMessage: 'Vui lòng chọn ít nhất 1 hàng hóa để cập nhật.',
+    };
+  }
+
+  const result: {
+    productIds: string[];
+    isActive?: boolean;
+    minStock?: number | null;
+    maxStock?: number | null;
+  } = {
+    productIds: cleanIds,
+  };
+
+  if (input.activeMode === 'show') result.isActive = true;
+  else if (input.activeMode === 'hide') result.isActive = false;
+
+  if (input.minStockMode === 'clear') {
+    result.minStock = null;
+  } else if (input.minStockMode === 'set') {
+    const parsed = parseNullableStockBound(input.minStockValue);
+    if (parsed === null) {
+      return {
+        productIds: cleanIds,
+        errorMessage: 'Vui lòng nhập giá trị Tồn nhỏ nhất hợp lệ (>= 0).',
+      };
+    }
+    result.minStock = parsed;
+  }
+
+  if (input.maxStockMode === 'clear') {
+    result.maxStock = null;
+  } else if (input.maxStockMode === 'set') {
+    const parsed = parseNullableStockBound(input.maxStockValue);
+    if (parsed === null) {
+      return {
+        productIds: cleanIds,
+        errorMessage: 'Vui lòng nhập giá trị Tồn lớn nhất hợp lệ (>= 0).',
+      };
+    }
+    result.maxStock = parsed;
+  }
+
+  if (
+    result.isActive === undefined &&
+    result.minStock === undefined &&
+    result.maxStock === undefined
+  ) {
+    return {
+      productIds: cleanIds,
+      errorMessage:
+        'Vui lòng chọn ít nhất 1 thay đổi (Hiển thị trang chủ, Tồn nhỏ nhất hoặc Tồn lớn nhất).',
+    };
+  }
+
+  return result;
+}
+
 
 
 

@@ -4,15 +4,20 @@ import {
   CheckCircle2,
   ClipboardList,
   Clock,
+  Pencil,
+  Plus,
   PlusSquare,
+  Printer,
   RefreshCw,
   Search,
+  Trash2,
   Truck,
   Wallet,
   X,
 } from 'lucide-react';
 import {
   filterOrders,
+  type BulkOrderAction,
   type ConfirmFilter,
   type DeliveryFilter,
   type PayFilter,
@@ -20,12 +25,21 @@ import {
 import type {
   CategoryNode,
   CustomerRecord,
+  DeliveryMethod,
   OrderRecord,
+  PaymentMethod,
   Product,
   QuickVoucherDraft,
+  ShopSettings,
   UserRole,
 } from '../types/shop';
 import {
+  downloadOrderTemplateExcel,
+  exportOrdersToExcel,
+  parseOrdersImportWorkbook,
+} from '../utils/adminExcelLogic';
+import {
+  canManageInventory,
   canViewRevenueChart,
   clampOrderFromDateForRole,
   getOrderDefaultDateRangePreset,
@@ -35,6 +49,11 @@ import {
 } from '../utils/adminLogic';
 import { loadPosTabsState } from '../utils/posLogic';
 import { formatVnd } from '../utils/shopLogic';
+import {
+  DEFAULT_SHOP_SETTINGS,
+  printOrderDocument,
+} from '../utils/shopSettings';
+import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { RevenueChartCard } from './RevenueChartCard';
 import { StaffPosPanel } from './StaffPosPanel';
 
@@ -44,6 +63,7 @@ interface OrdersPageProps {
   categories?: CategoryNode[];
   customers: CustomerRecord[];
   userRole?: UserRole;
+  shopSettings?: ShopSettings;
   isLoading: boolean;
   notice?: string;
   loginNonce?: number;
@@ -62,6 +82,23 @@ interface OrdersPageProps {
     synced: boolean;
     errorMessage?: string;
   }>;
+  onBulkUpdateOrders?: (
+    orders: OrderRecord[],
+    action: BulkOrderAction,
+    meta?: {
+      note?: string;
+      deliveryMethod?: DeliveryMethod;
+      paymentMethod?: PaymentMethod;
+    },
+  ) => Promise<{ ok: boolean; errorMessage?: string }>;
+  onBulkDeleteOrders?: (
+    orders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    deletedCount: number;
+    adjustedProductCount: number;
+    errorMessage?: string;
+  }>;
 }
 
 export function OrdersPage({
@@ -70,6 +107,7 @@ export function OrdersPage({
   categories = [],
   customers,
   userRole,
+  shopSettings = DEFAULT_SHOP_SETTINGS,
   isLoading,
   notice,
   loginNonce = 0,
@@ -82,6 +120,8 @@ export function OrdersPage({
   onOpenCashVoucher,
   onCreateOrder,
   onUpdateOrder,
+  onBulkUpdateOrders,
+  onBulkDeleteOrders,
 }: OrdersPageProps) {
   const [viewMode, setViewMode] = useState<'list' | 'pos'>('pos');
   const [draftTabCount, setDraftTabCount] = useState<number>(
@@ -92,6 +132,14 @@ export function OrdersPage({
     nonce: number;
   } | null>(null);
   const [query, setQuery] = useState('');
+  const [selectedOrderKeys, setSelectedOrderKeys] = useState<string[]>([]);
+  const [isBulkMetaOpen, setIsBulkMetaOpen] = useState(false);
+  const [bulkNoteInput, setBulkNoteInput] = useState('');
+  const [bulkDeliveryInput, setBulkDeliveryInput] = useState<'' | DeliveryMethod>('');
+  const [bulkPaymentInput, setBulkPaymentInput] = useState<'' | PaymentMethod>('');
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [isBulkSubmitting, setIsBulkSubmitting] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     if (loginNonce > 0 || posOpenNonce > 0) {
@@ -167,6 +215,124 @@ export function OrdersPage({
   }, [filteredOrders]);
 
   const showRevenueChart = canViewRevenueChart(userRole);
+  const canDeleteOrders = canManageInventory(userRole);
+
+  const getOrderKey = (order: OrderRecord) => order.id ?? order.orderCode;
+  const selectedKeySet = useMemo(
+    () => new Set(selectedOrderKeys),
+    [selectedOrderKeys],
+  );
+  const selectedOrders = useMemo(
+    () => filteredOrders.filter((o) => selectedKeySet.has(getOrderKey(o))),
+    [filteredOrders, selectedKeySet],
+  );
+  const allVisibleSelected =
+    filteredOrders.length > 0 && selectedOrders.length === filteredOrders.length;
+
+  useEffect(() => {
+    setConfirmBulkDelete(false);
+  }, [selectedOrderKeys.length, viewMode]);
+
+  const handleToggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedOrderKeys([]);
+    } else {
+      setSelectedOrderKeys(filteredOrders.map(getOrderKey));
+    }
+  };
+
+  const handleToggleSelectOrder = (key: string) => {
+    setSelectedOrderKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+  };
+
+  const handleRunBulkOrderAction = async (action: BulkOrderAction) => {
+    if (!onBulkUpdateOrders || selectedOrders.length === 0) return;
+    setIsBulkSubmitting(true);
+    setBulkFeedback(null);
+    try {
+      const res = await onBulkUpdateOrders(selectedOrders, action);
+      if (!res.ok) {
+        setBulkFeedback(res.errorMessage ?? 'Không thể cập nhật hàng loạt đơn hàng.');
+        return;
+      }
+      const actionLabels: Record<BulkOrderAction, string> = {
+        confirm: 'đã xác nhận',
+        unconfirm: 'chuyển chưa xác nhận',
+        deliver: 'đã giao hàng',
+        undeliver: 'chuyển chưa giao',
+        pay: 'đã thanh toán',
+        unpay: 'chuyển chưa thanh toán',
+        cancel: 'đã hủy đơn',
+        reopen: 'đã mở lại đơn',
+        edit_meta: 'đã cập nhật thông tin',
+      };
+      setBulkFeedback(
+        `Đã cập nhật trạng thái "${actionLabels[action]}" cho ${selectedOrders.length} đơn hàng.`,
+      );
+      setSelectedOrderKeys([]);
+    } finally {
+      setIsBulkSubmitting(false);
+    }
+  };
+
+  const handleApplyBulkMeta = async () => {
+    if (!onBulkUpdateOrders || selectedOrders.length === 0) return;
+    const meta: {
+      note?: string;
+      deliveryMethod?: DeliveryMethod;
+      paymentMethod?: PaymentMethod;
+    } = {};
+    if (bulkNoteInput.trim()) meta.note = bulkNoteInput.trim();
+    if (bulkDeliveryInput) meta.deliveryMethod = bulkDeliveryInput;
+    if (bulkPaymentInput) meta.paymentMethod = bulkPaymentInput;
+    if (
+      meta.note === undefined &&
+      !meta.deliveryMethod &&
+      !meta.paymentMethod
+    ) {
+      setBulkFeedback('Vui lòng nhập ghi chú hoặc chọn hình thức giao/thanh toán để sửa.');
+      return;
+    }
+    setIsBulkSubmitting(true);
+    setBulkFeedback(null);
+    try {
+      const res = await onBulkUpdateOrders(selectedOrders, 'edit_meta', meta);
+      if (!res.ok) {
+        setBulkFeedback(res.errorMessage ?? 'Không thể sửa hàng loạt thông tin đơn.');
+        return;
+      }
+      setBulkFeedback(`Đã cập nhật thông tin cho ${selectedOrders.length} đơn hàng.`);
+      setIsBulkMetaOpen(false);
+      setBulkNoteInput('');
+      setBulkDeliveryInput('');
+      setBulkPaymentInput('');
+      setSelectedOrderKeys([]);
+    } finally {
+      setIsBulkSubmitting(false);
+    }
+  };
+
+  const handleConfirmBulkDeleteOrders = async () => {
+    if (!onBulkDeleteOrders || selectedOrders.length === 0) return;
+    setIsBulkSubmitting(true);
+    setBulkFeedback(null);
+    try {
+      const res = await onBulkDeleteOrders(selectedOrders);
+      setConfirmBulkDelete(false);
+      if (!res.ok) {
+        setBulkFeedback(res.errorMessage ?? 'Không thể xóa hàng loạt đơn hàng.');
+        return;
+      }
+      setBulkFeedback(
+        `Đã xóa ${res.deletedCount} đơn hàng và tự động hoàn tác tồn kho (${res.adjustedProductCount} sản phẩm).`,
+      );
+      setSelectedOrderKeys([]);
+    } finally {
+      setIsBulkSubmitting(false);
+    }
+  };
 
   const handleOpenOrderInPos = (order: OrderRecord) => {
     setOrderToOpenInPos((prev) => ({
@@ -229,18 +395,28 @@ export function OrdersPage({
           </div>
 
           {viewMode === 'list' && (
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={isLoading}
-              className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`w-4 h-4 shrink-0 ${isLoading ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isLoading ? 'Đang tải...' : 'Làm mới đơn hàng'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setViewMode('pos')}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>+ Thêm đơn</span>
+              </button>
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={isLoading}
+                className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 shrink-0 ${isLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{isLoading ? 'Đang tải...' : 'Làm mới đơn hàng'}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -250,6 +426,7 @@ export function OrdersPage({
           products={products}
           customers={customers}
           orders={orders}
+          shopSettings={shopSettings}
           pendingOrderToLoad={orderToOpenInPos}
           onCreateOrder={onCreateOrder}
           onUpdateOrder={onUpdateOrder}
@@ -291,6 +468,51 @@ export function OrdersPage({
             >
               {notice}
             </div>
+          )}
+
+          {userRole === 'admin' && (
+            <AdminExcelToolbar<OrderRecord>
+              entityLabel="đơn hàng"
+              onDownloadTemplate={downloadOrderTemplateExcel}
+              onExportExcel={() => exportOrdersToExcel(orders)}
+              exportCount={orders.length}
+              parseImportFile={(data, fileName) =>
+                parseOrdersImportWorkbook(data, fileName, products, orders)
+              }
+              previewColumns={[
+                { label: 'Mã đơn' },
+                { label: 'Khách hàng' },
+                { label: 'Số dòng', align: 'right' },
+                { label: 'Tổng tiền', align: 'right' },
+              ]}
+              getPreviewCells={(row) => [
+                row.orderCode,
+                `${row.customerName || 'Khách lẻ'}${row.phone ? ` (${row.phone})` : ''}`,
+                String(row.items.length),
+                formatVnd(row.total),
+              ]}
+              onCommitImport={async (rows) => {
+                let successCount = 0;
+                let errorCount = 0;
+                const errors: string[] = [];
+                for (let idx = 0; idx < rows.length; idx++) {
+                  const row = rows[idx];
+                  const res = await onCreateOrder(row);
+                  if (!res.synced) {
+                    errorCount += 1;
+                    errors.push(
+                      `Dòng ${idx + 1} (${row.orderCode}): ${res.errorMessage || 'Chưa đồng bộ được đơn hàng.'}`,
+                    );
+                  } else {
+                    successCount += 1;
+                  }
+                }
+                if (successCount > 0) {
+                  onRefresh();
+                }
+                return { successCount, errorCount, errors };
+              }}
+            />
           )}
 
           <div className="space-y-3">
@@ -453,6 +675,207 @@ export function OrdersPage({
             )}
           </div>
 
+          {(bulkFeedback || selectedOrders.length > 0) && (
+            <div className="p-3.5 bg-blue-50/80 border border-blue-200 rounded-xl space-y-2.5">
+              {bulkFeedback && (
+                <div
+                  role="status"
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-blue-950 bg-white border border-blue-200 rounded-lg"
+                >
+                  <span>{bulkFeedback}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBulkFeedback(null)}
+                    aria-label="Đóng thông báo thao tác hàng loạt"
+                    className="p-0.5 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {selectedOrders.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-blue-950">
+                    Đã chọn <strong>{selectedOrders.length}</strong> đơn hàng
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onBulkUpdateOrders && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('confirm')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Xác nhận
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('deliver')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Đã giao
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('pay')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Đã thanh toán
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('unpay')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Chưa thanh toán
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('cancel')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Hủy đơn
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('reopen')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Mở lại
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => setIsBulkMetaOpen((prev) => !prev)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <Pencil className="w-3 h-3" aria-hidden="true" />
+                          <span>Sửa thông tin</span>
+                        </button>
+                      </>
+                    )}
+
+                    {canDeleteOrders && onBulkDeleteOrders && (
+                      confirmBulkDelete ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleConfirmBulkDeleteOrders()}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {isBulkSubmitting
+                              ? 'Đang xóa...'
+                              : 'Xác nhận xóa & hoàn tồn kho'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkDelete(false)}
+                            className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => setConfirmBulkDelete(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Xóa hàng loạt</span>
+                        </button>
+                      )
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOrderKeys([])}
+                      className="px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                    >
+                      Bỏ chọn
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isBulkMetaOpen && selectedOrders.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-blue-200 items-end">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Ghi chú mới (tùy chọn)
+                    </label>
+                    <input
+                      type="text"
+                      value={bulkNoteInput}
+                      onChange={(e) => setBulkNoteInput(e.target.value)}
+                      placeholder="Giữ nguyên nếu để trống"
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Hình thức giao
+                    </label>
+                    <select
+                      value={bulkDeliveryInput}
+                      onChange={(e) =>
+                        setBulkDeliveryInput(e.target.value as '' | DeliveryMethod)
+                      }
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                    >
+                      <option value="">-- Giữ nguyên --</option>
+                      <option value="delivery">Giao tận nơi</option>
+                      <option value="pickup">Nhận tại CT2.1111</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Phương thức thanh toán
+                    </label>
+                    <select
+                      value={bulkPaymentInput}
+                      onChange={(e) =>
+                        setBulkPaymentInput(e.target.value as '' | PaymentMethod)
+                      }
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                    >
+                      <option value="">-- Giữ nguyên --</option>
+                      <option value="cod">Tiền mặt / COD</option>
+                      <option value="transfer">Chuyển khoản</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBulkSubmitting}
+                      onClick={() => void handleApplyBulkMeta()}
+                      className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      Áp dụng
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsBulkMetaOpen(false)}
+                      className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                    >
+                      Đóng
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
             {filteredOrders.length === 0 ? (
               <div className="py-14 px-6 text-center">
@@ -488,10 +911,19 @@ export function OrdersPage({
               <div className="overflow-x-auto">
                 <table
                   data-testid="orders-table"
-                  className="w-full min-w-[980px] text-left border-collapse"
+                  className="w-full min-w-[1020px] text-left border-collapse"
                 >
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-3.5 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={handleToggleSelectAllVisible}
+                          aria-label="Chọn tất cả đơn hàng đang hiển thị"
+                          className="w-4 h-4 accent-blue-700 cursor-pointer"
+                        />
+                      </th>
                       <th className="py-3.5 px-4 whitespace-nowrap">Mã đơn / Thời gian</th>
                       <th className="py-3.5 px-4">Khách hàng &amp; Địa chỉ</th>
                       <th className="py-3.5 px-4">Chi tiết mặt hàng</th>
@@ -499,18 +931,41 @@ export function OrdersPage({
                       <th className="py-3.5 px-4 whitespace-nowrap">Xác nhận</th>
                       <th className="py-3.5 px-4 whitespace-nowrap">Giao hàng</th>
                       <th className="py-3.5 px-4 whitespace-nowrap">Thanh toán</th>
+                      <th className="py-3.5 px-4 text-right whitespace-nowrap">In phiếu</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredOrders.map((order) => (
+                    {filteredOrders.map((order) => {
+                      const orderKey = getOrderKey(order);
+                      const isSelected = selectedKeySet.has(orderKey);
+                      return (
                       <tr
-                        key={order.id ?? order.orderCode}
-                        className="hover:bg-slate-50/70 align-top"
+                        key={orderKey}
+                        className={`hover:bg-slate-50/70 align-top ${
+                          isSelected ? 'bg-blue-50/40' : ''
+                        }`}
                       >
+                        <td
+                          className="py-4 px-3 w-10 text-center"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => handleToggleSelectOrder(orderKey)}
+                            aria-label={`Chọn đơn ${order.orderCode}`}
+                            className="w-4 h-4 accent-blue-700 cursor-pointer"
+                          />
+                        </td>
                         <td className="py-4 px-4 whitespace-nowrap">
                           <p className="font-mono font-semibold text-slate-900">
                             {order.orderCode}
                           </p>
+                          {order.status === 'cancelled' && (
+                            <span className="mt-1 mr-1 inline-block px-2 py-0.5 text-[10px] font-semibold bg-rose-50 text-rose-800 border border-rose-200 rounded">
+                              Đã hủy
+                            </span>
+                          )}
                           {order.orderType === 'wholesale' && (
                             <span className="mt-1 inline-block px-2 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
                               Bán buôn · {order.priceTierName || 'Giá sỉ'}
@@ -706,8 +1161,36 @@ export function OrdersPage({
                               )}
                           </div>
                         </td>
+
+                        <td className="py-4 px-4 whitespace-nowrap text-right">
+                          <div className="inline-flex flex-col items-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                printOrderDocument(order, shopSettings, 'order')
+                              }
+                              title="In phiếu đặt hàng"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>In đặt</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                printOrderDocument(order, shopSettings, 'invoice')
+                              }
+                              title="In hóa đơn bán hàng"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>In HĐ</span>
+                            </button>
+                          </div>
+                        </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

@@ -14,10 +14,13 @@ import {
 import { getGoogleDriveAccessToken } from '../lib/googleDriveAuth';
 import { renameDriveFilesForSkuChange } from '../lib/googleDriveSync';
 import {
+  bulkDeleteAdminProducts,
+  bulkUpdateAdminProducts,
   deleteAdminCategory,
   deleteAdminProduct,
   upsertAdminCategory,
   upsertAdminProduct,
+  type UpsertProductInput,
 } from '../lib/supabaseAdmin';
 import { renameSupabaseProductImagesForSku } from '../lib/supabaseStorage';
 import type {
@@ -25,20 +28,34 @@ import type {
   Product,
   ProductStockFilter,
   PurchasePackOption,
+  UserRole,
 } from '../types/shop';
 import {
+  downloadProductTemplateExcel,
+  exportProductsToExcel,
+  parseProductsImportWorkbook,
+} from '../utils/adminExcelLogic';
+import {
+  buildBulkProductUpdatePayload,
   formatVariantsInput,
   matchesProductStockFilter,
   normalizePurchasePackOptions,
   parseImageUrlsInput,
   parseVariantsInput,
   slugifyVietnamese,
+  type BulkProductActiveMode,
+  type BulkProductStockBoundMode,
 } from '../utils/adminLogic';
 import {
   DEFAULT_DRIVE_FOLDER_NAME,
   normalizeSkuMatchKey,
 } from '../utils/imageSyncLogic';
-import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  formatVnd,
+  normalizeVietnameseText,
+  sortProductsByNewest,
+} from '../utils/shopLogic';
+import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { ImageFolderScannerModal } from './ImageFolderScannerModal';
 import { ProductImageUploader } from './ProductImageUploader';
 import { SafeImage } from './SafeImage';
@@ -46,6 +63,7 @@ import { SafeImage } from './SafeImage';
 interface ProductsAdminPanelProps {
   products: Product[];
   categories: CategoryNode[];
+  userRole?: UserRole;
   isLoading: boolean;
   notice?: string;
   onRefresh: () => Promise<void>;
@@ -122,6 +140,7 @@ const EMPTY_CATEGORY_FORM: CategoryFormState = {
 export function ProductsAdminPanel({
   products,
   categories,
+  userRole = 'manager',
   isLoading,
   notice,
   onRefresh,
@@ -133,6 +152,15 @@ export function ProductsAdminPanel({
     'all',
   );
   const [filterStock, setFilterStock] = useState<ProductStockFilter>('all');
+  const [sortBy, setSortBy] = useState<'newest' | 'name-asc' | 'price-asc' | 'price-desc'>('newest');
+  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
+  const [bulkActiveMode, setBulkActiveMode] = useState<BulkProductActiveMode>('keep');
+  const [bulkMinMode, setBulkMinMode] = useState<BulkProductStockBoundMode>('keep');
+  const [bulkMinVal, setBulkMinVal] = useState('');
+  const [bulkMaxMode, setBulkMaxMode] = useState<BulkProductStockBoundMode>('keep');
+  const [bulkMaxVal, setBulkMaxVal] = useState('');
+  const [isBulkApplying, setIsBulkApplying] = useState(false);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
 
   const [isProductFormOpen, setIsProductFormOpen] = useState(false);
   const [productForm, setProductForm] =
@@ -200,7 +228,7 @@ export function ProductsAdminPanel({
 
   const filteredProducts = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
-    return products.filter((p) => {
+    const filtered = products.filter((p) => {
       if (filterCategoryId !== 'all' && p.categoryId !== filterCategoryId) {
         return false;
       }
@@ -213,7 +241,104 @@ export function ProductsAdminPanel({
       );
       return hay.includes(norm);
     });
-  }, [products, searchQuery, filterCategoryId, filterActive, filterStock]);
+
+    if (sortBy === 'newest') {
+      return sortProductsByNewest(filtered);
+    }
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'price-asc') return a.price - b.price;
+      if (sortBy === 'price-desc') return b.price - a.price;
+      return a.name.localeCompare(b.name, 'vi');
+    });
+  }, [products, searchQuery, filterCategoryId, filterActive, filterStock, sortBy]);
+
+  const validSelectedProductIds = useMemo(() => {
+    const existingSet = new Set(products.map((p) => p.id));
+    return selectedProductIds.filter((id) => existingSet.has(id));
+  }, [products, selectedProductIds]);
+
+  const selectedProductIdSet = useMemo(
+    () => new Set(validSelectedProductIds),
+    [validSelectedProductIds],
+  );
+
+  const allVisibleSelected =
+    filteredProducts.length > 0 &&
+    filteredProducts.every((p) => selectedProductIdSet.has(p.id));
+
+  const toggleSelectAllVisible = () => {
+    const visibleIds = filteredProducts.map((p) => p.id);
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleIds);
+      setSelectedProductIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedProductIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    }
+    setConfirmBulkDelete(false);
+  };
+
+  const toggleSelectProduct = (productId: string) => {
+    setSelectedProductIds((prev) =>
+      prev.includes(productId)
+        ? prev.filter((id) => id !== productId)
+        : [...prev, productId],
+    );
+    setConfirmBulkDelete(false);
+  };
+
+  const handleApplyBulkProductUpdate = async () => {
+    const built = buildBulkProductUpdatePayload({
+      productIds: validSelectedProductIds,
+      activeMode: bulkActiveMode,
+      minStockMode: bulkMinMode,
+      minStockValue: bulkMinVal,
+      maxStockMode: bulkMaxMode,
+      maxStockValue: bulkMaxVal,
+    });
+    if (built.errorMessage) {
+      setStatusFeedback(built.errorMessage);
+      return;
+    }
+
+    setIsBulkApplying(true);
+    try {
+      const res = await bulkUpdateAdminProducts(built);
+      if (res.errorMessage) {
+        setStatusFeedback(`Không thể cập nhật hàng loạt: ${res.errorMessage}`);
+        return;
+      }
+      setStatusFeedback(
+        `Đã cập nhật hàng loạt ${res.updatedCount} mặt hàng.`,
+      );
+      setSelectedProductIds([]);
+      setBulkActiveMode('keep');
+      setBulkMinMode('keep');
+      setBulkMinVal('');
+      setBulkMaxMode('keep');
+      setBulkMaxVal('');
+      await onRefresh();
+    } finally {
+      setIsBulkApplying(false);
+    }
+  };
+
+  const handleBulkDeleteProducts = async () => {
+    if (validSelectedProductIds.length === 0) return;
+    setIsBulkApplying(true);
+    try {
+      const res = await bulkDeleteAdminProducts(validSelectedProductIds);
+      setConfirmBulkDelete(false);
+      if (res.errorMessage) {
+        setStatusFeedback(`Không thể xóa hàng hóa: ${res.errorMessage}`);
+        return;
+      }
+      setStatusFeedback(`Đã xóa ${res.deletedCount} hàng hóa đã chọn.`);
+      setSelectedProductIds([]);
+      await onRefresh();
+    } finally {
+      setIsBulkApplying(false);
+    }
+  };
 
   const stats = useMemo(() => {
     const totalProducts = products.length;
@@ -653,6 +778,51 @@ export function ProductsAdminPanel({
 
       {subTab === 'products' ? (
         <div className="space-y-4">
+          {userRole === 'admin' && (
+            <AdminExcelToolbar<UpsertProductInput>
+              entityLabel="hàng hóa"
+              onDownloadTemplate={downloadProductTemplateExcel}
+              onExportExcel={() => exportProductsToExcel(products, categories)}
+              exportCount={products.length}
+              parseImportFile={(data, fileName) =>
+                parseProductsImportWorkbook(data, fileName, products, categories)
+              }
+              previewColumns={[
+                { label: 'SKU' },
+                { label: 'Tên hàng hóa' },
+                { label: 'Giá bán', align: 'right' },
+                { label: 'Giá nhập', align: 'right' },
+                { label: 'Tồn kho', align: 'right' },
+              ]}
+              getPreviewCells={(row) => [
+                row.sku,
+                row.name,
+                formatVnd(row.sellingPrice),
+                formatVnd(row.costPrice),
+                String(row.stockQuantity),
+              ]}
+              onCommitImport={async (rows) => {
+                let successCount = 0;
+                let errorCount = 0;
+                const errors: string[] = [];
+                for (let idx = 0; idx < rows.length; idx++) {
+                  const row = rows[idx];
+                  const res = await upsertAdminProduct(row);
+                  if (res.errorMessage) {
+                    errorCount += 1;
+                    errors.push(`Dòng ${idx + 1} (${row.sku}): ${res.errorMessage}`);
+                  } else {
+                    successCount += 1;
+                  }
+                }
+                if (successCount > 0) {
+                  await onRefresh();
+                }
+                return { successCount, errorCount, errors };
+              }}
+            />
+          )}
+
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="relative w-full md:w-80">
               <label htmlFor="admin-products-search" className="sr-only">
@@ -723,8 +893,179 @@ export function ProductsAdminPanel({
                 <option value="below-min">Tồn dưới mức tối thiểu</option>
                 <option value="out-of-stock">Tồn kho &lt;= 0</option>
               </select>
+
+              <select
+                aria-label="Sắp xếp hàng hóa"
+                data-testid="products-sort-select"
+                value={sortBy}
+                onChange={(e) =>
+                  setSortBy(
+                    e.target.value as
+                      | 'newest'
+                      | 'name-asc'
+                      | 'price-asc'
+                      | 'price-desc',
+                  )
+                }
+                className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 cursor-pointer"
+              >
+                <option value="newest">Cập nhật gần nhất</option>
+                <option value="name-asc">Theo tên (A–Z)</option>
+                <option value="price-asc">Giá thấp đến cao</option>
+                <option value="price-desc">Giá cao đến thấp</option>
+              </select>
             </div>
           </div>
+
+          {validSelectedProductIds.length > 0 && (
+            <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-sm font-bold text-blue-900 tabular-nums">
+                    Đã chọn {validSelectedProductIds.length} hàng hóa
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedProductIds([]);
+                      setConfirmBulkDelete(false);
+                    }}
+                    className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                  >
+                    Bỏ chọn
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isBulkApplying}
+                    onClick={() => void handleApplyBulkProductUpdate()}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {isBulkApplying
+                        ? 'Đang cập nhật...'
+                        : `Áp dụng sửa (${validSelectedProductIds.length} SP)`}
+                    </span>
+                  </button>
+
+                  {confirmBulkDelete ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBulkApplying}
+                        onClick={() => void handleBulkDeleteProducts()}
+                        className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer disabled:opacity-60"
+                      >
+                        Xác nhận xóa {validSelectedProductIds.length} SP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkDelete(false)}
+                        className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBulkApplying}
+                      onClick={() => setConfirmBulkDelete(true)}
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Xóa hàng loạt</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Hiển thị trang chủ
+                  </label>
+                  <select
+                    aria-label="Sửa trạng thái hiển thị hàng loạt"
+                    value={bulkActiveMode}
+                    onChange={(e) =>
+                      setBulkActiveMode(e.target.value as BulkProductActiveMode)
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="keep">Giữ nguyên</option>
+                    <option value="show">Hiện lên trang chủ</option>
+                    <option value="hide">Ẩn khỏi trang chủ</option>
+                  </select>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Tồn nhỏ nhất (Min)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Chế độ sửa tồn nhỏ nhất"
+                      value={bulkMinMode}
+                      onChange={(e) =>
+                        setBulkMinMode(e.target.value as BulkProductStockBoundMode)
+                      }
+                      className="flex-1 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                    >
+                      <option value="keep">Giữ nguyên</option>
+                      <option value="set">Đặt giá trị</option>
+                      <option value="clear">Xóa (bỏ giới hạn)</option>
+                    </select>
+                    {bulkMinMode === 'set' && (
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={bulkMinVal}
+                        onChange={(e) => setBulkMinVal(e.target.value)}
+                        placeholder="VD: 5"
+                        className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Tồn lớn nhất (Max)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Chế độ sửa tồn lớn nhất"
+                      value={bulkMaxMode}
+                      onChange={(e) =>
+                        setBulkMaxMode(e.target.value as BulkProductStockBoundMode)
+                      }
+                      className="flex-1 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                    >
+                      <option value="keep">Giữ nguyên</option>
+                      <option value="set">Đặt giá trị</option>
+                      <option value="clear">Xóa (bỏ giới hạn)</option>
+                    </select>
+                    {bulkMaxMode === 'set' && (
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={bulkMaxVal}
+                        onChange={(e) => setBulkMaxVal(e.target.value)}
+                        placeholder="VD: 50"
+                        className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
             {filteredProducts.length === 0 ? (
@@ -740,9 +1081,18 @@ export function ProductsAdminPanel({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[960px] text-left border-collapse">
+                <table className="w-full min-w-[980px] text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectAllVisible}
+                          aria-label="Chọn tất cả hàng hóa đang hiển thị"
+                          className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                        />
+                      </th>
                       <th className="py-3 px-4">Sản phẩm</th>
                       <th className="py-3 px-4">Mã / Nhóm hàng</th>
                       <th className="py-3 px-4 text-right">Giá nhập</th>
@@ -766,17 +1116,33 @@ export function ProductsAdminPanel({
                           : product.stock <= 0;
                       const orderedQty = product.orderedQuantity ?? 0;
                       const baseUnitLabel = product.baseUnit ?? product.unit;
+                      const isSelected = selectedProductIdSet.has(product.id);
                       return (
                         <tr
                           key={product.id}
                           onClick={() => openEditProduct(product)}
                           title="Nhấn để chỉnh sửa hàng hóa"
                           className={`align-middle cursor-pointer transition-colors ${
-                            isInactive
-                              ? 'bg-slate-100 text-slate-500 hover:bg-slate-200/70'
-                              : 'hover:bg-blue-50/40'
+                            isSelected
+                              ? 'bg-blue-50/70'
+                              : isInactive
+                                ? 'bg-slate-100 text-slate-500 hover:bg-slate-200/70'
+                                : 'hover:bg-blue-50/40'
                           }`}
                         >
+                          <td
+                            className="py-3 px-3 text-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectProduct(product.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`Chọn hàng hóa ${product.name}`}
+                              className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                            />
+                          </td>
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-3">
                               <SafeImage
@@ -839,6 +1205,12 @@ export function ProductsAdminPanel({
                             >
                               {product.stock} {baseUnitLabel}
                             </span>
+                            {(product.minStock !== null && product.minStock !== undefined) ||
+                            (product.maxStock !== null && product.maxStock !== undefined) ? (
+                              <p className="mt-0.5 text-[11px] text-slate-400">
+                                Min: {product.minStock ?? '—'} · Max: {product.maxStock ?? '—'}
+                              </p>
+                            ) : null}
                           </td>
                           <td className="py-3 px-4 text-right tabular-nums">
                             <span

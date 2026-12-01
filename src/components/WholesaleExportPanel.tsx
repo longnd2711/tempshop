@@ -3,9 +3,12 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ClipboardList,
   Download,
   PackageCheck,
+  Pencil,
   Plus,
+  Printer,
   RefreshCw,
   Search,
   Tag,
@@ -18,22 +21,42 @@ import {
   upsertPriceTier,
   upsertProductTierPrices,
 } from '../lib/supabaseAdmin';
+import {
+  filterOrders,
+  type BulkOrderAction,
+  type LifecycleFilter,
+} from '../lib/supabaseOrders';
 import type {
   CustomerRecord,
+  DeliveryMethod,
   ExtraFeeItem,
   OrderRecord,
+  PaymentMethod,
   PriceTierRecord,
   Product,
   ProductTierPriceRecord,
+  ShopSettings,
+  UserRole,
   WholesaleDraftTab,
   WholesaleOrderItemDraft,
 } from '../types/shop';
 import {
   calculateCustomerDebtMap,
+  canManageInventory,
   EXTRA_FEE_PRESETS,
   getEffectivePurchasePackOptions,
+  getOrderPaidAmount,
+  getOrderRemainingDebt,
 } from '../utils/adminLogic';
-import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  formatVnd,
+  normalizeVietnameseText,
+  sortProductsByNewest,
+} from '../utils/shopLogic';
+import {
+  DEFAULT_SHOP_SETTINGS,
+  printOrderDocument,
+} from '../utils/shopSettings';
 import {
   applyPriceTierToWholesaleItems,
   buildOrderRecordFromWholesaleTab,
@@ -53,6 +76,8 @@ interface WholesaleExportPanelProps {
   products: Product[];
   customers: CustomerRecord[];
   orders: OrderRecord[];
+  userRole?: UserRole;
+  shopSettings?: ShopSettings;
   priceTiers: PriceTierRecord[];
   productTierPrices: ProductTierPriceRecord[];
   isLoading: boolean;
@@ -61,6 +86,24 @@ interface WholesaleExportPanelProps {
     synced: boolean;
     errorMessage?: string;
   }>;
+  onBulkUpdateOrders?: (
+    orders: OrderRecord[],
+    action: BulkOrderAction,
+    meta?: {
+      note?: string;
+      deliveryMethod?: DeliveryMethod;
+      paymentMethod?: PaymentMethod;
+    },
+  ) => Promise<{ ok: boolean; errorMessage?: string }>;
+  onBulkDeleteOrders?: (
+    orders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    deletedCount: number;
+    adjustedProductCount: number;
+    errorMessage?: string;
+  }>;
+  onRefreshOrders?: () => void;
   onRefreshPriceTiers: () => Promise<void>;
   onRefreshProducts: () => Promise<void>;
 }
@@ -102,11 +145,16 @@ export function WholesaleExportPanel({
   products,
   customers,
   orders,
+  userRole,
+  shopSettings = DEFAULT_SHOP_SETTINGS,
   priceTiers,
   productTierPrices,
   isLoading,
   notice,
   onCreateWholesaleOrder,
+  onBulkUpdateOrders,
+  onBulkDeleteOrders,
+  onRefreshOrders,
   onRefreshPriceTiers,
   onRefreshProducts,
 }: WholesaleExportPanelProps) {
@@ -125,7 +173,7 @@ export function WholesaleExportPanel({
     return wholesaleTier?.id ?? 'tier-wholesale';
   }, [selectableTiers]);
 
-  const [subMode, setSubMode] = useState<'export' | 'tiers'>('export');
+  const [subMode, setSubMode] = useState<'export' | 'history' | 'tiers'>('export');
   const [tabsState, setTabsState] = useState<{
     tabs: WholesaleDraftTab[];
     activeTabId: string;
@@ -145,6 +193,18 @@ export function WholesaleExportPanel({
     type: 'success' | 'error' | 'info';
     message: string;
   } | null>(null);
+
+  // Wholesale history state
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [historyStatusFilter, setHistoryStatusFilter] =
+    useState<LifecycleFilter>('all');
+  const [selectedHistoryKeys, setSelectedHistoryKeys] = useState<string[]>([]);
+  const [isBulkHistoryNoteOpen, setIsBulkHistoryNoteOpen] = useState(false);
+  const [bulkHistoryNote, setBulkHistoryNote] = useState('');
+  const [confirmBulkHistoryDelete, setConfirmBulkHistoryDelete] =
+    useState(false);
+  const [isHistoryBulkSubmitting, setIsHistoryBulkSubmitting] = useState(false);
+  const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
 
   // Price tier management state
   const [tierForm, setTierForm] = useState<TierFormState>(EMPTY_TIER_FORM);
@@ -440,7 +500,9 @@ export function WholesaleExportPanel({
   };
 
   const matchingProducts = useMemo(() => {
-    const activeOnly = products.filter((p) => p.isActive !== false);
+    const activeOnly = sortProductsByNewest(
+      products.filter((p) => p.isActive !== false),
+    );
     const norm = normalizeVietnameseText(productQuery);
     if (!norm) return activeOnly.slice(0, 8);
 
@@ -689,9 +751,129 @@ export function WholesaleExportPanel({
     [effectiveTiers, matrixTierId, selectableTiers],
   );
 
+  const wholesaleOrders = useMemo(
+    () => orders.filter((o) => o.orderType === 'wholesale'),
+    [orders],
+  );
+
+  const filteredWholesaleOrders = useMemo(
+    () =>
+      filterOrders(wholesaleOrders, {
+        query: historyQuery,
+        confirmFilter: 'all',
+        payFilter: 'all',
+        statusFilter: historyStatusFilter,
+        userRole,
+      }),
+    [wholesaleOrders, historyQuery, historyStatusFilter, userRole],
+  );
+
+  const getWholesaleKey = (o: OrderRecord) => o.id ?? o.orderCode;
+  const selectedHistorySet = useMemo(
+    () => new Set(selectedHistoryKeys),
+    [selectedHistoryKeys],
+  );
+  const selectedWholesaleOrders = useMemo(
+    () =>
+      filteredWholesaleOrders.filter((o) =>
+        selectedHistorySet.has(getWholesaleKey(o)),
+      ),
+    [filteredWholesaleOrders, selectedHistorySet],
+  );
+  const allWholesaleSelected =
+    filteredWholesaleOrders.length > 0 &&
+    selectedWholesaleOrders.length === filteredWholesaleOrders.length;
+  const canDeleteWholesale = canManageInventory(userRole);
+
+  const handleToggleAllWholesale = () => {
+    if (allWholesaleSelected) {
+      setSelectedHistoryKeys([]);
+    } else {
+      setSelectedHistoryKeys(filteredWholesaleOrders.map(getWholesaleKey));
+    }
+  };
+
+  const handleToggleWholesaleRow = (key: string) => {
+    setSelectedHistoryKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+  };
+
+  const handleWholesaleBulkAction = async (action: BulkOrderAction) => {
+    if (!onBulkUpdateOrders || selectedWholesaleOrders.length === 0) return;
+    setIsHistoryBulkSubmitting(true);
+    setHistoryFeedback(null);
+    try {
+      const res = await onBulkUpdateOrders(selectedWholesaleOrders, action);
+      if (!res.ok) {
+        setHistoryFeedback(
+          res.errorMessage ?? 'Không thể cập nhật hàng loạt phiếu xuất sỉ.',
+        );
+        return;
+      }
+      setHistoryFeedback(
+        `Đã cập nhật trạng thái cho ${selectedWholesaleOrders.length} phiếu xuất sỉ.`,
+      );
+      setSelectedHistoryKeys([]);
+    } finally {
+      setIsHistoryBulkSubmitting(false);
+    }
+  };
+
+  const handleApplyWholesaleBulkNote = async () => {
+    if (!onBulkUpdateOrders || selectedWholesaleOrders.length === 0) return;
+    setIsHistoryBulkSubmitting(true);
+    setHistoryFeedback(null);
+    try {
+      const res = await onBulkUpdateOrders(
+        selectedWholesaleOrders,
+        'edit_meta',
+        { note: bulkHistoryNote.trim() },
+      );
+      if (!res.ok) {
+        setHistoryFeedback(
+          res.errorMessage ?? 'Không thể cập nhật ghi chú phiếu xuất sỉ.',
+        );
+        return;
+      }
+      setHistoryFeedback(
+        `Đã cập nhật ghi chú cho ${selectedWholesaleOrders.length} phiếu xuất sỉ.`,
+      );
+      setIsBulkHistoryNoteOpen(false);
+      setBulkHistoryNote('');
+      setSelectedHistoryKeys([]);
+    } finally {
+      setIsHistoryBulkSubmitting(false);
+    }
+  };
+
+  const handleConfirmBulkDeleteWholesale = async () => {
+    if (!onBulkDeleteOrders || selectedWholesaleOrders.length === 0) return;
+    setIsHistoryBulkSubmitting(true);
+    setHistoryFeedback(null);
+    try {
+      const res = await onBulkDeleteOrders(selectedWholesaleOrders);
+      setConfirmBulkHistoryDelete(false);
+      if (!res.ok) {
+        setHistoryFeedback(
+          res.errorMessage ?? 'Không thể xóa hàng loạt phiếu xuất sỉ.',
+        );
+        return;
+      }
+      setHistoryFeedback(
+        `Đã xóa ${res.deletedCount} phiếu xuất sỉ và tự động hoàn tác tồn kho (${res.adjustedProductCount} sản phẩm).`,
+      );
+      setSelectedHistoryKeys([]);
+    } finally {
+      setIsHistoryBulkSubmitting(false);
+    }
+  };
+
   const matrixProducts = useMemo(() => {
     const norm = normalizeVietnameseText(matrixQuery);
-    const list = products.filter((p) => p.isActive !== false);
+    const list = sortProductsByNewest(
+      products.filter((p) => p.isActive !== false),
+    );
     if (!norm) return list.slice(0, 80);
     return list
       .filter((p) =>
@@ -792,6 +974,20 @@ export function WholesaleExportPanel({
             <button
               type="button"
               role="tab"
+              aria-selected={subMode === 'history'}
+              onClick={() => setSubMode('history')}
+              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer ${
+                subMode === 'history'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <ClipboardList className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Danh sách phiếu xuất ({wholesaleOrders.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={subMode === 'tiers'}
               onClick={() => setSubMode('tiers')}
               className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer ${
@@ -808,8 +1004,21 @@ export function WholesaleExportPanel({
           <button
             type="button"
             onClick={() => {
+              setSubMode('export');
+              handleAddTab();
+            }}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+          >
+            <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>+ Xuất sỉ mới</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               void onRefreshPriceTiers();
               void onRefreshProducts();
+              onRefreshOrders?.();
             }}
             disabled={isLoading}
             className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-60"
@@ -1803,6 +2012,46 @@ export function WholesaleExportPanel({
                   type="button"
                   disabled={activeTab.items.length === 0}
                   onClick={() =>
+                    printOrderDocument(
+                      buildOrderRecordFromWholesaleTab(
+                        activeTab,
+                        activeTier?.name ?? 'Bán buôn',
+                        { markCompleted: false },
+                      ),
+                      shopSettings,
+                      'order',
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[42px] px-3 py-2 text-xs sm:text-sm font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>In đặt hàng</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={activeTab.items.length === 0}
+                  onClick={() =>
+                    printOrderDocument(
+                      buildOrderRecordFromWholesaleTab(
+                        activeTab,
+                        activeTier?.name ?? 'Bán buôn',
+                        { markCompleted: true },
+                      ),
+                      shopSettings,
+                      'invoice',
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[42px] px-3 py-2 text-xs sm:text-sm font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>In hóa đơn</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={activeTab.items.length === 0}
+                  onClick={() =>
                     exportWholesaleDraftToExcel(
                       activeTab,
                       activeTier?.name ?? 'Bán buôn',
@@ -1839,8 +2088,399 @@ export function WholesaleExportPanel({
             </div>
           </div>
         </div>
+      ) : subMode === 'history' ? (
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:w-96">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+                placeholder="Tìm mã phiếu xuất, tên khách, SĐT, mặt hàng..."
+                className="w-full min-h-[42px] pl-10 pr-4 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label
+                htmlFor="wholesale-history-status"
+                className="text-xs font-medium text-slate-600"
+              >
+                Trạng thái:
+              </label>
+              <select
+                id="wholesale-history-status"
+                value={historyStatusFilter}
+                onChange={(e) =>
+                  setHistoryStatusFilter(e.target.value as LifecycleFilter)
+                }
+                className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 cursor-pointer"
+              >
+                <option value="all">Tất cả ({wholesaleOrders.length})</option>
+                <option value="pending">Chờ xác nhận</option>
+                <option value="confirmed">Đã xác nhận</option>
+                <option value="shipping">Đang giao</option>
+                <option value="completed">Hoàn tất / Đã xuất</option>
+                <option value="cancelled">Đã hủy</option>
+              </select>
+            </div>
+          </div>
+
+          {(historyFeedback || selectedWholesaleOrders.length > 0) && (
+            <div className="p-3.5 bg-blue-50/80 border border-blue-200 rounded-xl space-y-2.5">
+              {historyFeedback && (
+                <div
+                  role="status"
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-blue-950 bg-white border border-blue-200 rounded-lg"
+                >
+                  <span>{historyFeedback}</span>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFeedback(null)}
+                    aria-label="Đóng thông báo"
+                    className="p-0.5 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {selectedWholesaleOrders.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-blue-950">
+                    Đã chọn <strong>{selectedWholesaleOrders.length}</strong> phiếu xuất sỉ
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onBulkUpdateOrders && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => void handleWholesaleBulkAction('confirm')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Xác nhận
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => void handleWholesaleBulkAction('deliver')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Đã giao / Xuất kho
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => void handleWholesaleBulkAction('pay')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Đã thanh toán
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => void handleWholesaleBulkAction('unpay')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Chưa thanh toán
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => void handleWholesaleBulkAction('cancel')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Hủy phiếu
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => void handleWholesaleBulkAction('reopen')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Mở lại
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() =>
+                            setIsBulkHistoryNoteOpen((prev) => !prev)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <Pencil className="w-3 h-3" aria-hidden="true" />
+                          <span>Sửa ghi chú</span>
+                        </button>
+                      </>
+                    )}
+
+                    {canDeleteWholesale && onBulkDeleteOrders && (
+                      confirmBulkHistoryDelete ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isHistoryBulkSubmitting}
+                            onClick={() =>
+                              void handleConfirmBulkDeleteWholesale()
+                            }
+                            className="px-2.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {isHistoryBulkSubmitting
+                              ? 'Đang xóa...'
+                              : 'Xác nhận xóa & hoàn tồn kho'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkHistoryDelete(false)}
+                            className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isHistoryBulkSubmitting}
+                          onClick={() => setConfirmBulkHistoryDelete(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Xóa hàng loạt</span>
+                        </button>
+                      )
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedHistoryKeys([])}
+                      className="px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                    >
+                      Bỏ chọn
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isBulkHistoryNoteOpen && selectedWholesaleOrders.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-blue-200">
+                  <input
+                    type="text"
+                    value={bulkHistoryNote}
+                    onChange={(e) => setBulkHistoryNote(e.target.value)}
+                    placeholder="Nhập ghi chú chung cho các phiếu đã chọn..."
+                    className="flex-1 min-w-[220px] min-h-[36px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    disabled={isHistoryBulkSubmitting}
+                    onClick={() => void handleApplyWholesaleBulkNote()}
+                    className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    Áp dụng ghi chú
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+            {filteredWholesaleOrders.length === 0 ? (
+              <div className="py-12 px-6 text-center">
+                <ClipboardList
+                  className="w-9 h-9 text-slate-300 mx-auto mb-2.5"
+                  aria-hidden="true"
+                />
+                <p className="font-display text-base font-semibold text-slate-900">
+                  Chưa có phiếu xuất bán buôn nào phù hợp
+                </p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Chuyển sang tab &quot;Lập phiếu xuất sỉ&quot; hoặc nhấn &quot;+ Xuất sỉ mới&quot; để tạo phiếu mới.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[960px] text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allWholesaleSelected}
+                          onChange={handleToggleAllWholesale}
+                          aria-label="Chọn tất cả phiếu xuất bán buôn"
+                          className="w-4 h-4 accent-blue-700 cursor-pointer"
+                        />
+                      </th>
+                      <th className="py-3 px-4">Mã phiếu / Bảng giá</th>
+                      <th className="py-3 px-4">Khách hàng</th>
+                      <th className="py-3 px-4">Mặt hàng</th>
+                      <th className="py-3 px-4 text-right">Tổng tiền / Nợ</th>
+                      <th className="py-3 px-4">Trạng thái</th>
+                      <th className="py-3 px-4 text-right">In phiếu</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {filteredWholesaleOrders.map((order) => {
+                      const rowKey = getWholesaleKey(order);
+                      const isChecked = selectedHistorySet.has(rowKey);
+                      const paidAmt = getOrderPaidAmount(order);
+                      const debtAmt = getOrderRemainingDebt(order);
+                      return (
+                        <tr
+                          key={rowKey}
+                          className={`hover:bg-slate-50/70 align-top ${
+                            isChecked ? 'bg-blue-50/40' : ''
+                          }`}
+                        >
+                          <td className="py-3.5 px-3 w-10 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleToggleWholesaleRow(rowKey)}
+                              aria-label={`Chọn phiếu ${order.orderCode}`}
+                              className="w-4 h-4 accent-blue-700 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <p className="font-mono font-semibold text-slate-900">
+                              {order.orderCode}
+                            </p>
+                            <span className="mt-1 inline-block px-2 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                              {order.priceTierName || 'Giá sỉ'}
+                            </span>
+                            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                              {order.createdAt || 'Vừa tạo'}
+                            </p>
+                          </td>
+                          <td className="py-3.5 px-4 text-xs">
+                            <p className="font-semibold text-slate-900">
+                              {order.customerName || 'Khách sỉ'}
+                            </p>
+                            {order.phone && (
+                              <p className="font-mono text-slate-600 mt-0.5">
+                                {order.phone}
+                              </p>
+                            )}
+                            {order.note && (
+                              <p className="text-slate-500 italic mt-1">
+                                Ghi chú: {order.note}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-xs text-slate-700 max-w-[260px]">
+                            <ul className="space-y-0.5">
+                              {order.items.slice(0, 4).map((it, idx) => (
+                                <li
+                                  key={`${it.productId}-${idx}`}
+                                  className="flex justify-between gap-2"
+                                >
+                                  <span className="truncate">{it.name}</span>
+                                  <span className="font-mono text-slate-500 shrink-0">
+                                    x{it.quantity} {it.unit}
+                                  </span>
+                                </li>
+                              ))}
+                              {order.items.length > 4 && (
+                                <li className="text-[11px] text-slate-400">
+                                  +{order.items.length - 4} mặt hàng khác
+                                </li>
+                              )}
+                            </ul>
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap tabular-nums">
+                            <p className="font-bold text-slate-900">
+                              {formatVnd(order.total)}
+                            </p>
+                            {order.status !== 'cancelled' && !order.isPaid && (
+                              <p className="text-[11px] text-rose-700 mt-0.5">
+                                Đã trả {formatVnd(paidAmt)} · Nợ{' '}
+                                {formatVnd(debtAmt)}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap text-xs space-y-1">
+                            <div className="flex flex-wrap gap-1">
+                              {order.status === 'cancelled' ? (
+                                <span className="px-2 py-0.5 font-semibold bg-rose-50 text-rose-800 border border-rose-200 rounded">
+                                  Đã hủy
+                                </span>
+                              ) : (
+                                <>
+                                  <span
+                                    className={`px-2 py-0.5 font-semibold rounded border ${
+                                      order.isConfirmed
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                    }`}
+                                  >
+                                    {order.isConfirmed
+                                      ? 'Đã xác nhận'
+                                      : 'Chưa xác nhận'}
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 font-semibold rounded border ${
+                                      order.isDelivered
+                                        ? 'bg-teal-50 text-teal-800 border-teal-200'
+                                        : 'bg-slate-100 text-slate-700 border-slate-300'
+                                    }`}
+                                  >
+                                    {order.isDelivered
+                                      ? 'Đã xuất kho'
+                                      : 'Chưa xuất'}
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 font-semibold rounded border ${
+                                      order.isPaid
+                                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                                    }`}
+                                  >
+                                    {order.isPaid ? 'Đã TT' : 'Chưa TT'}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap text-right">
+                            <div className="inline-flex flex-col items-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  printOrderDocument(order, shopSettings, 'order')
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded cursor-pointer"
+                              >
+                                <Printer className="w-3 h-3" aria-hidden="true" />
+                                <span>In đặt</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  printOrderDocument(order, shopSettings, 'invoice')
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded cursor-pointer"
+                              >
+                                <Printer className="w-3 h-3" aria-hidden="true" />
+                                <span>In HĐ</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
       ) : (
-        /* Mode 2: Price Tiers & Product Tier Prices Matrix */
+        /* Mode 3: Price Tiers & Product Tier Prices Matrix */
         <div className="space-y-6">
           {tierFeedback && (
             <div

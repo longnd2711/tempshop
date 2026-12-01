@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { Menu, PlusSquare, ShoppingBag, X } from 'lucide-react';
-import type { CategoryId } from '../types/shop';
+import type { CategoryId, ShopSettings } from '../types/shop';
 import { formatVnd } from '../utils/shopLogic';
+import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 
 interface HeaderProps {
   categories: string[];
   cartCount: number;
   cartSubtotal: number;
   isAuthenticated?: boolean;
+  shopSettings?: ShopSettings;
   onOpenCart: () => void;
   onSelectNavCategory: (category: CategoryId) => void;
   onNavigateShop: () => void;
@@ -21,6 +23,7 @@ export function Header({
   cartCount,
   cartSubtotal,
   isAuthenticated = false,
+  shopSettings = DEFAULT_SHOP_SETTINGS,
   onOpenCart,
   onSelectNavCategory,
   onNavigateShop,
@@ -47,7 +50,7 @@ export function Header({
           }}
           className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-700 rounded-sm"
         >
-          VPP Hương Long
+          {shopSettings.shopName || DEFAULT_SHOP_SETTINGS.shopName}
         </a>
 
         <nav

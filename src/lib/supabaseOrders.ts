@@ -2,8 +2,10 @@ import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
 import { getSupabaseClient } from './supabaseClient';
 import type {
   CartItem,
+  DeliveryMethod,
   OrderLifecycleStatus,
   OrderRecord,
+  PaymentMethod,
   UserRole,
 } from '../types/shop';
 import {
@@ -940,3 +942,203 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
     };
   }
 }
+
+export type BulkOrderAction =
+  | 'confirm'
+  | 'unconfirm'
+  | 'deliver'
+  | 'undeliver'
+  | 'pay'
+  | 'unpay'
+  | 'cancel'
+  | 'reopen'
+  | 'edit_meta';
+
+export async function bulkUpdateOrdersInSupabase(
+  orders: OrderRecord[],
+  action: BulkOrderAction,
+  meta?: {
+    note?: string;
+    deliveryMethod?: DeliveryMethod;
+    paymentMethod?: PaymentMethod;
+  },
+): Promise<{
+  ok: boolean;
+  updatedCount: number;
+  errorMessage?: string;
+}> {
+  const remoteUuids = Array.from(
+    new Set(
+      orders
+        .map((o) => o.id?.trim() ?? '')
+        .filter((id) => isValidUuid(id)),
+    ),
+  );
+  const { supabaseUrl, supabaseAnonKey, ordersTable } = getSupabaseOrderConfig();
+
+  if (!supabaseUrl || !supabaseAnonKey || remoteUuids.length === 0) {
+    return { ok: true, updatedCount: orders.length };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) {
+      return {
+        ok: false,
+        updatedCount: 0,
+        errorMessage: 'Phiên đăng nhập quản trị đã hết hạn.',
+      };
+    }
+
+    const { data, error } = await supabase.rpc('bulk_update_orders_status', {
+      p_order_ids: remoteUuids,
+      p_action: action,
+      p_note: meta?.note !== undefined ? meta.note : null,
+      p_delivery_method: meta?.deliveryMethod ?? null,
+      p_payment_method: meta?.paymentMethod ?? null,
+    });
+
+    if (!error) {
+      const resObj = (data ?? {}) as Record<string, unknown>;
+      return {
+        ok: true,
+        updatedCount: Number(resObj.updated_count ?? remoteUuids.length),
+      };
+    }
+
+    if (/bulk_update_orders_status|function|schema cache/i.test(error.message)) {
+      if (action === 'edit_meta') {
+        const updateBody: Record<string, unknown> = {};
+        if (meta?.note !== undefined) updateBody.note = meta.note;
+        if (meta?.deliveryMethod) updateBody.delivery_method = meta.deliveryMethod;
+        if (meta?.paymentMethod) updateBody.payment_method = meta.paymentMethod;
+        if (Object.keys(updateBody).length > 0) {
+          const fallbackRes = await supabase
+            .from(ordersTable)
+            .update(updateBody)
+            .in('id', remoteUuids);
+          if (fallbackRes.error) {
+            return { ok: false, updatedCount: 0, errorMessage: fallbackRes.error.message };
+          }
+        }
+        return { ok: true, updatedCount: remoteUuids.length };
+      }
+
+      const patchForAction = (order: OrderRecord) => {
+        if (action === 'confirm') {
+          const nextStatus: OrderLifecycleStatus =
+            !order.status || order.status === 'pending' ? 'confirmed' : order.status;
+          return { isConfirmed: true, status: nextStatus };
+        }
+        if (action === 'unconfirm') {
+          return { isConfirmed: false, status: 'pending' as OrderLifecycleStatus };
+        }
+        if (action === 'deliver') {
+          return { isConfirmed: true, isDelivered: true, status: 'completed' as OrderLifecycleStatus };
+        }
+        if (action === 'undeliver') {
+          return {
+            isDelivered: false,
+            status: (order.isConfirmed ? 'confirmed' : 'pending') as OrderLifecycleStatus,
+          };
+        }
+        if (action === 'pay') return { isPaid: true };
+        if (action === 'unpay') return { isPaid: false };
+        if (action === 'cancel') return { status: 'cancelled' as OrderLifecycleStatus };
+        return {
+          status: (order.isDelivered
+            ? 'completed'
+            : order.isConfirmed
+              ? 'confirmed'
+              : 'pending') as OrderLifecycleStatus,
+        };
+      };
+
+      const targetOrders = orders.filter((o) => o.id && isValidUuid(o.id));
+      for (const ord of targetOrders) {
+        const res = await updateOrderStatusInSupabase(ord, patchForAction(ord));
+        if (res.errorMessage) {
+          return { ok: false, updatedCount: 0, errorMessage: res.errorMessage };
+        }
+      }
+      return { ok: true, updatedCount: targetOrders.length };
+    }
+
+    return { ok: false, updatedCount: 0, errorMessage: error.message };
+  } catch (err) {
+    return {
+      ok: false,
+      updatedCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi cập nhật hàng loạt đơn hàng',
+    };
+  }
+}
+
+export async function bulkDeleteOrdersAutoStockInSupabase(
+  orders: OrderRecord[],
+): Promise<{
+  ok: boolean;
+  deletedCount: number;
+  adjustedProductCount: number;
+  deletedVoucherCount: number;
+  errorMessage?: string;
+}> {
+  const orderIds = orders.map((o) => o.id ?? '').filter(Boolean);
+  const orderCodes = orders.map((o) => o.orderCode).filter(Boolean);
+  const remoteUuids = Array.from(
+    new Set(orderIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseOrderConfig();
+  if (!supabaseUrl || !supabaseAnonKey || remoteUuids.length === 0) {
+    removeOrdersFromStoredCache(orderIds, orderCodes);
+    return {
+      ok: true,
+      deletedCount: orders.length,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase.rpc('bulk_delete_orders_auto_stock', {
+      p_order_ids: remoteUuids,
+    });
+
+    if (error) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        adjustedProductCount: 0,
+        deletedVoucherCount: 0,
+        errorMessage: /bulk_delete_orders_auto_stock|function|schema cache/i.test(
+          error.message,
+        )
+          ? 'Cần chạy script db_creat/upgrade_schema_10.sql trong Supabase SQL Editor để hỗ trợ xóa đơn hàng hàng loạt kèm tự động hoàn tác tồn kho.'
+          : error.message,
+      };
+    }
+
+    removeOrdersFromStoredCache(orderIds, orderCodes);
+    const resObj = (data ?? {}) as Record<string, unknown>;
+    return {
+      ok: true,
+      deletedCount: Number(resObj.deleted_count ?? remoteUuids.length),
+      adjustedProductCount: Number(resObj.adjusted_products ?? 0),
+      deletedVoucherCount: Number(resObj.deleted_vouchers ?? 0),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      adjustedProductCount: 0,
+      deletedVoucherCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi xóa hàng loạt đơn hàng',
+    };
+  }
+}
+

@@ -13,9 +13,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  bulkDeleteCashVouchersInSupabase,
   createCashVoucherInSupabase,
   deleteCashVoucherInSupabase,
+  type CreateCashVoucherInput,
 } from '../lib/supabaseAdmin';
+import { isValidUuid } from '../lib/supabaseOrders';
 import type {
   CashVoucherCategory,
   CashVoucherPaymentMethod,
@@ -29,6 +32,11 @@ import type {
   UserRole,
 } from '../types/shop';
 import {
+  downloadCashbookTemplateExcel,
+  exportCashbookToExcel,
+  parseCashbookImportWorkbook,
+} from '../utils/adminExcelLogic';
+import {
   CASH_VOUCHER_CATEGORY_LABELS,
   calculateCashbookSummary,
   calculateCustomerDebtMap,
@@ -41,6 +49,7 @@ import {
   getPurchaseOrderRemainingDebt,
 } from '../utils/adminLogic';
 import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import { AdminExcelToolbar } from './AdminExcelToolbar';
 
 interface CashbookAdminPanelProps {
   vouchers: CashVoucherRecord[];
@@ -116,6 +125,9 @@ export function CashbookAdminPanel({
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [selectedVoucherIds, setSelectedVoucherIds] = useState<string[]>([]);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const existingVoucherCodes = useMemo(
@@ -337,6 +349,57 @@ export function CashbookAdminPanel({
       await onRefresh();
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const selectedVoucherSet = useMemo(
+    () => new Set(selectedVoucherIds),
+    [selectedVoucherIds],
+  );
+  const selectableVouchers = useMemo(
+    () => filteredVouchers.filter((v) => isValidUuid(v.id)),
+    [filteredVouchers],
+  );
+  const selectedVisibleVouchers = useMemo(
+    () => selectableVouchers.filter((v) => selectedVoucherSet.has(v.id)),
+    [selectableVouchers, selectedVoucherSet],
+  );
+  const allVouchersSelected =
+    selectableVouchers.length > 0 &&
+    selectedVisibleVouchers.length === selectableVouchers.length;
+
+  const handleToggleAllVouchers = () => {
+    if (allVouchersSelected) {
+      setSelectedVoucherIds([]);
+    } else {
+      setSelectedVoucherIds(selectableVouchers.map((v) => v.id));
+    }
+  };
+
+  const handleToggleVoucher = (id: string) => {
+    setSelectedVoucherIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleBulkDeleteVouchers = async () => {
+    const ids = selectedVisibleVouchers.map((v) => v.id);
+    if (ids.length === 0) return;
+    setIsBulkDeleting(true);
+    try {
+      const res = await bulkDeleteCashVouchersInSupabase(ids);
+      setConfirmBulkDelete(false);
+      if (res.errorMessage) {
+        setFeedback(`Lỗi xóa hàng loạt phiếu thu/chi: ${res.errorMessage}`);
+        return;
+      }
+      setFeedback(
+        `Đã xóa ${res.deletedCount} phiếu thu/chi và tự động hoàn tác công nợ liên quan.`,
+      );
+      setSelectedVoucherIds([]);
+      await onRefresh();
+    } finally {
+      setIsBulkDeleting(false);
     }
   };
 
@@ -593,7 +656,112 @@ export function CashbookAdminPanel({
 
       {/* Sub-tab content */}
       {subTab === 'vouchers' ? (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+        <div className="space-y-3">
+          {userRole === 'admin' && (
+            <AdminExcelToolbar<CreateCashVoucherInput>
+              entityLabel="phiếu thu chi"
+              onDownloadTemplate={downloadCashbookTemplateExcel}
+              onExportExcel={() => exportCashbookToExcel(vouchers)}
+              exportCount={vouchers.length}
+              parseImportFile={(data, fileName) =>
+                parseCashbookImportWorkbook(data, fileName, {
+                  customers,
+                  suppliers,
+                  orders,
+                  purchaseOrders,
+                  existingVouchers: vouchers,
+                })
+              }
+              previewColumns={[
+                { label: 'Mã phiếu' },
+                { label: 'Loại' },
+                { label: 'Hạng mục' },
+                { label: 'Số tiền', align: 'right' },
+                { label: 'Đối tượng' },
+              ]}
+              getPreviewCells={(row) => [
+                row.voucherCode || '(Tự tạo)',
+                row.voucherType === 'receipt' ? 'Phiếu thu' : 'Phiếu chi',
+                CASH_VOUCHER_CATEGORY_LABELS[row.category] ?? row.category,
+                formatVnd(row.amount),
+                row.counterpartyName || '—',
+              ]}
+              onCommitImport={async (rows) => {
+                let successCount = 0;
+                let errorCount = 0;
+                const errors: string[] = [];
+                for (let idx = 0; idx < rows.length; idx++) {
+                  const row = rows[idx];
+                  const res = await createCashVoucherInSupabase(row);
+                  if (res.errorMessage) {
+                    errorCount += 1;
+                    errors.push(
+                      `Dòng ${idx + 1} (${row.voucherCode || row.counterpartyName || ''}): ${res.errorMessage}`,
+                    );
+                  } else {
+                    successCount += 1;
+                  }
+                }
+                if (successCount > 0) {
+                  await onRefresh();
+                }
+                return { successCount, errorCount, errors };
+              }}
+            />
+          )}
+
+          {isManagerOrAdmin && selectedVisibleVouchers.length > 0 && (
+            <div className="p-3 bg-rose-50/70 border border-rose-200 rounded-xl flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-rose-950">
+                Đã chọn <strong>{selectedVisibleVouchers.length}</strong> phiếu thu/chi
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {confirmBulkDelete ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBulkDeleting}
+                      onClick={() => void handleBulkDeleteVouchers()}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer disabled:opacity-60"
+                    >
+                      {isBulkDeleting
+                        ? 'Đang xóa...'
+                        : 'Xác nhận xóa & hoàn tác công nợ'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBulkDelete(false)}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isBulkDeleting}
+                    onClick={() => setConfirmBulkDelete(true)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-white hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Xóa hàng loạt</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedVoucherIds([]);
+                    setConfirmBulkDelete(false);
+                  }}
+                  className="px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  Bỏ chọn
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
           {filteredVouchers.length === 0 ? (
             <div className="py-12 px-6 text-center">
               <Wallet className="w-9 h-9 text-slate-300 mx-auto mb-2.5" aria-hidden="true" />
@@ -609,6 +777,17 @@ export function CashbookAdminPanel({
               <table className="w-full min-w-[960px] text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    {isManagerOrAdmin && (
+                      <th className="py-3 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allVouchersSelected}
+                          onChange={handleToggleAllVouchers}
+                          aria-label="Chọn tất cả phiếu thu chi"
+                          className="w-4 h-4 accent-blue-700 cursor-pointer"
+                        />
+                      </th>
+                    )}
                     <th className="py-3 px-4">Mã phiếu / Ngày</th>
                     <th className="py-3 px-4">Loại / Hạng mục</th>
                     <th className="py-3 px-4">Đối tượng / Mã liên quan</th>
@@ -623,8 +802,27 @@ export function CashbookAdminPanel({
                 <tbody className="divide-y divide-slate-200 text-sm">
                   {filteredVouchers.map((v) => {
                     const isReceipt = v.voucherType === 'receipt';
+                    const isSelectable = isValidUuid(v.id);
+                    const isChecked = isSelectable && selectedVoucherSet.has(v.id);
                     return (
-                      <tr key={v.id || v.voucherCode} className="hover:bg-slate-50/70 align-top">
+                      <tr
+                        key={v.id || v.voucherCode}
+                        className={`hover:bg-slate-50/70 align-top ${
+                          isChecked ? 'bg-blue-50/40' : ''
+                        }`}
+                      >
+                        {isManagerOrAdmin && (
+                          <td className="py-3.5 px-3 w-10 text-center">
+                            <input
+                              type="checkbox"
+                              disabled={!isSelectable}
+                              checked={isChecked}
+                              onChange={() => handleToggleVoucher(v.id)}
+                              aria-label={`Chọn phiếu ${v.voucherCode}`}
+                              className="w-4 h-4 accent-blue-700 cursor-pointer disabled:opacity-40"
+                            />
+                          </td>
+                        )}
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           <p className="font-mono font-semibold text-slate-900">
                             {v.voucherCode}
@@ -720,6 +918,7 @@ export function CashbookAdminPanel({
               </table>
             </div>
           )}
+          </div>
         </div>
       ) : subTab === 'customer-debt' ? (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">

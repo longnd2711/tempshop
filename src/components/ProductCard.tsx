@@ -12,7 +12,6 @@ import { SafeImage } from './SafeImage';
 interface ProductCardProps {
   product: Product;
   cartQuantity: number;
-  isAuthenticated?: boolean;
   onQuickAdd: (product: Product) => void;
   onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
   onSetQuantity?: (productId: string, variant: string, quantity: number) => void;
@@ -22,7 +21,6 @@ interface ProductCardProps {
 export function ProductCard({
   product,
   cartQuantity,
-  isAuthenticated = false,
   onQuickAdd,
   onUpdateQuantity,
   onSetQuantity,
@@ -112,15 +110,13 @@ export function ProductCard({
             )}
           </div>
 
-          {isAuthenticated && (
-            <p className="text-[11px] text-slate-500 tabular-nums truncate -mt-1">
-              {formatStockAndOrderedDisplay(
-                product.stock,
-                product.unit,
-                product.orderedQuantity,
-              )}
-            </p>
-          )}
+          <p className="text-[11px] text-slate-500 tabular-nums truncate -mt-1">
+            {formatStockAndOrderedDisplay(
+              product.stock,
+              product.unit,
+              product.orderedQuantity,
+            )}
+          </p>
 
           {cartQuantity > 0 ? (
             <div

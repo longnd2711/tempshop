@@ -8,6 +8,7 @@ import {
   LogOut,
   Package,
   PackagePlus,
+  Settings,
   ShieldCheck,
   Truck,
   UserCheck,
@@ -15,18 +16,22 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
+import type { BulkOrderAction } from '../lib/supabaseOrders';
 import type {
   AdminTab,
   AdminUser,
   CashVoucherRecord,
   CategoryNode,
   CustomerRecord,
+  DeliveryMethod,
   OrderRecord,
+  PaymentMethod,
   PriceTierRecord,
   Product,
   ProductTierPriceRecord,
   PurchaseOrderRecord,
   QuickVoucherDraft,
+  ShopSettings,
   SupplierRecord,
   UserProfileRecord,
 } from '../types/shop';
@@ -34,16 +39,19 @@ import {
   canAccessAdminTab,
   canBulkManageShop,
   canManageInventory,
+  canManageShopSettings,
   canManageUsers,
   canManageWholesale,
   resolveAllowedAdminTab,
 } from '../utils/adminLogic';
+import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import { CashbookAdminPanel } from './CashbookAdminPanel';
 import { CustomersAdminPanel } from './CustomersAdminPanel';
 import { OrdersPage } from './OrdersPage';
 import { ProductsAdminPanel } from './ProductsAdminPanel';
 import { PurchasesAdminPanel } from './PurchasesAdminPanel';
 import { ShopBulkAdminPanel } from './ShopBulkAdminPanel';
+import { ShopSettingsAdminPanel } from './ShopSettingsAdminPanel';
 import { UsersAdminPanel } from './UsersAdminPanel';
 import { WholesaleExportPanel } from './WholesaleExportPanel';
 
@@ -75,6 +83,23 @@ interface AdminPortalProps {
   }>;
   onUpdateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
+    errorMessage?: string;
+  }>;
+  onBulkUpdateOrders?: (
+    orders: OrderRecord[],
+    action: BulkOrderAction,
+    meta?: {
+      note?: string;
+      deliveryMethod?: DeliveryMethod;
+      paymentMethod?: PaymentMethod;
+    },
+  ) => Promise<{ ok: boolean; errorMessage?: string }>;
+  onBulkDeleteOrders?: (
+    orders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    deletedCount: number;
+    adjustedProductCount: number;
     errorMessage?: string;
   }>;
 
@@ -117,6 +142,14 @@ interface AdminPortalProps {
   }>;
 
   onRefreshBulkData?: () => Promise<void>;
+
+  shopSettings?: ShopSettings;
+  onSaveShopSettings?: (nextSettings: ShopSettings) => Promise<{
+    success: boolean;
+    savedToSupabase: boolean;
+    message: string;
+    settings: ShopSettings;
+  }>;
 }
 
 const TAB_CONFIG: Array<{
@@ -132,6 +165,7 @@ const TAB_CONFIG: Array<{
   { id: 'cashbook', label: 'Thu Chi & Công nợ', icon: Wallet },
   { id: 'users', label: 'Người dùng', icon: UserCog },
   { id: 'bulk', label: 'Quản lý hàng loạt', icon: Layers },
+  { id: 'settings', label: 'Cài đặt shop', icon: Settings },
 ];
 
 export function AdminPortal({
@@ -154,6 +188,8 @@ export function AdminPortal({
   onToggleOrderPaid,
   onCreateOrder,
   onUpdateOrder,
+  onBulkUpdateOrders,
+  onBulkDeleteOrders,
   customers,
   isLoadingCustomers,
   customersNotice,
@@ -184,6 +220,8 @@ export function AdminPortal({
   onRefreshPriceTiers,
   onCreateWholesaleOrder,
   onRefreshBulkData,
+  shopSettings = DEFAULT_SHOP_SETTINGS,
+  onSaveShopSettings,
 }: AdminPortalProps) {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -429,7 +467,8 @@ export function AdminPortal({
             {adminUser.role === 'manager' ? (
               <>
                 Tài khoản Quản lý (<strong>manager</strong>) không có quyền truy cập{' '}
-                <strong>Người dùng</strong> hoặc <strong>Quản lý hàng loạt</strong>. Các mục này chỉ dành cho Quản trị (
+                <strong>Người dùng</strong>, <strong>Quản lý hàng loạt</strong> hoặc{' '}
+                <strong>Cài đặt shop</strong>. Các mục này chỉ dành cho Quản trị (
                 <strong>admin</strong>).
               </>
             ) : (
@@ -439,7 +478,8 @@ export function AdminPortal({
                 <strong>Thu Chi &amp; Công nợ</strong>. Các mục{' '}
                 <strong>Xuất bán buôn</strong>,{' '}
                 <strong>Quản lý hàng hóa</strong>, <strong>Nhập hàng</strong>,{' '}
-                <strong>Người dùng</strong> và <strong>Quản lý hàng loạt</strong> không nằm trong quyền của nhân viên.
+                <strong>Người dùng</strong>, <strong>Quản lý hàng loạt</strong> và{' '}
+                <strong>Cài đặt shop</strong> không nằm trong quyền của nhân viên.
               </>
             )}
           </div>
@@ -452,6 +492,7 @@ export function AdminPortal({
             categories={adminCategories}
             customers={customers}
             userRole={adminUser.role}
+            shopSettings={shopSettings}
             isLoading={isLoadingOrders}
             notice={ordersNotice}
             loginNonce={loginNonce}
@@ -463,6 +504,8 @@ export function AdminPortal({
             onTogglePaid={onToggleOrderPaid}
             onCreateOrder={onCreateOrder}
             onUpdateOrder={onUpdateOrder}
+            onBulkUpdateOrders={onBulkUpdateOrders}
+            onBulkDeleteOrders={onBulkDeleteOrders}
             onOpenCashVoucher={handleOpenCashVoucher}
           />
         )}
@@ -472,11 +515,16 @@ export function AdminPortal({
             products={adminProducts.length > 0 ? adminProducts : posProducts}
             customers={customers}
             orders={orders}
+            userRole={adminUser.role}
+            shopSettings={shopSettings}
             priceTiers={priceTiers}
             productTierPrices={productTierPrices}
             isLoading={isLoadingPriceTiers || isLoadingAdminProducts}
             notice={priceTiersNotice}
             onCreateWholesaleOrder={onCreateWholesaleOrder}
+            onBulkUpdateOrders={onBulkUpdateOrders}
+            onBulkDeleteOrders={onBulkDeleteOrders}
+            onRefreshOrders={onRefreshOrders}
             onRefreshPriceTiers={onRefreshPriceTiers}
             onRefreshProducts={onRefreshAdminProducts}
           />
@@ -499,6 +547,7 @@ export function AdminPortal({
           <ProductsAdminPanel
             products={adminProducts}
             categories={adminCategories}
+            userRole={adminUser.role}
             isLoading={isLoadingAdminProducts}
             notice={adminProductsNotice}
             onRefresh={onRefreshAdminProducts}
@@ -512,6 +561,7 @@ export function AdminPortal({
             products={adminProducts}
             categories={adminCategories}
             cashVouchers={cashVouchers}
+            userRole={adminUser.role}
             isLoading={isLoadingPurchases}
             notice={purchasesNotice}
             onRefresh={onRefreshPurchases}
@@ -575,6 +625,21 @@ export function AdminPortal({
               ]);
               onRefreshOrders();
             }}
+          />
+        )}
+
+        {activeTab === 'settings' && canManageShopSettings(adminUser.role) && (
+          <ShopSettingsAdminPanel
+            settings={shopSettings}
+            onSaveSettings={
+              onSaveShopSettings ??
+              (async (nextSettings) => ({
+                success: false,
+                savedToSupabase: false,
+                message: 'Chưa kết nối trình lưu cài đặt shop.',
+                settings: nextSettings,
+              }))
+            }
           />
         )}
       </div>

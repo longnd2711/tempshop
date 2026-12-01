@@ -1,10 +1,22 @@
+import type { ShopSettings } from '../types/shop';
+import {
+  DEFAULT_SHOP_SETTINGS,
+  formatFacebookHref,
+  formatZaloHref,
+} from '../utils/shopSettings';
+
 interface FloatingContactButtonsProps {
   hasMobileCartBar: boolean;
+  shopSettings?: ShopSettings;
 }
 
 export function FloatingContactButtons({
   hasMobileCartBar,
+  shopSettings = DEFAULT_SHOP_SETTINGS,
 }: FloatingContactButtonsProps) {
+  const zaloHref = formatZaloHref(shopSettings.zaloPhone);
+  const fbHref = formatFacebookHref(shopSettings.facebookHandle);
+
   return (
     <div
       aria-label="Liên hệ nhanh qua Zalo và Facebook"
@@ -13,11 +25,11 @@ export function FloatingContactButtons({
       }`}
     >
       <a
-        href="https://zalo.me/0916319452"
+        href={zaloHref}
         target="_blank"
         rel="noopener noreferrer"
-        aria-label="Liên hệ Zalo 0916319452"
-        title="Nhắn Zalo 0916319452"
+        aria-label={`Liên hệ Zalo ${shopSettings.zaloPhone}`}
+        title={`Nhắn Zalo ${shopSettings.zaloPhone}`}
         className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-[#0068FF] hover:bg-[#0055D4] text-white shadow-lg flex items-center justify-center transition-transform duration-150 hover:-translate-y-0.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0068FF]"
       >
         <svg
@@ -45,11 +57,11 @@ export function FloatingContactButtons({
       </a>
 
       <a
-        href="https://m.me/thuhuong.nguyen.180"
+        href={fbHref}
         target="_blank"
         rel="noopener noreferrer"
-        aria-label="Nhắn tin Facebook Messenger thuhuong.nguyen.180"
-        title="Nhắn Facebook thuhuong.nguyen.180"
+        aria-label={`Nhắn tin Facebook ${shopSettings.facebookHandle}`}
+        title={`Nhắn Facebook ${shopSettings.facebookHandle}`}
         className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-[#1877F2] hover:bg-[#1465D0] text-white shadow-lg flex items-center justify-center transition-transform duration-150 hover:-translate-y-0.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1877F2]"
       >
         <svg

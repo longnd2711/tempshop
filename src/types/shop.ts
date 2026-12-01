@@ -1,6 +1,6 @@
 export type CategoryId = string;
 
-export type SortOption = 'name-asc' | 'price-asc' | 'price-desc' | 'popular';
+export type SortOption = 'newest' | 'name-asc' | 'price-asc' | 'price-desc' | 'popular';
 
 export type DeliveryMethod = 'delivery' | 'pickup';
 
@@ -56,6 +56,8 @@ export interface Product {
   notes?: string;
   featuredTag?: string;
   isActive?: boolean;
+  createdAtIso?: string;
+  updatedAtIso?: string;
 }
 
 export interface CartItem {
@@ -159,7 +161,65 @@ export type AdminTab =
   | 'purchases'
   | 'cashbook'
   | 'users'
-  | 'bulk';
+  | 'bulk'
+  | 'settings';
+
+export type PrintPaperSize = 'K80' | 'A5' | 'A4';
+
+export interface PrintTemplateConfig {
+  title: string;
+  headerText: string;
+  footerText: string;
+  paperSize: PrintPaperSize;
+  showShopContact: boolean;
+  showCustomerAddress: boolean;
+  showBankQr: boolean;
+  showNote: boolean;
+  showSignature: boolean;
+}
+
+export interface StoreInfoCardConfig {
+  id: string;
+  visible: boolean;
+  title: string;
+  description: string;
+}
+
+export interface ShopSettings {
+  pageTitle: string;
+  pageDescription: string;
+  shopName: string;
+  zaloPhone: string;
+  facebookHandle: string;
+  pickupAddress: string;
+  pickupButtonLabel: string;
+  deliveryHours: string;
+  bankName: string;
+  bankBin: string;
+  bankAccountNumber: string;
+  bankAccountName: string;
+  showHero: boolean;
+  heroBadge: string;
+  heroTitle: string;
+  heroDescription: string;
+  heroCtaLabel: string;
+  heroImageUrl: string;
+  showStoreInfo: boolean;
+  storeInfoHeading: string;
+  storeInfoSubtitle: string;
+  infoCards: StoreInfoCardConfig[];
+  showQuickOrderCard: boolean;
+  quickOrderTitle: string;
+  quickOrderStep1: string;
+  quickOrderStep2: string;
+  quickOrderStep3: string;
+  quickOrderButtonLabel: string;
+  showFooter: boolean;
+  footerShopTitle: string;
+  footerNote: string;
+  orderTemplate: PrintTemplateConfig;
+  invoiceTemplate: PrintTemplateConfig;
+}
 
 export interface AdminUser {
   id: string;

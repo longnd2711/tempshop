@@ -1,27 +1,35 @@
 import { ClipboardList, LogOut } from 'lucide-react';
+import type { ShopSettings } from '../types/shop';
+import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 
 interface FooterProps {
   isAuthenticated: boolean;
   onOpenAdminPortal: () => void;
   onSignOut: () => void;
+  shopSettings?: ShopSettings;
 }
 
 export function Footer({
   isAuthenticated,
   onOpenAdminPortal,
   onSignOut,
+  shopSettings = DEFAULT_SHOP_SETTINGS,
 }: FooterProps) {
   return (
     <footer className="bg-white border-t border-slate-200 pt-8 pb-24 md:pb-8">
       <div className="max-w-[1320px] mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs sm:text-sm text-slate-500">
-        <div>
-          <p className="font-display font-semibold text-slate-900">
-            Shop VPP Hương Long
-          </p>
-          <p className="mt-1 max-w-xl">
-            Hiện tại shop chỉ nhận giao hàng buổi tối, dự kiến sang năm sẽ mở cửa hàng trong khu, cảm ơn gia đình đã ủng hộ.
-          </p>
-        </div>
+        {shopSettings.showFooter ? (
+          <div>
+            <p className="font-display font-semibold text-slate-900">
+              {shopSettings.footerShopTitle}
+            </p>
+            {shopSettings.footerNote && (
+              <p className="mt-1 max-w-xl">{shopSettings.footerNote}</p>
+            )}
+          </div>
+        ) : (
+          <div />
+        )}
 
         <div className="flex items-center shrink-0">
           {isAuthenticated ? (

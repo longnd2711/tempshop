@@ -37,7 +37,6 @@ interface CatalogSectionProps {
   sortBy: SortOption;
   onSortChange: (value: SortOption) => void;
   cartItems: CartItem[];
-  isAuthenticated?: boolean;
   onQuickAdd: (product: Product) => void;
   onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
   onSetQuantity?: (productId: string, variant: string, quantity: number) => void;
@@ -60,7 +59,6 @@ export function CatalogSection({
   sortBy,
   onSortChange,
   cartItems,
-  isAuthenticated = false,
   onQuickAdd,
   onUpdateQuantity,
   onSetQuantity,
@@ -308,6 +306,7 @@ export function CatalogSection({
               onChange={(e) => onSortChange(e.target.value as SortOption)}
               className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
             >
+              <option value="newest">Cập nhật gần nhất</option>
               <option value="name-asc">Theo tên (A–Z)</option>
               <option value="price-asc">Giá thấp đến cao</option>
               <option value="price-desc">Giá cao đến thấp</option>
@@ -477,7 +476,6 @@ export function CatalogSection({
                       key={product.id}
                       product={product}
                       cartQuantity={getDefaultCartQty(product)}
-                      isAuthenticated={isAuthenticated}
                       onQuickAdd={onQuickAdd}
                       onUpdateQuantity={onUpdateQuantity}
                       onSetQuantity={onSetQuantity}

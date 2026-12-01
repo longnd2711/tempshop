@@ -11,9 +11,20 @@ export const VIB_ACCOUNT_NAME = 'Nguyễn Thu Hương';
 interface BankTransferQRProps {
   amount: number;
   orderId: string;
+  bankName?: string;
+  bankBin?: string;
+  accountNumber?: string;
+  accountName?: string;
 }
 
-export function BankTransferQR({ amount, orderId }: BankTransferQRProps) {
+export function BankTransferQR({
+  amount,
+  orderId,
+  bankName = 'VIB',
+  bankBin = VIB_BANK_BIN,
+  accountNumber = VIB_ACCOUNT_NUMBER,
+  accountName = VIB_ACCOUNT_NAME,
+}: BankTransferQRProps) {
   const [fallbackDataUrl, setFallbackDataUrl] = useState<string>('');
   const [useFallbackQr, setUseFallbackQr] = useState(false);
   const [copiedField, setCopiedField] = useState<'account' | 'content' | null>(
@@ -21,19 +32,19 @@ export function BankTransferQR({ amount, orderId }: BankTransferQRProps) {
   );
 
   const vietQrUrl = buildVietQrImageUrl({
-    bankBin: VIB_BANK_BIN,
-    accountNumber: VIB_ACCOUNT_NUMBER,
+    bankBin,
+    accountNumber,
     amount,
     orderId,
-    accountName: VIB_ACCOUNT_NAME,
+    accountName,
   });
 
   useEffect(() => {
     setUseFallbackQr(false);
     let active = true;
     const payload = buildVietQrPayload({
-      bankBin: VIB_BANK_BIN,
-      accountNumber: VIB_ACCOUNT_NUMBER,
+      bankBin,
+      accountNumber,
       amount,
       orderId,
     });
@@ -57,7 +68,7 @@ export function BankTransferQR({ amount, orderId }: BankTransferQRProps) {
     return () => {
       active = false;
     };
-  }, [amount, orderId]);
+  }, [amount, orderId, bankBin, accountNumber]);
 
   const copyValue = async (field: 'account' | 'content', value: string) => {
     try {
@@ -93,7 +104,7 @@ export function BankTransferQR({ amount, orderId }: BankTransferQRProps) {
                   setUseFallbackQr(true);
                 }
               }}
-              alt={`Mã QR chuyển khoản VIB chủ tài khoản ${VIB_ACCOUNT_NAME} số tài khoản ${VIB_ACCOUNT_NUMBER} số tiền ${formatVnd(amount)} nội dung ${orderId}`}
+              alt={`Mã QR chuyển khoản ${bankName} chủ tài khoản ${accountName} số tài khoản ${accountNumber} số tiền ${formatVnd(amount)} nội dung ${orderId}`}
               className="w-full h-full object-contain"
             />
           ) : (
@@ -105,18 +116,18 @@ export function BankTransferQR({ amount, orderId }: BankTransferQRProps) {
 
         <div className="flex-1 w-full space-y-2 text-xs">
           <p className="font-display text-sm font-bold text-slate-900">
-            Thông tin chuyển khoản VIB
+            Thông tin chuyển khoản {bankName}
           </p>
 
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-500">Ngân hàng</span>
-            <span className="font-semibold text-slate-900">VIB</span>
+            <span className="font-semibold text-slate-900">{bankName}</span>
           </div>
 
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-500">Chủ tài khoản</span>
             <span className="font-semibold text-slate-900">
-              {VIB_ACCOUNT_NAME}
+              {accountName}
             </span>
           </div>
 
@@ -124,12 +135,12 @@ export function BankTransferQR({ amount, orderId }: BankTransferQRProps) {
             <span className="text-slate-500">Số tài khoản</span>
             <div className="flex items-center gap-1.5">
               <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {VIB_ACCOUNT_NUMBER}
+                {accountNumber}
               </span>
               <button
                 type="button"
-                onClick={() => copyValue('account', VIB_ACCOUNT_NUMBER)}
-                aria-label="Sao chép số tài khoản VIB"
+                onClick={() => copyValue('account', accountNumber)}
+                aria-label={`Sao chép số tài khoản ${bankName}`}
                 className="p-1 text-slate-500 hover:text-blue-700 rounded cursor-pointer"
               >
                 {copiedField === 'account' ? (

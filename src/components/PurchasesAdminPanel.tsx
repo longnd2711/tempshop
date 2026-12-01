@@ -18,12 +18,17 @@ import {
   X,
 } from 'lucide-react';
 import {
+  bulkDeletePurchaseOrdersAutoStock,
+  bulkSettlePurchaseOrdersPaid,
+  bulkUpdatePurchaseOrdersNote,
   createCashVoucherInSupabase,
   createPurchaseOrderInSupabase,
   deleteAdminSupplier,
   updateProductStockBounds,
   upsertAdminSupplier,
+  type CreatePurchaseOrderInput,
 } from '../lib/supabaseAdmin';
+import { isValidUuid } from '../lib/supabaseOrders';
 import type {
   CashVoucherRecord,
   CategoryNode,
@@ -33,7 +38,13 @@ import type {
   PurchaseOrderRecord,
   QuickVoucherDraft,
   SupplierRecord,
+  UserRole,
 } from '../types/shop';
+import {
+  downloadPurchaseOrdersTemplateExcel,
+  exportPurchaseOrdersToExcel,
+  parsePurchaseOrdersImportWorkbook,
+} from '../utils/adminExcelLogic';
 import {
   buildNeedImportCandidates,
   calculatePurchaseSummary,
@@ -57,7 +68,12 @@ import {
   exportNeedImportToExcel,
   parsePurchaseImportWorkbook,
 } from '../utils/purchaseExcelLogic';
-import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  formatVnd,
+  normalizeVietnameseText,
+  sortProductsByNewest,
+} from '../utils/shopLogic';
+import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { ProductImageUploader } from './ProductImageUploader';
 
 interface PurchasesAdminPanelProps {
@@ -66,6 +82,7 @@ interface PurchasesAdminPanelProps {
   products: Product[];
   categories: CategoryNode[];
   cashVouchers?: CashVoucherRecord[];
+  userRole?: UserRole;
   isLoading: boolean;
   notice?: string;
   onRefresh: () => Promise<void>;
@@ -138,6 +155,7 @@ export function PurchasesAdminPanel({
   products,
   categories,
   cashVouchers = [],
+  userRole = 'manager',
   isLoading,
   notice,
   onRefresh,
@@ -209,6 +227,11 @@ export function PurchasesAdminPanel({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [expandedPoId, setExpandedPoId] = useState<string | null>(null);
+  const [selectedPoKeys, setSelectedPoKeys] = useState<string[]>([]);
+  const [isBulkPoNoteOpen, setIsBulkPoNoteOpen] = useState(false);
+  const [bulkPoNoteInput, setBulkPoNoteInput] = useState('');
+  const [confirmBulkDeletePo, setConfirmBulkDeletePo] = useState(false);
+  const [isBulkPoSubmitting, setIsBulkPoSubmitting] = useState(false);
 
   // Need-to-import tab state
   const [includeOutOfStock, setIncludeOutOfStock] = useState(false);
@@ -326,12 +349,128 @@ export function PurchasesAdminPanel({
   }, [suppliers, supplierSearchQuery]);
 
   const filteredProductOptions = useMemo(() => {
+    const newestFirst = sortProductsByNewest(products);
     const norm = normalizeVietnameseText(productFilterText);
-    if (!norm) return products;
-    return products.filter((p) =>
+    if (!norm) return newestFirst;
+    return newestFirst.filter((p) =>
       normalizeVietnameseText(`${p.sku} ${p.barcode ?? ''} ${p.name}`).includes(norm),
     );
   }, [products, productFilterText]);
+
+  const getPoKey = (po: PurchaseOrderRecord) => po.id ?? po.poCode;
+  const selectedPoKeySet = useMemo(
+    () => new Set(selectedPoKeys),
+    [selectedPoKeys],
+  );
+  const selectedPurchaseOrders = useMemo(
+    () => purchaseOrders.filter((po) => selectedPoKeySet.has(getPoKey(po))),
+    [purchaseOrders, selectedPoKeySet],
+  );
+  const allPosSelected =
+    purchaseOrders.length > 0 &&
+    selectedPurchaseOrders.length === purchaseOrders.length;
+
+  const handleToggleAllPos = () => {
+    if (allPosSelected) {
+      setSelectedPoKeys([]);
+    } else {
+      setSelectedPoKeys(purchaseOrders.map(getPoKey));
+    }
+  };
+
+  const handleTogglePo = (key: string) => {
+    setSelectedPoKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+  };
+
+  const handleBulkSettlePo = async () => {
+    if (selectedPurchaseOrders.length === 0) return;
+    setIsBulkPoSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await bulkSettlePurchaseOrdersPaid(
+        selectedPurchaseOrders,
+        cashVouchers.map((v) => v.voucherCode),
+      );
+      if (res.errorMessage) {
+        setFeedback(res.errorMessage);
+        return;
+      }
+      if (res.settledCount === 0) {
+        setFeedback('Các phiếu nhập đã chọn đều đã thanh toán đủ.');
+      } else {
+        setFeedback(
+          `Đã lập phiếu chi trả đủ công nợ cho ${res.settledCount} phiếu nhập (${formatVnd(res.totalPaidAmount)}).`,
+        );
+      }
+      setSelectedPoKeys([]);
+      await Promise.all([
+        onRefresh(),
+        onRefreshProducts?.(),
+        onRefreshCashbook?.(),
+      ]);
+    } finally {
+      setIsBulkPoSubmitting(false);
+    }
+  };
+
+  const handleBulkUpdatePoNote = async () => {
+    const ids = selectedPurchaseOrders
+      .map((po) => po.id ?? '')
+      .filter((id) => isValidUuid(id));
+    if (ids.length === 0) {
+      setFeedback('Không có phiếu nhập hợp lệ để cập nhật ghi chú.');
+      return;
+    }
+    setIsBulkPoSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await bulkUpdatePurchaseOrdersNote(ids, bulkPoNoteInput);
+      if (res.errorMessage) {
+        setFeedback(res.errorMessage);
+        return;
+      }
+      setFeedback(`Đã cập nhật ghi chú cho ${res.updatedCount} phiếu nhập hàng.`);
+      setIsBulkPoNoteOpen(false);
+      setBulkPoNoteInput('');
+      setSelectedPoKeys([]);
+      await onRefresh();
+    } finally {
+      setIsBulkPoSubmitting(false);
+    }
+  };
+
+  const handleConfirmBulkDeletePo = async () => {
+    const ids = selectedPurchaseOrders
+      .map((po) => po.id ?? '')
+      .filter((id) => isValidUuid(id));
+    if (ids.length === 0) {
+      setFeedback('Không có phiếu nhập hợp lệ trên máy chủ để xóa.');
+      return;
+    }
+    setIsBulkPoSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await bulkDeletePurchaseOrdersAutoStock(ids);
+      setConfirmBulkDeletePo(false);
+      if (!res.ok) {
+        setFeedback(res.errorMessage ?? 'Không thể xóa hàng loạt phiếu nhập.');
+        return;
+      }
+      setFeedback(
+        `Đã xóa ${res.deletedCount} phiếu nhập, tự động hoàn tác tồn kho (${res.adjustedProductCount} sản phẩm) và xóa ${res.deletedVoucherCount} phiếu chi liên quan.`,
+      );
+      setSelectedPoKeys([]);
+      await Promise.all([
+        onRefresh(),
+        onRefreshProducts?.(),
+        onRefreshCashbook?.(),
+      ]);
+    } finally {
+      setIsBulkPoSubmitting(false);
+    }
+  };
 
   const selectedProduct = useMemo(
     () => products.find((p) => p.id === selectedProductId) ?? null,
@@ -1247,6 +1386,58 @@ export function PurchasesAdminPanel({
 
       {subTab === 'receipts' ? (
         <>
+          {userRole === 'admin' && (
+            <AdminExcelToolbar<CreatePurchaseOrderInput>
+              entityLabel="phiếu nhập hàng"
+              onDownloadTemplate={downloadPurchaseOrdersTemplateExcel}
+              onExportExcel={() => exportPurchaseOrdersToExcel(purchaseOrders)}
+              exportCount={purchaseOrders.length}
+              parseImportFile={(data, fileName) =>
+                parsePurchaseOrdersImportWorkbook(
+                  data,
+                  fileName,
+                  products,
+                  suppliers,
+                  purchaseOrders,
+                )
+              }
+              previewColumns={[
+                { label: 'Mã phiếu' },
+                { label: 'Nhà cung cấp' },
+                { label: 'Số dòng', align: 'right' },
+                { label: 'Tổng tiền', align: 'right' },
+                { label: 'Đã trả', align: 'right' },
+              ]}
+              getPreviewCells={(row) => [
+                row.poCode,
+                row.supplierName || '—',
+                String(row.items.length),
+                formatVnd(calculatePurchaseSummary(row.items, row.extraFees).totalAmount),
+                formatVnd(row.paidAmount ?? 0),
+              ]}
+              onCommitImport={async (rows) => {
+                let successCount = 0;
+                let errorCount = 0;
+                const errors: string[] = [];
+                for (let idx = 0; idx < rows.length; idx++) {
+                  const row = rows[idx];
+                  const res = await createPurchaseOrderInSupabase(row);
+                  if (res.errorMessage) {
+                    errorCount += 1;
+                    errors.push(`Dòng ${idx + 1} (${row.poCode}): ${res.errorMessage}`);
+                  } else {
+                    successCount += 1;
+                  }
+                }
+                if (successCount > 0) {
+                  await onRefresh();
+                  await onRefreshCashbook?.();
+                }
+                return { successCount, errorCount, errors };
+              }}
+            />
+          )}
+
           {isCreateOpen && (
             <div className="bg-white border border-blue-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5">
               <div className="flex items-center justify-between pb-3 border-b border-slate-200">
@@ -2368,6 +2559,100 @@ export function PurchasesAdminPanel({
             </div>
           )}
 
+          {selectedPurchaseOrders.length > 0 && (
+            <div className="p-3.5 bg-blue-50/80 border border-blue-200 rounded-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-blue-950">
+                  Đã chọn <strong>{selectedPurchaseOrders.length}</strong> phiếu nhập hàng
+                </span>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isBulkPoSubmitting}
+                    onClick={() => void handleBulkSettlePo()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Thanh toán đủ (lập PC trả nợ)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBulkPoSubmitting}
+                    onClick={() => setIsBulkPoNoteOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    <Pencil className="w-3 h-3" aria-hidden="true" />
+                    <span>Sửa ghi chú</span>
+                  </button>
+
+                  {confirmBulkDeletePo ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBulkPoSubmitting}
+                        onClick={() => void handleConfirmBulkDeletePo()}
+                        className="px-2.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer disabled:opacity-50"
+                      >
+                        {isBulkPoSubmitting
+                          ? 'Đang xóa...'
+                          : 'Xác nhận xóa & hoàn tác tồn kho'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkDeletePo(false)}
+                        className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBulkPoSubmitting}
+                      onClick={() => setConfirmBulkDeletePo(true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Xóa hàng loạt</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPoKeys([]);
+                      setConfirmBulkDeletePo(false);
+                    }}
+                    className="px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    Bỏ chọn
+                  </button>
+                </div>
+              </div>
+
+              {isBulkPoNoteOpen && (
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-blue-200">
+                  <input
+                    type="text"
+                    value={bulkPoNoteInput}
+                    onChange={(e) => setBulkPoNoteInput(e.target.value)}
+                    placeholder="Nhập ghi chú mới cho các phiếu nhập đã chọn..."
+                    className="flex-1 min-w-[220px] min-h-[36px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    disabled={isBulkPoSubmitting}
+                    onClick={() => void handleBulkUpdatePoNote()}
+                    className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    Áp dụng
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
             {purchaseOrders.length === 0 ? (
               <div className="py-12 px-6 text-center">
@@ -2380,9 +2665,18 @@ export function PurchasesAdminPanel({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[920px] text-left border-collapse">
+                <table className="w-full min-w-[960px] text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allPosSelected}
+                          onChange={handleToggleAllPos}
+                          aria-label="Chọn tất cả phiếu nhập hàng"
+                          className="w-4 h-4 accent-blue-700 cursor-pointer"
+                        />
+                      </th>
                       <th className="py-3 px-4">Mã phiếu / Thời gian</th>
                       <th className="py-3 px-4">Nhà cung cấp</th>
                       <th className="py-3 px-4">Ghi chú</th>
@@ -2394,12 +2688,26 @@ export function PurchasesAdminPanel({
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
                     {purchaseOrders.map((po) => {
-                      const rowKey = po.id ?? po.poCode;
+                      const rowKey = getPoKey(po);
                       const isExpanded = expandedPoId === rowKey;
+                      const isPoChecked = selectedPoKeySet.has(rowKey);
                       const remainingDebt = getPurchaseOrderRemainingDebt(po);
                       return (
                         <Fragment key={rowKey}>
-                          <tr className="hover:bg-slate-50/70 align-middle">
+                          <tr
+                            className={`hover:bg-slate-50/70 align-middle ${
+                              isPoChecked ? 'bg-blue-50/40' : ''
+                            }`}
+                          >
+                            <td className="py-3.5 px-3 w-10 text-center">
+                              <input
+                                type="checkbox"
+                                checked={isPoChecked}
+                                onChange={() => handleTogglePo(rowKey)}
+                                aria-label={`Chọn phiếu nhập ${po.poCode}`}
+                                className="w-4 h-4 accent-blue-700 cursor-pointer"
+                              />
+                            </td>
                             <td className="py-3.5 px-4 whitespace-nowrap">
                               <p className="font-mono font-semibold text-slate-900">
                                 {po.poCode}
@@ -2485,7 +2793,7 @@ export function PurchasesAdminPanel({
                           </tr>
                           {isExpanded && (
                             <tr className="bg-slate-50/80">
-                              <td colSpan={7} className="px-6 py-4 space-y-3">
+                              <td colSpan={8} className="px-6 py-4 space-y-3">
                                 {normalizeExtraFees(po.extraFees).length > 0 && (
                                   <div className="px-3 py-2 bg-blue-50/70 border border-blue-200 rounded-lg text-xs text-blue-950 flex flex-wrap items-center gap-3">
                                     <span className="font-semibold">Phụ phí đơn nhập:</span>

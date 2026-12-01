@@ -8,6 +8,7 @@ import type {
 import {
   generateOrderCode,
   normalizeVietnameseText,
+  sortProductsByNewest,
 } from './shopLogic';
 import { normalizeExtraFees, sumExtraFees } from './adminLogic';
 
@@ -328,7 +329,7 @@ export function searchPosProducts(
   const cleanLower = trimmed.toLowerCase();
   const normQuery = normalizeVietnameseText(trimmed);
   if (!normQuery) {
-    return [...products].sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+    return sortProductsByNewest(products);
   }
 
   const scored: Array<{ product: Product; score: number }> = [];

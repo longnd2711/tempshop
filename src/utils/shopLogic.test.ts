@@ -18,11 +18,13 @@ import {
   formatVnd,
   generateOrderCode,
   getNextDailyOrderSequence,
+  getProductActivityTimestamp,
   loadSavedGuestCheckout,
   MAX_ORDER_QUANTITY,
   normalizeVietnameseText,
   resolveMatchingCategory,
   saveGuestCheckout,
+  sortProductsByNewest,
   validateCheckoutForm,
 } from './shopLogic';
 import { buildVietQrImageUrl, buildVietQrPayload } from './vietqr';
@@ -55,6 +57,7 @@ import {
   mapSupabaseUserProfileRow,
 } from '../lib/supabaseAdmin';
 import {
+  buildBulkProductUpdatePayload,
   buildMergedCustomerPreview,
   buildNeedImportCandidates,
   buildRevenueChartData,
@@ -68,6 +71,7 @@ import {
   canAccessAdminTab,
   canBulkManageShop,
   canManageInventory,
+  canManageShopSettings,
   canManageUsers,
   canManageWholesale,
   canViewAllRevenuePeriods,
@@ -156,6 +160,30 @@ import {
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
 } from './posLogic';
+import {
+  buildCashbookExportRows,
+  buildCashbookSampleRows,
+  buildCustomerExportRows,
+  buildCustomerSampleRows,
+  buildOrderExportRows,
+  buildOrderSampleRows,
+  buildProductExportRows,
+  buildProductSampleRows,
+  buildPurchaseOrdersExportRows,
+  buildPurchaseOrdersSampleRows,
+  parseCashbookImportWorkbook,
+  parseCustomersImportWorkbook,
+  parseOrdersImportWorkbook,
+  parseProductsImportWorkbook,
+  parsePurchaseOrdersImportWorkbook,
+} from './adminExcelLogic';
+import {
+  buildOrderPrintHtml,
+  DEFAULT_SHOP_SETTINGS,
+  formatFacebookHref,
+  formatZaloHref,
+  normalizeShopSettings,
+} from './shopSettings';
 import type {
   CartItem,
   CashVoucherRecord,
@@ -717,6 +745,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
     'cashbook',
     'users',
     'bulk',
+    'settings',
   ]);
 
   assert.equal(resolveAllowedAdminTab('staff', 'wholesale'), 'orders');
@@ -1617,15 +1646,19 @@ test('getTodayFullDayPreset returns 00:00 to 23:59 today and includes late-night
 test('formatStockAndOrderedDisplay formats stock and ordered quantity cleanly', () => {
   assert.equal(
     formatStockAndOrderedDisplay(5, 'Cái', 2),
-    'Còn 005 Cái, Khách đặt 002',
+    'Còn: 5; Khách đặt: 2',
+  );
+  assert.equal(
+    formatStockAndOrderedDisplay(1000, 'cái', 1),
+    'Còn: 1.000; Khách đặt: 1',
   );
   assert.equal(
     formatStockAndOrderedDisplay(-3, 'Cây', 0),
-    'Còn -003 Cây, Khách đặt 000',
+    'Còn: -3; Khách đặt: 0',
   );
   assert.equal(
     formatStockAndOrderedDisplay(0, 'Quyển', undefined),
-    'Còn 000 Quyển, Khách đặt 000',
+    'Còn: 0; Khách đặt: 0',
   );
 });
 
@@ -3223,6 +3256,468 @@ test('wholesaleLogic resolves tier prices, pack prices, totals, tab persistence,
   assert.equal(wsDeltas[0].deltaQty, 20);
   assert.equal(wsDeltas[0].projectedStock, 220);
 });
+
+test('sortProductsByNewest & searchPosProducts prioritize most recently created/updated items', () => {
+  const olderCreatedOnly: Product = {
+    id: 'p-old',
+    sku: 'SP-01',
+    name: 'Sản phẩm cũ',
+    category: 'VPP',
+    categoryLabel: 'VPP',
+    unit: 'Cái',
+    price: 10000,
+    stock: 10,
+    orderedQuantity: 0,
+    description: '',
+    variants: ['Tiêu chuẩn'],
+    image: '',
+    popularRank: 1,
+    createdAtIso: '2026-11-01T08:00:00Z',
+  };
+  const midCreatedButUpdatedRecently: Product = {
+    ...olderCreatedOnly,
+    id: 'p-updated',
+    sku: 'SP-02',
+    name: 'Sản phẩm vừa cập nhật',
+    popularRank: 5,
+    createdAtIso: '2026-10-15T08:00:00Z',
+    updatedAtIso: '2026-12-01T09:30:00Z',
+  };
+  const newlyCreated: Product = {
+    ...olderCreatedOnly,
+    id: 'p-new',
+    sku: 'SP-03',
+    name: 'Sản phẩm mới tạo',
+    popularRank: 3,
+    createdAtIso: '2026-11-30T10:00:00Z',
+    updatedAtIso: '2026-11-30T10:00:00Z',
+  };
+
+  assert.equal(
+    getProductActivityTimestamp(midCreatedButUpdatedRecently) >
+      getProductActivityTimestamp(newlyCreated),
+    true,
+  );
+
+  const sorted = sortProductsByNewest([
+    olderCreatedOnly,
+    newlyCreated,
+    midCreatedButUpdatedRecently,
+  ]);
+  assert.deepEqual(
+    sorted.map((p) => p.id),
+    ['p-updated', 'p-new', 'p-old'],
+  );
+
+  const filteredNewest = filterAndSortProducts(
+    [olderCreatedOnly, newlyCreated, midCreatedButUpdatedRecently],
+    { category: 'all', query: '', sortBy: 'newest', inStockOnly: false },
+  );
+  assert.deepEqual(
+    filteredNewest.map((p) => p.id),
+    ['p-updated', 'p-new', 'p-old'],
+  );
+
+  const posEmptyQuery = searchPosProducts(
+    [olderCreatedOnly, newlyCreated, midCreatedButUpdatedRecently],
+    '',
+  );
+  assert.deepEqual(
+    posEmptyQuery.map((p) => p.id),
+    ['p-updated', 'p-new', 'p-old'],
+  );
+
+  const mapped = mapSupabaseRowToProduct(
+    {
+      id: 'uuid-1',
+      sku: 'MAP-1',
+      name: 'Test SP',
+      price: 5000,
+      stock_quantity: 12,
+      created_at: '2026-11-20T08:00:00Z',
+      updated_at: '2026-12-01T10:00:00Z',
+    },
+    0,
+  );
+  assert.equal(mapped.createdAtIso, '2026-11-20T08:00:00Z');
+  assert.equal(mapped.updatedAtIso, '2026-12-01T10:00:00Z');
+});
+
+test('buildBulkProductUpdatePayload validates selection and builds visibility/stock-bound patches', () => {
+  const emptySelection = buildBulkProductUpdatePayload({
+    productIds: [],
+    activeMode: 'show',
+    minStockMode: 'keep',
+    minStockValue: '',
+    maxStockMode: 'keep',
+    maxStockValue: '',
+  });
+  assert.ok(emptySelection.errorMessage);
+
+  const noChange = buildBulkProductUpdatePayload({
+    productIds: ['p1'],
+    activeMode: 'keep',
+    minStockMode: 'keep',
+    minStockValue: '',
+    maxStockMode: 'keep',
+    maxStockValue: '',
+  });
+  assert.ok(noChange.errorMessage);
+
+  const invalidMin = buildBulkProductUpdatePayload({
+    productIds: ['p1'],
+    activeMode: 'keep',
+    minStockMode: 'set',
+    minStockValue: 'abc',
+    maxStockMode: 'keep',
+    maxStockValue: '',
+  });
+  assert.ok(invalidMin.errorMessage);
+
+  const valid = buildBulkProductUpdatePayload({
+    productIds: ['p1', 'p2', 'p1'],
+    activeMode: 'hide',
+    minStockMode: 'set',
+    minStockValue: '5',
+    maxStockMode: 'clear',
+    maxStockValue: '',
+  });
+  assert.equal(valid.errorMessage, undefined);
+  assert.deepEqual(valid.productIds, ['p1', 'p2']);
+  assert.equal(valid.isActive, false);
+  assert.equal(valid.minStock, 5);
+  assert.equal(valid.maxStock, null);
+});
+
+test('shopSettings permissions, route parsing, normalization, links, and print template rendering', () => {
+  assert.equal(canManageShopSettings('admin'), true);
+  assert.equal(canManageShopSettings('manager'), false);
+  assert.equal(canManageShopSettings('staff'), false);
+  assert.equal(canManageShopSettings(null), false);
+
+  assert.equal(canAccessAdminTab('admin', 'settings'), true);
+  assert.equal(canAccessAdminTab('manager', 'settings'), false);
+  assert.equal(canAccessAdminTab('staff', 'settings'), false);
+  assert.ok(getAllowedAdminTabs('admin').includes('settings'));
+  assert.equal(getAllowedAdminTabs('manager').includes('settings'), false);
+
+  assert.deepEqual(parseAdminRouteFromHash('#/admin/settings'), {
+    page: 'admin',
+    tab: 'settings',
+  });
+
+  const normalized = normalizeShopSettings({
+    shopName: 'VPP Test',
+    zaloPhone: '0916 319 452',
+    infoCards: [
+      { id: 'evening-delivery', title: 'Giao nhanh', description: 'Tối 19h', visible: false },
+    ],
+    invoiceTemplate: {
+      paperSize: 'A5',
+      showBankQr: false,
+    },
+  });
+  assert.equal(normalized.shopName, 'VPP Test');
+  assert.equal(normalized.infoCards.length, 3);
+  assert.equal(normalized.infoCards[0].visible, false);
+  assert.equal(normalized.infoCards[1].id, 'pickup-ct2');
+  assert.equal(normalized.invoiceTemplate.paperSize, 'A5');
+  assert.equal(normalized.invoiceTemplate.showBankQr, false);
+  assert.equal(normalized.orderTemplate.paperSize, 'K80');
+
+  assert.equal(formatZaloHref('0916 319 452'), 'https://zalo.me/0916319452');
+  assert.equal(
+    formatFacebookHref('thuhuong.nguyen.180'),
+    'https://www.facebook.com/thuhuong.nguyen.180',
+  );
+  assert.equal(
+    formatFacebookHref('https://fb.com/example'),
+    'https://fb.com/example',
+  );
+
+  const sampleOrder: OrderRecord = {
+    orderCode: 'DH-1201-0900-AB',
+    createdAt: '01/12/2026, 09:00',
+    customerName: '<script>alert(1)</script> Chị Lan',
+    phone: '0912345678',
+    address: 'CT2.0808 Chung cư BCA',
+    note: 'Giao sau 19h',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'transfer',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        name: 'Bút bi gel',
+        categoryLabel: 'Bút viết',
+        unit: 'Cây',
+        variant: 'Mực xanh',
+        unitPrice: 5000,
+        quantity: 10,
+        image: '',
+      },
+    ],
+    subtotal: 50000,
+    discountAmount: 5000,
+    extraFees: [{ label: 'Giao hàng', amount: 10000 }],
+    extraFeeTotal: 10000,
+    shippingFee: 0,
+    total: 55000,
+    status: 'confirmed',
+    isConfirmed: true,
+    isDelivered: false,
+    isPaid: false,
+  };
+
+  const orderHtml = buildOrderPrintHtml(sampleOrder, DEFAULT_SHOP_SETTINGS, 'order');
+  assert.ok(orderHtml.includes(DEFAULT_SHOP_SETTINGS.orderTemplate.title));
+  assert.ok(orderHtml.includes('80mm'));
+  assert.ok(orderHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt; Chị Lan'));
+  assert.equal(orderHtml.includes('<script>alert(1)</script>'), false);
+  assert.ok(orderHtml.includes('Bút bi gel'));
+  assert.ok(orderHtml.includes('Chuyển khoản (VIB)'));
+
+  const customInvoiceSettings = normalizeShopSettings({
+    invoiceTemplate: {
+      paperSize: 'A4',
+      title: 'HÓA ĐƠN TEST',
+      showBankQr: false,
+      showCustomerAddress: false,
+    },
+  });
+  const invoiceHtml = buildOrderPrintHtml(sampleOrder, customInvoiceSettings, 'invoice');
+  assert.ok(invoiceHtml.includes('HÓA ĐƠN TEST'));
+  assert.ok(invoiceHtml.includes('210mm'));
+  assert.equal(invoiceHtml.includes('CT2.0808 Chung cư BCA'), false);
+  assert.equal(invoiceHtml.includes(DEFAULT_SHOP_SETTINGS.bankAccountNumber), false);
+});
+
+test('adminExcelLogic generates 2-row sample templates and parses all 5 Excel/CSV domains accurately', () => {
+  // 1. All 5 templates must have exactly 2 sample rows
+  assert.equal(buildProductSampleRows().length, 2);
+  assert.equal(buildCustomerSampleRows().length, 2);
+  assert.equal(buildOrderSampleRows().length, 2);
+  assert.equal(buildPurchaseOrdersSampleRows().length, 2);
+  assert.equal(buildCashbookSampleRows().length, 2);
+
+  const testCategories: CategoryNode[] = [
+    { id: 'cat-1', name: 'Bút viết', slug: 'but-viet', parentId: null, sortOrder: 1, isActive: true },
+  ];
+
+  // 2. Products round-trip (.xlsx binary + matched SKU vs new SKU)
+  const productExportRows = buildProductExportRows(sampleProducts, testCategories);
+  const prodWs = XLSX.utils.json_to_sheet(productExportRows);
+  const prodWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(prodWb, prodWs, 'HangHoa');
+  const prodBuf = XLSX.write(prodWb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const parsedProducts = parseProductsImportWorkbook(
+    prodBuf,
+    'hang-hoa.xlsx',
+    [sampleProducts[0]],
+    testCategories,
+  );
+  assert.equal(parsedProducts.errorMessage, undefined);
+  assert.equal(parsedProducts.rows.length, sampleProducts.length);
+  assert.equal(parsedProducts.matchedCount, 1);
+  assert.equal(parsedProducts.newCount, sampleProducts.length - 1);
+
+  // 3. Customers round-trip (UTF-8 BOM CSV)
+  const existingCustomer: CustomerRecord = {
+    id: 'cust-1',
+    phone: '0916319452',
+    fullName: 'Chị Hương',
+    defaultAddress: 'CT2.1111',
+    area: 'Chung cư BCA',
+    customerGroup: 'Khách quen',
+    notes: '',
+    totalOrders: 2,
+    totalSpent: 150000,
+    lastOrderAt: '2026-12-01T08:00:00.000Z',
+  };
+  const customerRows = buildCustomerExportRows([
+    existingCustomer,
+    { ...existingCustomer, id: 'cust-2', phone: '0988111222', fullName: 'Anh Nam' },
+  ]);
+  const custWs = XLSX.utils.json_to_sheet(customerRows);
+  const custCsv = '\uFEFF' + XLSX.utils.sheet_to_csv(custWs);
+  const parsedCustomers = parseCustomersImportWorkbook(
+    custCsv,
+    'khach-hang.csv',
+    [existingCustomer],
+  );
+  assert.equal(parsedCustomers.errorMessage, undefined);
+  assert.equal(parsedCustomers.rows.length, 2);
+  assert.equal(parsedCustomers.matchedCount, 1);
+  assert.equal(parsedCustomers.newCount, 1);
+
+  // 4. Orders multi-row grouping by orderCode & extraFees
+  const sampleOrdersForExport: OrderRecord[] = [
+    {
+      orderCode: 'DH-1201-01',
+      createdAt: '01/12/2026, 09:00',
+      customerName: 'Chị Hương',
+      phone: '0916319452',
+      address: 'CT2.1111',
+      note: 'Giao tối',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'transfer',
+      items: [
+        {
+          productId: sampleProducts[0].id,
+          sku: sampleProducts[0].sku,
+          name: sampleProducts[0].name,
+          categoryLabel: 'Bút viết',
+          unit: sampleProducts[0].unit,
+          variant: 'Mực xanh',
+          unitPrice: sampleProducts[0].price,
+          quantity: 2,
+          image: '',
+        },
+        {
+          productId: sampleProducts[1].id,
+          sku: sampleProducts[1].sku,
+          name: sampleProducts[1].name,
+          categoryLabel: 'Tập vở',
+          unit: sampleProducts[1].unit,
+          variant: 'Tiêu chuẩn',
+          unitPrice: sampleProducts[1].price,
+          quantity: 3,
+          image: '',
+        },
+      ],
+      subtotal: sampleProducts[0].price * 2 + sampleProducts[1].price * 3,
+      discountAmount: 2000,
+      extraFees: [{ label: 'Giao hàng', amount: 15000 }],
+      extraFeeTotal: 15000,
+      shippingFee: 0,
+      total: sampleProducts[0].price * 2 + sampleProducts[1].price * 3 - 2000 + 15000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+  ];
+  const orderExportRows = buildOrderExportRows(sampleOrdersForExport);
+  assert.equal(orderExportRows.length, 2);
+  const orderWs = XLSX.utils.json_to_sheet(orderExportRows);
+  const orderWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(orderWb, orderWs, 'DonHang');
+  const orderBuf = XLSX.write(orderWb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const parsedOrders = parseOrdersImportWorkbook(
+    orderBuf,
+    'don-hang.xlsx',
+    sampleProducts,
+    [],
+  );
+  assert.equal(parsedOrders.errorMessage, undefined);
+  assert.equal(parsedOrders.rows.length, 1);
+  assert.equal(parsedOrders.rows[0].items.length, 2);
+  assert.equal(parsedOrders.rows[0].extraFeeTotal, 15000);
+  assert.equal(parsedOrders.rows[0].discountAmount, 2000);
+  assert.equal(parsedOrders.rows[0].total, sampleOrdersForExport[0].total);
+
+  // 5. Purchase Orders round-trip
+  const supplierList: SupplierRecord[] = [
+    {
+      id: 'sup-1',
+      name: 'Tổng kho Hồng Hà',
+      shortName: 'HH',
+      phone: '0911222333',
+      address: 'Hà Nội',
+      notes: '',
+    },
+  ];
+  const poRecord: PurchaseOrderRecord = {
+    id: 'po-1',
+    poCode: 'NH-1201-HH',
+    supplierId: 'sup-1',
+    supplierName: 'Tổng kho Hồng Hà',
+    note: 'Đơn nhập đầu tháng',
+    extraFees: [{ label: 'Vận chuyển', amount: 20000 }],
+    extraFeeTotal: 20000,
+    totalAmount: 120000,
+    paidAmount: 100000,
+    itemCount: 1,
+    importedAt: '01/12/2026',
+    createdByEmail: 'admin@shop.vn',
+    items: [
+      {
+        productId: sampleProducts[0].id,
+        sku: sampleProducts[0].sku,
+        productName: sampleProducts[0].name,
+        unitLabel: sampleProducts[0].unit,
+        conversionFactor: 1,
+        quantity: 20,
+        unitCost: 5000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 5000,
+        sellingPrice: sampleProducts[0].price,
+        lineTotal: 100000,
+      },
+    ],
+  };
+  const poRows = buildPurchaseOrdersExportRows([poRecord]);
+  const poWs = XLSX.utils.json_to_sheet(poRows);
+  const poWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(poWb, poWs, 'PhieuNhap');
+  const poBuf = XLSX.write(poWb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const parsedPos = parsePurchaseOrdersImportWorkbook(
+    poBuf,
+    'nhap-hang.xlsx',
+    sampleProducts,
+    supplierList,
+    [],
+  );
+  assert.equal(parsedPos.errorMessage, undefined);
+  assert.equal(parsedPos.rows.length, 1);
+  assert.equal(parsedPos.rows[0].poCode, 'NH-1201-HH');
+  assert.equal(parsedPos.rows[0].supplierId, 'sup-1');
+  assert.equal(
+    calculatePurchaseSummary(
+      parsedPos.rows[0].items,
+      parsedPos.rows[0].extraFees,
+    ).totalAmount,
+    120000,
+  );
+  assert.equal(parsedPos.rows[0].paidAmount, 100000);
+
+  // 6. Cashbook round-trip
+  const voucherRecord: CashVoucherRecord = {
+    id: 'cv-1',
+    voucherCode: 'PT-1201-01',
+    voucherType: 'receipt',
+    category: 'customer_debt',
+    amount: 55000,
+    paymentMethod: 'transfer',
+    counterpartyName: 'Chị Hương',
+    customerId: 'cust-1',
+    relatedCode: 'DH-1201-01',
+    voucherDate: '01/12/2026, 10:00',
+    note: 'Thu công nợ',
+    createdByEmail: 'admin@shop.vn',
+  };
+  const cbRows = buildCashbookExportRows([voucherRecord]);
+  const cbWs = XLSX.utils.json_to_sheet(cbRows);
+  const cbWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(cbWb, cbWs, 'ThuChi');
+  const cbBuf = XLSX.write(cbWb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const parsedCashbook = parseCashbookImportWorkbook(cbBuf, 'thu-chi.xlsx', {
+    customers: [existingCustomer],
+    suppliers: supplierList,
+    orders: sampleOrdersForExport,
+    purchaseOrders: [poRecord],
+    existingVouchers: [],
+  });
+  assert.equal(parsedCashbook.errorMessage, undefined);
+  assert.equal(parsedCashbook.rows.length, 1);
+  assert.equal(parsedCashbook.rows[0].voucherType, 'receipt');
+  assert.equal(parsedCashbook.rows[0].category, 'customer_debt');
+  assert.equal(parsedCashbook.rows[0].customerId, 'cust-1');
+  assert.equal(parsedCashbook.rows[0].amount, 55000);
+});
+
+
 
 
 

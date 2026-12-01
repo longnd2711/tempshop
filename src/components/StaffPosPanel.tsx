@@ -13,6 +13,7 @@ import {
   Minus,
   Percent,
   Plus,
+  Printer,
   Search,
   ShoppingBag,
   Trash2,
@@ -28,6 +29,7 @@ import type {
   PaymentMethod,
   PosDraftTab,
   Product,
+  ShopSettings,
 } from '../types/shop';
 import {
   EXTRA_FEE_PRESETS,
@@ -58,6 +60,10 @@ import {
   normalizeVietnameseText,
   validateCheckoutForm,
 } from '../utils/shopLogic';
+import {
+  DEFAULT_SHOP_SETTINGS,
+  printOrderDocument,
+} from '../utils/shopSettings';
 import { BankTransferQR } from './BankTransferQR';
 import { SafeImage } from './SafeImage';
 
@@ -65,6 +71,7 @@ interface StaffPosPanelProps {
   products: Product[];
   customers: CustomerRecord[];
   orders?: OrderRecord[];
+  shopSettings?: ShopSettings;
   pendingOrderToLoad?: {
     order: OrderRecord;
     nonce: number;
@@ -84,6 +91,7 @@ export function StaffPosPanel({
   products,
   customers,
   orders = [],
+  shopSettings = DEFAULT_SHOP_SETTINGS,
   pendingOrderToLoad = null,
   onCreateOrder,
   onUpdateOrder,
@@ -1556,9 +1564,51 @@ export function StaffPosPanel({
                 <BankTransferQR
                   amount={totals.total}
                   orderId={activeTab.orderCode}
+                  bankName={shopSettings.bankName}
+                  bankBin={shopSettings.bankBin}
+                  accountNumber={shopSettings.bankAccountNumber}
+                  accountName={shopSettings.bankAccountName}
                 />
               </div>
             )}
+          </div>
+
+          {/* Print draft buttons */}
+          <div className="pt-2 border-t border-slate-200 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={activeTab.items.length === 0}
+              onClick={() =>
+                printOrderDocument(
+                  buildOrderRecordFromPosTab(activeTab, {
+                    markConfirmedAndPaid: false,
+                  }),
+                  shopSettings,
+                  'order',
+                )
+              }
+              className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>In đặt hàng</span>
+            </button>
+            <button
+              type="button"
+              disabled={activeTab.items.length === 0}
+              onClick={() =>
+                printOrderDocument(
+                  buildOrderRecordFromPosTab(activeTab, {
+                    markConfirmedAndPaid: true,
+                  }),
+                  shopSettings,
+                  'invoice',
+                )
+              }
+              className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>In hóa đơn</span>
+            </button>
           </div>
 
           {/* Action buttons */}

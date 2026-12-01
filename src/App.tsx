@@ -27,12 +27,15 @@ import {
   signOutAdminUser,
 } from './lib/supabaseAdmin';
 import {
+  bulkDeleteOrdersAutoStockInSupabase,
+  bulkUpdateOrdersInSupabase,
   createOrderInSupabase,
   fetchOrdersFromSupabase,
   loadStoredOrders,
   saveStoredOrders,
   updateOrderInSupabase,
   updateOrderStatusInSupabase,
+  type BulkOrderAction,
 } from './lib/supabaseOrders';
 import {
   BACKGROUND_SYNC_INTERVAL_MS,
@@ -40,6 +43,11 @@ import {
   loadCachedCatalog,
   saveCachedCatalog,
 } from './lib/supabaseProducts';
+import {
+  fetchShopSettingsFromSupabase,
+  loadCachedShopSettings,
+  saveShopSettingsToSupabase,
+} from './lib/supabaseSettings';
 import type {
   AdminTab,
   AdminUser,
@@ -48,12 +56,15 @@ import type {
   CategoryId,
   CategoryNode,
   CustomerRecord,
+  DeliveryMethod,
   OrderLifecycleStatus,
   OrderRecord,
+  PaymentMethod,
   PriceTierRecord,
   Product,
   ProductTierPriceRecord,
   PurchaseOrderRecord,
+  ShopSettings,
   SortOption,
   SupplierRecord,
   UserProfileRecord,
@@ -177,12 +188,48 @@ export default function App() {
 
   const [selectedCategory, setSelectedCategory] = useState<CategoryId>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortBy, setSortBy] = useState<SortOption>('name-asc');
+  const [sortBy, setSortBy] = useState<SortOption>('newest');
 
   const [cartItems, setCartItems] = useState<CartItem[]>(loadStoredCart);
   const [lastOrder, setLastOrder] = useState<OrderRecord | null>(loadLastOrder);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [activeProduct, setActiveProduct] = useState<Product | null>(null);
+  const [shopSettings, setShopSettings] = useState<ShopSettings>(() =>
+    loadCachedShopSettings(),
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    void fetchShopSettingsFromSupabase().then((settings) => {
+      if (mounted) {
+        setShopSettings(settings);
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (shopSettings.pageTitle) {
+      document.title = shopSettings.pageTitle;
+      const ogTitle = document.querySelector('meta[property="og:title"]');
+      if (ogTitle) {
+        ogTitle.setAttribute('content', shopSettings.pageTitle);
+      }
+    }
+    if (shopSettings.pageDescription) {
+      const metaDesc = document.querySelector('meta[name="description"]');
+      if (metaDesc) {
+        metaDesc.setAttribute('content', shopSettings.pageDescription);
+      }
+      const ogDesc = document.querySelector('meta[property="og:description"]');
+      if (ogDesc) {
+        ogDesc.setAttribute('content', shopSettings.pageDescription);
+      }
+    }
+  }, [shopSettings.pageTitle, shopSettings.pageDescription]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -769,6 +816,162 @@ export default function App() {
     }
   };
 
+  const handleBulkUpdateOrders = async (
+    targetOrders: OrderRecord[],
+    action: BulkOrderAction,
+    meta?: {
+      note?: string;
+      deliveryMethod?: DeliveryMethod;
+      paymentMethod?: PaymentMethod;
+    },
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (targetOrders.length === 0) {
+      return { ok: false, errorMessage: 'Chưa chọn đơn hàng nào.' };
+    }
+    const res = await bulkUpdateOrdersInSupabase(targetOrders, action, meta);
+    if (!res.ok) {
+      setOrdersNotice(res.errorMessage);
+      return { ok: false, errorMessage: res.errorMessage };
+    }
+
+    const keySet = new Set(targetOrders.map((o) => o.id || o.orderCode));
+    const nowIso = new Date().toISOString();
+    setOrders((prev) => {
+      const next = prev.map((o) => {
+        if (!keySet.has(o.id || o.orderCode)) return o;
+        if (action === 'confirm') {
+          return {
+            ...o,
+            isConfirmed: true,
+            confirmedAt: o.confirmedAt ?? nowIso,
+            status: (!o.status || o.status === 'pending'
+              ? 'confirmed'
+              : o.status) as OrderLifecycleStatus,
+          };
+        }
+        if (action === 'unconfirm') {
+          return {
+            ...o,
+            isConfirmed: false,
+            confirmedAt: null,
+            status: 'pending' as OrderLifecycleStatus,
+          };
+        }
+        if (action === 'deliver') {
+          return {
+            ...o,
+            isConfirmed: true,
+            isDelivered: true,
+            confirmedAt: o.confirmedAt ?? nowIso,
+            deliveredAt: o.deliveredAt ?? nowIso,
+            status: 'completed' as OrderLifecycleStatus,
+          };
+        }
+        if (action === 'undeliver') {
+          return {
+            ...o,
+            isDelivered: false,
+            deliveredAt: null,
+            status: (o.isConfirmed
+              ? 'confirmed'
+              : 'pending') as OrderLifecycleStatus,
+          };
+        }
+        if (action === 'pay') {
+          return {
+            ...o,
+            isPaid: true,
+            paidAmount: o.total,
+            paidAt: o.paidAt ?? nowIso,
+          };
+        }
+        if (action === 'unpay') {
+          return { ...o, isPaid: false, paidAmount: 0, paidAt: null };
+        }
+        if (action === 'cancel') {
+          return { ...o, status: 'cancelled' as OrderLifecycleStatus };
+        }
+        if (action === 'reopen') {
+          return {
+            ...o,
+            status: (o.isDelivered
+              ? 'completed'
+              : o.isConfirmed
+                ? 'confirmed'
+                : 'pending') as OrderLifecycleStatus,
+          };
+        }
+        return {
+          ...o,
+          note: meta?.note !== undefined ? meta.note : o.note,
+          deliveryMethod: meta?.deliveryMethod ?? o.deliveryMethod,
+          paymentMethod: meta?.paymentMethod ?? o.paymentMethod,
+        };
+      });
+      saveStoredOrders(next);
+      return next;
+    });
+
+    if (adminUser) {
+      await Promise.all([
+        syncOrders(),
+        syncCatalog(false),
+        syncCustomers(),
+        syncCashVouchers(),
+        ...(canManageInventory(adminUser.role) ? [syncAdminInventory()] : []),
+      ]);
+    }
+    return { ok: true };
+  };
+
+  const handleBulkDeleteOrders = async (
+    targetOrders: OrderRecord[],
+  ): Promise<{
+    ok: boolean;
+    deletedCount: number;
+    adjustedProductCount: number;
+    errorMessage?: string;
+  }> => {
+    if (targetOrders.length === 0) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        adjustedProductCount: 0,
+        errorMessage: 'Chưa chọn đơn hàng nào.',
+      };
+    }
+    const res = await bulkDeleteOrdersAutoStockInSupabase(targetOrders);
+    if (!res.ok) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        adjustedProductCount: 0,
+        errorMessage: res.errorMessage,
+      };
+    }
+    const keySet = new Set(targetOrders.map((o) => o.id || o.orderCode));
+    setOrders((prev) => {
+      const next = prev.filter((o) => !keySet.has(o.id || o.orderCode));
+      saveStoredOrders(next);
+      return next;
+    });
+
+    if (adminUser) {
+      await Promise.all([
+        syncOrders(),
+        syncCatalog(false),
+        syncCustomers(),
+        syncCashVouchers(),
+        ...(canManageInventory(adminUser.role) ? [syncAdminInventory()] : []),
+      ]);
+    }
+    return {
+      ok: true,
+      deletedCount: res.deletedCount,
+      adjustedProductCount: res.adjustedProductCount,
+    };
+  };
+
   const handleAdminSignIn = async (email: string, password: string) => {
     const res = await signInAdminUser(email, password);
     if (!res.user) {
@@ -870,6 +1073,19 @@ export default function App() {
     ]);
   };
 
+  const handleSaveShopSettings = async (
+    nextSettings: ShopSettings,
+  ): Promise<{
+    success: boolean;
+    savedToSupabase: boolean;
+    message: string;
+    settings: ShopSettings;
+  }> => {
+    const res = await saveShopSettingsToSupabase(nextSettings);
+    setShopSettings(res.settings);
+    return res;
+  };
+
   const handleExploreCatalog = () => {
     const el = document.getElementById('catalog');
     if (el) {
@@ -880,7 +1096,7 @@ export default function App() {
   const handleResetFilters = () => {
     setSelectedCategory('all');
     setSearchQuery('');
-    setSortBy('name-asc');
+    setSortBy('newest');
   };
 
   const handleSelectNavCategory = (category: CategoryId) => {
@@ -913,6 +1129,7 @@ export default function App() {
         cartCount={cartSummary.itemCount}
         cartSubtotal={cartSummary.subtotal}
         isAuthenticated={isAuthenticated}
+        shopSettings={shopSettings}
         onOpenCart={() => setIsCartOpen(true)}
         onSelectNavCategory={handleSelectNavCategory}
         onNavigateShop={handleNavigateShop}
@@ -951,6 +1168,8 @@ export default function App() {
             onToggleOrderPaid={(o) => void handleTogglePaid(o)}
             onCreateOrder={handleOrderConfirmed}
             onUpdateOrder={handleUpdateOrder}
+            onBulkUpdateOrders={handleBulkUpdateOrders}
+            onBulkDeleteOrders={handleBulkDeleteOrders}
             customers={customers}
             isLoadingCustomers={isLoadingCustomers}
             customersNotice={customersNotice}
@@ -989,10 +1208,15 @@ export default function App() {
             onRefreshPriceTiers={syncPriceTiers}
             onCreateWholesaleOrder={handleCreateWholesaleOrder}
             onRefreshBulkData={handleRefreshBulkData}
+            shopSettings={shopSettings}
+            onSaveShopSettings={handleSaveShopSettings}
           />
         ) : (
           <>
-            <HeroSection onExploreCatalog={handleExploreCatalog} />
+            <HeroSection
+              shopSettings={shopSettings}
+              onExploreCatalog={handleExploreCatalog}
+            />
 
             <CatalogSection
               products={filteredProducts}
@@ -1007,7 +1231,6 @@ export default function App() {
               sortBy={sortBy}
               onSortChange={setSortBy}
               cartItems={cartItems}
-              isAuthenticated={isAuthenticated}
               onQuickAdd={handleQuickAdd}
               onUpdateQuantity={handleUpdateQuantity}
               onSetQuantity={handleSetCartItemQuantity}
@@ -1019,6 +1242,7 @@ export default function App() {
 
             <StoreInfoSection
               lastOrder={lastOrder}
+              shopSettings={shopSettings}
               onOpenCart={() => setIsCartOpen(true)}
             />
           </>
@@ -1027,11 +1251,15 @@ export default function App() {
 
       <Footer
         isAuthenticated={isAuthenticated}
+        shopSettings={shopSettings}
         onOpenAdminPortal={() => handleOpenAdminPortal('orders')}
         onSignOut={() => void handleAdminSignOut()}
       />
 
-      <FloatingContactButtons hasMobileCartBar={hasMobileCartBar} />
+      <FloatingContactButtons
+        hasMobileCartBar={hasMobileCartBar}
+        shopSettings={shopSettings}
+      />
 
       {hasMobileCartBar && (
         <div className="md:hidden fixed bottom-3 inset-x-4 z-30">
@@ -1055,7 +1283,6 @@ export default function App() {
 
       <ProductModal
         product={activeProduct}
-        isAuthenticated={isAuthenticated}
         onClose={() => setActiveProduct(null)}
         onAddToCart={addToCart}
       />
@@ -1067,6 +1294,7 @@ export default function App() {
         orders={orders}
         isAuthenticated={isAuthenticated}
         customers={customers}
+        shopSettings={shopSettings}
         onUpdateQuantity={handleUpdateQuantity}
         onSetQuantity={handleSetCartItemQuantity}
         onRemoveItem={handleRemoveItem}

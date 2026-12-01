@@ -53,17 +53,38 @@ export function formatStockDisplay(rawStock: unknown, unit: string): string {
   return `Còn ${formatStockQuantity(rawStock)} ${cleanUnit}`;
 }
 
+export function formatCleanStockCount(rawValue: unknown): string {
+  const num = Number(rawValue ?? 0);
+  if (!Number.isFinite(num)) return '0';
+  const rounded = Number(num.toFixed(2));
+  const normalized = Object.is(rounded, -0) ? 0 : rounded;
+  return normalized.toLocaleString('vi-VN', {
+    maximumFractionDigits: 2,
+  });
+}
+
 export function formatStockAndOrderedDisplay(
   rawStock: unknown,
-  unit: string,
+  _unit: string,
   rawOrdered: unknown,
 ): string {
-  const base = formatStockDisplay(rawStock, unit);
-  const orderedNum = Number(rawOrdered ?? 0);
-  const formattedOrdered = formatStockQuantity(
-    Number.isFinite(orderedNum) ? orderedNum : 0,
+  return `Còn: ${formatCleanStockCount(rawStock)}; Khách đặt: ${formatCleanStockCount(rawOrdered)}`;
+}
+
+export function getProductActivityTimestamp(
+  product: Pick<Product, 'updatedAtIso' | 'createdAtIso'>,
+): number {
+  const updatedTs = product.updatedAtIso ? Date.parse(product.updatedAtIso) : NaN;
+  const createdTs = product.createdAtIso ? Date.parse(product.createdAtIso) : NaN;
+  const validUpdated = Number.isFinite(updatedTs) ? updatedTs : 0;
+  const validCreated = Number.isFinite(createdTs) ? createdTs : 0;
+  return Math.max(validUpdated, validCreated);
+}
+
+export function sortProductsByNewest(products: Product[]): Product[] {
+  return [...products].sort(
+    (a, b) => getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
   );
-  return `${base}, Khách đặt ${formattedOrdered}`;
 }
 
 export function normalizeVietnameseText(input: string): string {
@@ -227,6 +248,9 @@ export function filterAndSortProducts(
   });
 
   return [...filtered].sort((a, b) => {
+    if (options.sortBy === 'newest') {
+      return getProductActivityTimestamp(b) - getProductActivityTimestamp(a);
+    }
     if (options.sortBy === 'name-asc') {
       return a.name.localeCompare(b.name, 'vi');
     }

@@ -11,14 +11,12 @@ import { SafeImage } from './SafeImage';
 
 interface ProductModalProps {
   product: Product | null;
-  isAuthenticated?: boolean;
   onClose: () => void;
   onAddToCart: (product: Product, variant: string, quantity: number) => void;
 }
 
 export function ProductModal({
   product,
-  isAuthenticated = false,
   onClose,
   onAddToCart,
 }: ProductModalProps) {
@@ -145,9 +143,7 @@ export function ProductModal({
                 <span className="text-2xl font-bold text-slate-900 tabular-nums">
                   {formatVnd(product.price)}
                 </span>
-                {isAuthenticated && (
-                  <span className="text-sm text-slate-500">/ {product.unit}</span>
-                )}
+                <span className="text-sm text-slate-500">/ {product.unit}</span>
               </div>
 
               <p className="mt-3 text-sm text-slate-600 leading-relaxed">
@@ -182,25 +178,16 @@ export function ProductModal({
 
             <div className="mt-6 pt-4 border-t border-slate-200">
               <div className="flex items-center justify-between gap-3 mb-4">
-                {isAuthenticated ? (
-                  <span className="text-xs text-slate-500">
-                    Tình trạng:{' '}
-                    <strong className="font-medium text-slate-800 tabular-nums">
-                      {formatStockAndOrderedDisplay(
-                        product.stock,
-                        product.unit,
-                        product.orderedQuantity,
-                      )}
-                    </strong>
-                  </span>
-                ) : (
-                  <label
-                    htmlFor="product-modal-qty"
-                    className="text-xs font-medium text-slate-700"
-                  >
-                    Số lượng đặt (tối đa {MAX_ORDER_QUANTITY})
-                  </label>
-                )}
+                <span className="text-xs text-slate-500">
+                  Tình trạng:{' '}
+                  <strong className="font-medium text-slate-800 tabular-nums">
+                    {formatStockAndOrderedDisplay(
+                      product.stock,
+                      product.unit,
+                      product.orderedQuantity,
+                    )}
+                  </strong>
+                </span>
 
                 <div className="inline-flex items-center border border-slate-300 rounded-lg">
                   <button

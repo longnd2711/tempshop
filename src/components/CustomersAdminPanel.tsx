@@ -16,6 +16,7 @@ import {
   deleteCustomersToGuest,
   mergeCustomersInSupabase,
   upsertAdminCustomer,
+  type UpsertCustomerInput,
 } from '../lib/supabaseAdmin';
 import type {
   CustomerRecord,
@@ -25,12 +26,18 @@ import type {
   UserRole,
 } from '../types/shop';
 import {
+  downloadCustomerTemplateExcel,
+  exportCustomersToExcel,
+  parseCustomersImportWorkbook,
+} from '../utils/adminExcelLogic';
+import {
   buildMergedCustomerPreview,
   calculateCustomerDebtMap,
   CUSTOMER_GROUP_OPTIONS,
   getOrderRemainingDebt,
 } from '../utils/adminLogic';
 import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import { AdminExcelToolbar } from './AdminExcelToolbar';
 
 interface CustomersAdminPanelProps {
   customers: CustomerRecord[];
@@ -517,6 +524,49 @@ export function CustomersAdminPanel({
             </button>
           )}
         </div>
+      )}
+
+      {userRole === 'admin' && (
+        <AdminExcelToolbar<UpsertCustomerInput>
+          entityLabel="khách hàng"
+          onDownloadTemplate={downloadCustomerTemplateExcel}
+          onExportExcel={() => exportCustomersToExcel(customers)}
+          exportCount={customers.length}
+          parseImportFile={(data, fileName) =>
+            parseCustomersImportWorkbook(data, fileName, customers)
+          }
+          previewColumns={[
+            { label: 'Họ và tên' },
+            { label: 'Số điện thoại' },
+            { label: 'Khu vực' },
+            { label: 'Nhóm khách' },
+          ]}
+          getPreviewCells={(row) => [
+            row.fullName,
+            row.phone,
+            row.area || '—',
+            row.customerGroup || 'Khách lẻ',
+          ]}
+          onCommitImport={async (rows) => {
+            let successCount = 0;
+            let errorCount = 0;
+            const errors: string[] = [];
+            for (let idx = 0; idx < rows.length; idx++) {
+              const row = rows[idx];
+              const res = await upsertAdminCustomer(row);
+              if (res.errorMessage) {
+                errorCount += 1;
+                errors.push(`Dòng ${idx + 1} (${row.phone}): ${res.errorMessage}`);
+              } else {
+                successCount += 1;
+              }
+            }
+            if (successCount > 0) {
+              await onRefresh();
+            }
+            return { successCount, errorCount, errors };
+          }}
+        />
       )}
 
       {/* Search & Filters */}

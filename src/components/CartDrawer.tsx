@@ -15,6 +15,7 @@ import type {
   CustomerRecord,
   DeliveryMethod,
   OrderRecord,
+  ShopSettings,
 } from '../types/shop';
 import {
   calculateCartSummary,
@@ -28,6 +29,7 @@ import {
   saveGuestCheckout,
   validateCheckoutForm,
 } from '../utils/shopLogic';
+import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import { BankTransferQR } from './BankTransferQR';
 import { SafeImage } from './SafeImage';
 
@@ -38,6 +40,7 @@ interface CartDrawerProps {
   orders?: OrderRecord[];
   isAuthenticated?: boolean;
   customers?: CustomerRecord[];
+  shopSettings?: ShopSettings;
   onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
   onSetQuantity: (productId: string, variant: string, quantity: number) => void;
   onRemoveItem: (productId: string, variant: string) => void;
@@ -161,6 +164,7 @@ export function CartDrawer({
   orders = [],
   isAuthenticated = false,
   customers = [],
+  shopSettings = DEFAULT_SHOP_SETTINGS,
   onUpdateQuantity,
   onSetQuantity,
   onRemoveItem,
@@ -275,7 +279,7 @@ export function CartDrawer({
       phone: form.phone.replace(/[\s.-]/g, '').trim(),
       address:
         form.deliveryMethod === 'pickup'
-          ? 'Nhận tại CT2.1111'
+          ? shopSettings.pickupButtonLabel || `Nhận tại ${shopSettings.pickupAddress}`
           : form.address.trim(),
       note: form.note.trim(),
       deliveryMethod: form.deliveryMethod,
@@ -386,7 +390,7 @@ export function CartDrawer({
                       Đặt hàng thành công · Mã {confirmedOrder.orderCode}
                     </p>
                     <p className="mt-1 text-sm text-emerald-800">
-                      Shop đã tiếp nhận lúc {confirmedOrder.createdAt} và sẽ giao trong khung giờ 19:00 – 22:00 hoặc nhắn báo ngay khi soạn xong tại CT2.1111.
+                      Shop đã tiếp nhận lúc {confirmedOrder.createdAt} và sẽ giao trong khung giờ {shopSettings.deliveryHours} hoặc nhắn báo ngay khi soạn xong tại {shopSettings.pickupAddress}.
                     </p>
                   </div>
                 </div>
@@ -395,6 +399,10 @@ export function CartDrawer({
               <BankTransferQR
                 amount={confirmedOrder.total}
                 orderId={confirmedOrder.orderCode}
+                bankName={shopSettings.bankName}
+                bankBin={shopSettings.bankBin}
+                accountNumber={shopSettings.bankAccountNumber}
+                accountName={shopSettings.bankAccountName}
               />
 
               <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-sm">
@@ -581,7 +589,12 @@ export function CartDrawer({
                     {(
                       [
                         { id: 'delivery', label: 'Giao tận nơi' },
-                        { id: 'pickup', label: 'Nhận tại CT2.1111' },
+                        {
+                          id: 'pickup',
+                          label:
+                            shopSettings.pickupButtonLabel ||
+                            `Nhận tại ${shopSettings.pickupAddress}`,
+                        },
                       ] as { id: DeliveryMethod; label: string }[]
                     ).map((option) => (
                       <button
@@ -706,6 +719,10 @@ export function CartDrawer({
                 <BankTransferQR
                   amount={summary.total}
                   orderId={draftOrderCode}
+                  bankName={shopSettings.bankName}
+                  bankBin={shopSettings.bankBin}
+                  accountNumber={shopSettings.bankAccountNumber}
+                  accountName={shopSettings.bankAccountName}
                 />
 
                 <div>
