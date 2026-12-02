@@ -60,6 +60,7 @@ import {
   normalizeExtraFees,
   parseImageUrlsInput,
   parseNullableStockBound,
+  parseNullableVatPercent,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
   type NeedImportReason,
@@ -212,6 +213,7 @@ export function PurchasesAdminPanel({
   const [newBaseUnit, setNewBaseUnit] = useState('Cái');
   const [newUnit, setNewUnit] = useState('Cái');
   const [newConversionRate, setNewConversionRate] = useState('1');
+  const [newVatPercent, setNewVatPercent] = useState('');
   const [newImageUrlsText, setNewImageUrlsText] = useState('');
 
   // Shared pricing & discount fields
@@ -690,6 +692,11 @@ export function PurchasesAdminPanel({
     const convRate = Math.max(0.01, Number(newConversionRate) || 1);
     const unitLabel = baseUnit;
     const conversionFactor = 1;
+    const parsedNewVat = parseNullableVatPercent(newVatPercent);
+    if (!parsedNewVat.isValid) {
+      setFormError('% thuế VAT phải nằm trong khoảng 0 đến 100 (hoặc để trống).');
+      return;
+    }
 
     setFormError(null);
     setDraftItems((prev) => [
@@ -715,6 +722,7 @@ export function PurchasesAdminPanel({
         newProductUnit: packUnit,
         newProductConversionRate: convRate,
         newProductImageUrls: parseImageUrlsInput(newImageUrlsText),
+        newProductVatPercent: parsedNewVat.value,
       },
     ]);
 
@@ -722,6 +730,7 @@ export function PurchasesAdminPanel({
     setNewName('');
     setNewBarcode('');
     setNewBrand('');
+    setNewVatPercent('');
     setNewImageUrlsText('');
     setDraftQty('1');
     setDraftUnitCost('0');
@@ -908,6 +917,7 @@ export function PurchasesAdminPanel({
     setDraftDiscountPercent('0');
     setDraftDiscountAmount('0');
     setDiscountDriver('percent');
+    setNewVatPercent('');
     setNewImageUrlsText('');
     if (products[0]) {
       const firstPack = getEffectivePurchasePackOptions(products[0])[0];
@@ -2042,7 +2052,7 @@ export function PurchasesAdminPanel({
 
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Giá bán (đ) *
+                          Giá bán gồm thuế (đ) *
                         </label>
                         <input
                           type="number"
@@ -2054,7 +2064,27 @@ export function PurchasesAdminPanel({
                         />
                       </div>
 
-                      <div className="sm:col-span-2 lg:col-span-4">
+                      <div>
+                        <label
+                          htmlFor="new-product-vat"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Thuế VAT (%) <span className="font-normal text-slate-400">(không cộng thêm)</span>
+                        </label>
+                        <input
+                          id="new-product-vat"
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.1"
+                          value={newVatPercent}
+                          onChange={(e) => setNewVatPercent(e.target.value)}
+                          placeholder="Theo nhóm hàng"
+                          className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2 lg:col-span-3">
                         <ProductImageUploader
                           sku={newSku}
                           imageUrlsText={newImageUrlsText}
@@ -2189,6 +2219,13 @@ export function PurchasesAdminPanel({
                                       Hàng mới
                                     </span>
                                   )}
+                                  {item.isNewProduct &&
+                                    item.newProductVatPercent !== null &&
+                                    item.newProductVatPercent !== undefined && (
+                                      <span className="px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded">
+                                        VAT {item.newProductVatPercent}%
+                                      </span>
+                                    )}
                                 </div>
                                 <p className="font-mono text-xs text-slate-500">
                                   {item.sku}

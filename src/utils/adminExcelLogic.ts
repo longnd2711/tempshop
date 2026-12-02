@@ -29,6 +29,7 @@ import {
   generateVoucherCode,
   getEffectivePurchasePackOptions,
   parseNullableStockBound,
+  parseNullableVatPercent,
   parseVariantsInput,
   sumExtraFees,
   syncDiscountFromAmount,
@@ -247,6 +248,7 @@ export const PRODUCT_EXCEL_HEADERS = [
   'Phân loại',
   'Ghi chú',
   'Hiển thị trang chủ',
+  'Thuế VAT (%)',
 ];
 
 export function buildProductSampleRows(): Record<string, unknown>[] {
@@ -268,6 +270,7 @@ export function buildProductSampleRows(): Record<string, unknown>[] {
       'Phân loại': 'Xanh, Đen, Đỏ',
       'Ghi chú': 'Mực êm, bán chạy đầu năm học',
       'Hiển thị trang chủ': 'Có',
+      'Thuế VAT (%)': 8,
     },
     {
       'Mã hàng (SKU)': 'VO-HH-48T',
@@ -286,6 +289,7 @@ export function buildProductSampleRows(): Record<string, unknown>[] {
       'Phân loại': '4 ô ly, 5 ô ly',
       'Ghi chú': 'Chống lóa 100gsm',
       'Hiển thị trang chủ': 'Có',
+      'Thuế VAT (%)': '',
     },
   ];
 }
@@ -316,6 +320,8 @@ export function buildProductExportRows(
     'Phân loại': formatVariantsInput(p.variants),
     'Ghi chú': p.notes || p.description || '',
     'Hiển thị trang chủ': p.isActive !== false ? 'Có' : 'Không',
+    'Thuế VAT (%)':
+      p.vatPercent !== null && p.vatPercent !== undefined ? p.vatPercent : '',
   }));
 }
 
@@ -328,7 +334,7 @@ export function exportProductsToExcel(
   writeWorkbookFile(
     rows,
     PRODUCT_EXCEL_HEADERS,
-    [16, 16, 36, 20, 14, 12, 16, 10, 14, 14, 10, 12, 12, 22, 26, 16],
+    [16, 16, 36, 20, 14, 12, 16, 10, 14, 14, 10, 12, 12, 22, 26, 16, 14],
     'HangHoa',
     fileName || `hang-hoa-${getDateTag()}.xlsx`,
   );
@@ -338,7 +344,7 @@ export function downloadProductTemplateExcel(): void {
   writeWorkbookFile(
     buildProductSampleRows(),
     PRODUCT_EXCEL_HEADERS,
-    [16, 16, 36, 20, 14, 12, 16, 10, 14, 14, 10, 12, 12, 22, 26, 16],
+    [16, 16, 36, 20, 14, 12, 16, 10, 14, 14, 10, 12, 12, 22, 26, 16, 14],
     'MauHangHoa',
     'mau-nhap-hang-hoa.xlsx',
   );
@@ -360,7 +366,8 @@ type ProductColKey =
   | 'maxStock'
   | 'variants'
   | 'notes'
-  | 'isActive';
+  | 'isActive'
+  | 'vatPercent';
 
 function matchProductHeader(norm: string): ProductColKey | null {
   if (['ma hang sku', 'ma hang', 'sku', 'ma sp', 'ma san pham'].includes(norm)) return 'sku';
@@ -379,6 +386,7 @@ function matchProductHeader(norm: string): ProductColKey | null {
   if (['phan loai', 'bien the', 'variants'].includes(norm)) return 'variants';
   if (['ghi chu', 'mo ta', 'notes', 'note'].includes(norm)) return 'notes';
   if (['hien thi trang chu', 'hien thi', 'trang thai', 'is active', 'active'].includes(norm)) return 'isActive';
+  if (['thue vat %', 'thue vat', 'vat %', 'vat', 'thue gtgt', 'thue gtgt %', 'vat percent'].includes(norm)) return 'vatPercent';
   return null;
 }
 
@@ -476,6 +484,11 @@ export function parseProductsImportWorkbook(
       ? parseVietnameseBoolean(cellRaw(row, colMap, 'isActive'), existing?.isActive !== false)
       : existing?.isActive !== false;
 
+    const vatRaw = cellStr(row, colMap, 'vatPercent');
+    const parsedVat = colMap.has('vatPercent')
+      ? parseNullableVatPercent(vatRaw)
+      : { value: existing?.vatPercent ?? null, isValid: true };
+
     rows.push({
       id: existing?.id,
       categoryId: matchedCat?.id ?? existing?.categoryId ?? null,
@@ -495,6 +508,7 @@ export function parseProductsImportWorkbook(
       imageUrls: existing?.images && existing.images.length > 0 ? existing.images : existing?.image ? [existing.image] : [],
       notes: colMap.has('notes') ? cellStr(row, colMap, 'notes') : existing?.notes || '',
       isActive,
+      vatPercent: parsedVat.isValid ? parsedVat.value : existing?.vatPercent ?? null,
       purchasePackOptions: existing?.purchasePackOptions,
     });
 

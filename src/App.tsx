@@ -194,6 +194,10 @@ export default function App() {
   const [lastOrder, setLastOrder] = useState<OrderRecord | null>(loadLastOrder);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [activeProduct, setActiveProduct] = useState<Product | null>(null);
+  const [pendingProductToEdit, setPendingProductToEdit] = useState<{
+    product: Product;
+    nonce: number;
+  } | null>(null);
   const [shopSettings, setShopSettings] = useState<ShopSettings>(() =>
     loadCachedShopSettings(),
   );
@@ -236,6 +240,9 @@ export default function App() {
       const next = getRouteStateFromHash();
       setCurrentPage(next.page);
       setAdminTab(next.tab);
+      if (next.page === 'admin') {
+        setActiveProduct(null);
+      }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -1014,6 +1021,7 @@ export default function App() {
   };
 
   const handleOpenAdminPortal = (tab: AdminTab = 'orders') => {
+    setActiveProduct(null);
     const targetHash = tab === 'orders' ? '#/admin' : `#/admin/${tab}`;
     window.location.hash = targetHash;
     setCurrentPage('admin');
@@ -1025,6 +1033,7 @@ export default function App() {
   };
 
   const handleOpenPos = () => {
+    setActiveProduct(null);
     window.location.hash = '#/admin';
     setCurrentPage('admin');
     setAdminTab('orders');
@@ -1039,6 +1048,19 @@ export default function App() {
     const targetHash = tab === 'orders' ? '#/admin' : `#/admin/${tab}`;
     window.location.hash = targetHash;
     setAdminTab(tab);
+  };
+
+  const handleEditProductInAdmin = (product: Product) => {
+    if (!canManageInventory(adminUser?.role)) return;
+    setPendingProductToEdit({ product, nonce: Date.now() });
+    setActiveProduct(null);
+    window.location.hash = '#/admin/products';
+    setCurrentPage('admin');
+    setAdminTab('products');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (adminUser) {
+      void syncAuthorizedDataForUser(adminUser);
+    }
   };
 
   const handleRefreshAdminProducts = async () => {
@@ -1181,6 +1203,8 @@ export default function App() {
             isLoadingAdminProducts={isLoadingAdminProducts}
             adminProductsNotice={adminProductsNotice}
             onRefreshAdminProducts={handleRefreshAdminProducts}
+            pendingProductToEdit={pendingProductToEdit}
+            onConsumePendingProductToEdit={() => setPendingProductToEdit(null)}
             purchaseOrders={purchaseOrders}
             suppliers={suppliers}
             isLoadingPurchases={isLoadingPurchases}
@@ -1282,7 +1306,9 @@ export default function App() {
       )}
 
       <ProductModal
-        product={activeProduct}
+        product={currentPage === 'shop' ? activeProduct : null}
+        canEditInAdmin={canManageInventory(adminUser?.role)}
+        onEditInAdmin={handleEditProductInAdmin}
         onClose={() => setActiveProduct(null)}
         onAddToCart={addToCart}
       />

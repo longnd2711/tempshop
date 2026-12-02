@@ -166,6 +166,7 @@ CREATE TABLE public.categories (
     parent_id UUID REFERENCES public.categories(id) ON DELETE SET NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_active BOOLEAN NOT NULL DEFAULT true,
+    vat_percent NUMERIC(5, 2) DEFAULT NULL CHECK (vat_percent IS NULL OR (vat_percent >= 0 AND vat_percent <= 100)),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -214,6 +215,7 @@ CREATE TABLE public.products (
     image_urls TEXT[],
     notes TEXT,
     is_active BOOLEAN NOT NULL DEFAULT true,
+    vat_percent NUMERIC(5, 2) DEFAULT NULL CHECK (vat_percent IS NULL OR (vat_percent >= 0 AND vat_percent <= 100)),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -257,7 +259,9 @@ SELECT
     p.variants,
     p.image_urls,
     p.created_at,
-    p.updated_at
+    p.updated_at,
+    p.vat_percent,
+    c.vat_percent AS category_vat_percent
 FROM public.products p
 LEFT JOIN public.categories c ON p.category_id = c.id
 WHERE p.is_active = true
@@ -1619,6 +1623,7 @@ DECLARE
     v_net_unit_cost NUMERIC(12, 2);
     v_selling_price NUMERIC(12, 2);
     v_has_selling_price BOOLEAN;
+    v_new_vat_percent NUMERIC(5, 2);
     v_is_new_product BOOLEAN;
     v_line_total NUMERIC(12, 2);
     v_items_total NUMERIC(12, 2) := 0;
@@ -1739,6 +1744,12 @@ BEGIN
             ELSE NULL
         END;
 
+        v_new_vat_percent := CASE
+            WHEN (v_item ? 'vat_percent') AND NULLIF(TRIM(COALESCE(v_item->>'vat_percent', '')), '') IS NOT NULL
+                THEN LEAST(GREATEST((v_item->>'vat_percent')::NUMERIC(5, 2), 0), 100)
+            ELSE NULL
+        END;
+
         v_product_id := NULL;
         IF v_raw_product_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
             SELECT id INTO v_product_id FROM public.products WHERE id = v_raw_product_id::UUID;
@@ -1759,7 +1770,7 @@ BEGIN
 
                 INSERT INTO public.products (
                     category_id, sku, barcode, name, brand, selling_price, cost_price,
-                    stock_quantity, base_unit, unit, conversion_rate, image_urls, is_active
+                    stock_quantity, base_unit, unit, conversion_rate, image_urls, is_active, vat_percent
                 )
                 VALUES (
                     v_cat_id,
@@ -1778,7 +1789,8 @@ BEGIN
                             ARRAY(SELECT jsonb_array_elements_text(v_item->'image_urls'))
                         ELSE NULL
                     END,
-                    true
+                    true,
+                    v_new_vat_percent
                 )
                 RETURNING id INTO v_product_id;
             END IF;

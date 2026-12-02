@@ -1961,8 +1961,74 @@ export function filterCustomersForBulk(
   });
 }
 
+export function parseNullableVatPercent(raw: unknown): {
+  value: number | null;
+  isValid: boolean;
+} {
+  if (raw === null || raw === undefined) {
+    return { value: null, isValid: true };
+  }
+  const str = String(raw).trim().replace(/%/g, '').trim();
+  if (!str) {
+    return { value: null, isValid: true };
+  }
+  const num = Number(str.replace(',', '.'));
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    return { value: null, isValid: false };
+  }
+  return { value: Number(num.toFixed(2)), isValid: true };
+}
+
+export function resolveProductVatPercent(
+  product: Pick<Product, 'vatPercent' | 'categoryId' | 'categoryVatPercent'>,
+  categories?: CategoryNode[] | Map<string, CategoryNode>,
+): {
+  vatPercent: number | null;
+  source: 'product' | 'category' | 'none';
+} {
+  if (
+    product.vatPercent !== null &&
+    product.vatPercent !== undefined &&
+    Number.isFinite(Number(product.vatPercent))
+  ) {
+    return {
+      vatPercent: Math.min(100, Math.max(0, Number(product.vatPercent))),
+      source: 'product',
+    };
+  }
+
+  let matchedCatVat: number | null | undefined = product.categoryVatPercent;
+  if (
+    (matchedCatVat === null || matchedCatVat === undefined) &&
+    product.categoryId &&
+    categories
+  ) {
+    const cat =
+      categories instanceof Map
+        ? categories.get(product.categoryId)
+        : categories.find((c) => c.id === product.categoryId);
+    matchedCatVat = cat?.vatPercent;
+  }
+
+  if (
+    matchedCatVat !== null &&
+    matchedCatVat !== undefined &&
+    Number.isFinite(Number(matchedCatVat))
+  ) {
+    return {
+      vatPercent: Math.min(100, Math.max(0, Number(matchedCatVat))),
+      source: 'category',
+    };
+  }
+
+  return { vatPercent: null, source: 'none' };
+}
+
 export type BulkProductActiveMode = 'keep' | 'show' | 'hide';
 export type BulkProductStockBoundMode = 'keep' | 'set' | 'clear';
+export type BulkProductCategoryMode = 'keep' | 'set' | 'clear';
+export type BulkProductVatMode = 'keep' | 'set' | 'clear';
+export type BulkProductBaseUnitMode = 'keep' | 'set';
 
 export interface BulkProductUpdateInput {
   productIds: string[];
@@ -1971,10 +2037,19 @@ export interface BulkProductUpdateInput {
   minStockValue: string;
   maxStockMode: BulkProductStockBoundMode;
   maxStockValue: string;
+  categoryMode?: BulkProductCategoryMode;
+  categoryId?: string;
+  vatMode?: BulkProductVatMode;
+  vatValue?: string;
+  baseUnitMode?: BulkProductBaseUnitMode;
+  baseUnitValue?: string;
 }
 
 export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
   productIds: string[];
+  categoryId?: string | null;
+  vatPercent?: number | null;
+  baseUnit?: string;
   isActive?: boolean;
   minStock?: number | null;
   maxStock?: number | null;
@@ -1992,12 +2067,62 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
 
   const result: {
     productIds: string[];
+    categoryId?: string | null;
+    vatPercent?: number | null;
+    baseUnit?: string;
     isActive?: boolean;
     minStock?: number | null;
     maxStock?: number | null;
   } = {
     productIds: cleanIds,
   };
+
+  const categoryMode = input.categoryMode ?? 'keep';
+  if (categoryMode === 'clear') {
+    result.categoryId = null;
+  } else if (categoryMode === 'set') {
+    const cleanCatId = (input.categoryId ?? '').trim();
+    if (!cleanCatId) {
+      return {
+        productIds: cleanIds,
+        errorMessage: 'Vui lòng chọn Nhóm hàng muốn chuyển sang.',
+      };
+    }
+    result.categoryId = cleanCatId;
+  }
+
+  const vatMode = input.vatMode ?? 'keep';
+  if (vatMode === 'clear') {
+    result.vatPercent = null;
+  } else if (vatMode === 'set') {
+    const rawVat = (input.vatValue ?? '').trim();
+    if (!rawVat) {
+      return {
+        productIds: cleanIds,
+        errorMessage: 'Vui lòng nhập % thuế VAT hợp lệ (từ 0 đến 100).',
+      };
+    }
+    const parsedVat = parseNullableVatPercent(rawVat);
+    if (!parsedVat.isValid || parsedVat.value === null) {
+      return {
+        productIds: cleanIds,
+        errorMessage: '% thuế VAT phải nằm trong khoảng 0 đến 100.',
+      };
+    }
+    result.vatPercent = parsedVat.value;
+  }
+
+  const baseUnitMode = input.baseUnitMode ?? 'keep';
+  if (baseUnitMode === 'set') {
+    const cleanUnit = (input.baseUnitValue ?? '').trim();
+    if (!cleanUnit) {
+      return {
+        productIds: cleanIds,
+        errorMessage: 'Vui lòng nhập Đơn vị tính cơ bản (VD: Cái, Cây, Quyển).',
+      };
+    }
+    result.baseUnit = cleanUnit;
+  }
 
   if (input.activeMode === 'show') result.isActive = true;
   else if (input.activeMode === 'hide') result.isActive = false;
@@ -2029,6 +2154,9 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
   }
 
   if (
+    result.categoryId === undefined &&
+    result.vatPercent === undefined &&
+    result.baseUnit === undefined &&
     result.isActive === undefined &&
     result.minStock === undefined &&
     result.maxStock === undefined
@@ -2036,13 +2164,9 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
     return {
       productIds: cleanIds,
       errorMessage:
-        'Vui lòng chọn ít nhất 1 thay đổi (Hiển thị trang chủ, Tồn nhỏ nhất hoặc Tồn lớn nhất).',
+        'Vui lòng chọn ít nhất 1 thay đổi (Nhóm hàng, % VAT, Hiển thị trang chủ, ĐVT cơ bản, Tồn nhỏ nhất hoặc Tồn lớn nhất).',
     };
   }
 
   return result;
 }
-
-
-
-

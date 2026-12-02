@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Check,
   FolderSearch,
@@ -41,10 +41,15 @@ import {
   matchesProductStockFilter,
   normalizePurchasePackOptions,
   parseImageUrlsInput,
+  parseNullableVatPercent,
   parseVariantsInput,
+  resolveProductVatPercent,
   slugifyVietnamese,
   type BulkProductActiveMode,
+  type BulkProductBaseUnitMode,
+  type BulkProductCategoryMode,
   type BulkProductStockBoundMode,
+  type BulkProductVatMode,
 } from '../utils/adminLogic';
 import {
   DEFAULT_DRIVE_FOLDER_NAME,
@@ -66,6 +71,8 @@ interface ProductsAdminPanelProps {
   userRole?: UserRole;
   isLoading: boolean;
   notice?: string;
+  pendingProductToEdit?: { product: Product; nonce: number } | null;
+  onConsumePendingProductToEdit?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -81,6 +88,7 @@ interface ProductFormState {
   brand: string;
   sellingPrice: string;
   costPrice: string;
+  vatPercent: string;
   stockQuantity: string;
   minStock: string;
   maxStock: string;
@@ -102,6 +110,7 @@ interface CategoryFormState {
   slugTouched: boolean;
   parentId: string;
   sortOrder: string;
+  vatPercent: string;
   isActive: boolean;
 }
 
@@ -114,6 +123,7 @@ const EMPTY_PRODUCT_FORM: ProductFormState = {
   brand: '',
   sellingPrice: '0',
   costPrice: '0',
+  vatPercent: '',
   stockQuantity: '0',
   minStock: '',
   maxStock: '',
@@ -134,6 +144,7 @@ const EMPTY_CATEGORY_FORM: CategoryFormState = {
   slugTouched: false,
   parentId: '',
   sortOrder: '0',
+  vatPercent: '',
   isActive: true,
 };
 
@@ -143,6 +154,8 @@ export function ProductsAdminPanel({
   userRole = 'manager',
   isLoading,
   notice,
+  pendingProductToEdit = null,
+  onConsumePendingProductToEdit,
   onRefresh,
 }: ProductsAdminPanelProps) {
   const [subTab, setSubTab] = useState<ProductsSubTab>('products');
@@ -154,7 +167,15 @@ export function ProductsAdminPanel({
   const [filterStock, setFilterStock] = useState<ProductStockFilter>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'name-asc' | 'price-asc' | 'price-desc'>('newest');
   const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
+  const [bulkCategoryMode, setBulkCategoryMode] =
+    useState<BulkProductCategoryMode>('keep');
+  const [bulkCategoryId, setBulkCategoryId] = useState('');
+  const [bulkVatMode, setBulkVatMode] = useState<BulkProductVatMode>('keep');
+  const [bulkVatVal, setBulkVatVal] = useState('');
   const [bulkActiveMode, setBulkActiveMode] = useState<BulkProductActiveMode>('keep');
+  const [bulkBaseUnitMode, setBulkBaseUnitMode] =
+    useState<BulkProductBaseUnitMode>('keep');
+  const [bulkBaseUnitVal, setBulkBaseUnitVal] = useState('');
   const [bulkMinMode, setBulkMinMode] = useState<BulkProductStockBoundMode>('keep');
   const [bulkMinVal, setBulkMinVal] = useState('');
   const [bulkMaxMode, setBulkMaxMode] = useState<BulkProductStockBoundMode>('keep');
@@ -289,6 +310,12 @@ export function ProductsAdminPanel({
   const handleApplyBulkProductUpdate = async () => {
     const built = buildBulkProductUpdatePayload({
       productIds: validSelectedProductIds,
+      categoryMode: bulkCategoryMode,
+      categoryId: bulkCategoryId,
+      vatMode: bulkVatMode,
+      vatValue: bulkVatVal,
+      baseUnitMode: bulkBaseUnitMode,
+      baseUnitValue: bulkBaseUnitVal,
       activeMode: bulkActiveMode,
       minStockMode: bulkMinMode,
       minStockValue: bulkMinVal,
@@ -311,7 +338,13 @@ export function ProductsAdminPanel({
         `Đã cập nhật hàng loạt ${res.updatedCount} mặt hàng.`,
       );
       setSelectedProductIds([]);
+      setBulkCategoryMode('keep');
+      setBulkCategoryId('');
+      setBulkVatMode('keep');
+      setBulkVatVal('');
       setBulkActiveMode('keep');
+      setBulkBaseUnitMode('keep');
+      setBulkBaseUnitVal('');
       setBulkMinMode('keep');
       setBulkMinVal('');
       setBulkMaxMode('keep');
@@ -362,7 +395,7 @@ export function ProductsAdminPanel({
     setIsProductFormOpen(true);
   };
 
-  const openEditProduct = (product: Product) => {
+  const openEditProduct = useCallback((product: Product) => {
     const imageList =
       product.images && product.images.length > 0
         ? product.images
@@ -404,6 +437,10 @@ export function ProductsAdminPanel({
       brand: product.brand ?? '',
       sellingPrice: String(product.price ?? 0),
       costPrice: String(product.costPrice ?? 0),
+      vatPercent:
+        product.vatPercent !== undefined && product.vatPercent !== null
+          ? String(product.vatPercent)
+          : '',
       stockQuantity: String(product.stock ?? 0),
       minStock:
         product.minStock !== undefined && product.minStock !== null
@@ -426,12 +463,37 @@ export function ProductsAdminPanel({
     setConfirmDeleteProductId(null);
     setProductError(null);
     setIsProductFormOpen(true);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingProductToEdit) return;
+    const target = pendingProductToEdit.product;
+    const matched =
+      products.find((p) => p.id === target.id) ??
+      products.find(
+        (p) =>
+          p.sku.trim().toUpperCase() === target.sku.trim().toUpperCase(),
+      ) ??
+      target;
+    setSubTab('products');
+    setFilterCategoryId('all');
+    setFilterActive('all');
+    setFilterStock('all');
+    setSearchQuery(matched.sku || matched.name || '');
+    openEditProduct(matched);
+    onConsumePendingProductToEdit?.();
+  }, [pendingProductToEdit, products, openEditProduct, onConsumePendingProductToEdit]);
 
   const handleSaveProduct = async (e: FormEvent) => {
     e.preventDefault();
     if (!productForm.sku.trim() || !productForm.name.trim()) {
       setProductError('Vui lòng nhập Mã hàng (SKU) và Tên hàng hóa.');
+      return;
+    }
+
+    const parsedVat = parseNullableVatPercent(productForm.vatPercent);
+    if (!parsedVat.isValid) {
+      setProductError('% thuế giá trị gia tăng (VAT) phải từ 0 đến 100.');
       return;
     }
 
@@ -523,6 +585,7 @@ export function ProductsAdminPanel({
         brand: productForm.brand,
         sellingPrice: Number(productForm.sellingPrice) || 0,
         costPrice: Number(productForm.costPrice) || 0,
+        vatPercent: parsedVat.value,
         stockQuantity: Number(productForm.stockQuantity) || 0,
         purchasePackOptions: normalizedPackOptions,
         minStock: minStockValue,
@@ -585,6 +648,10 @@ export function ProductsAdminPanel({
       slugTouched: true,
       parentId: cat.parentId ?? '',
       sortOrder: String(cat.sortOrder),
+      vatPercent:
+        cat.vatPercent !== undefined && cat.vatPercent !== null
+          ? String(cat.vatPercent)
+          : '',
       isActive: cat.isActive,
     });
     setCategoryError(null);
@@ -603,6 +670,11 @@ export function ProductsAdminPanel({
       setCategoryError('Nhóm hàng không thể tự chọn chính nó làm nhóm cha.');
       return;
     }
+    const parsedCatVat = parseNullableVatPercent(categoryForm.vatPercent);
+    if (!parsedCatVat.isValid) {
+      setCategoryError('% thuế giá trị gia tăng (VAT) phải từ 0 đến 100.');
+      return;
+    }
 
     setCategoryError(null);
     setIsSavingCategory(true);
@@ -613,6 +685,7 @@ export function ProductsAdminPanel({
         slug: resolvedSlug,
         parentId: categoryForm.parentId || null,
         sortOrder: Number(categoryForm.sortOrder) || 0,
+        vatPercent: parsedCatVat.value,
         isActive: categoryForm.isActive,
       });
       if (res.errorMessage) {
@@ -983,9 +1056,77 @@ export function ProductsAdminPanel({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="p-2.5 bg-white border border-blue-100 rounded-lg">
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Đổi nhóm hàng
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Chế độ đổi nhóm hàng hàng loạt"
+                      value={bulkCategoryMode}
+                      onChange={(e) =>
+                        setBulkCategoryMode(e.target.value as BulkProductCategoryMode)
+                      }
+                      className="flex-1 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                    >
+                      <option value="keep">Giữ nguyên</option>
+                      <option value="set">Chuyển sang nhóm</option>
+                      <option value="clear">Bỏ phân nhóm</option>
+                    </select>
+                    {bulkCategoryMode === 'set' && (
+                      <select
+                        aria-label="Chọn nhóm hàng mới hàng loạt"
+                        value={bulkCategoryId}
+                        onChange={(e) => setBulkCategoryId(e.target.value)}
+                        className="w-36 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                      >
+                        <option value="">-- Chọn nhóm --</option>
+                        {orderedCategories.map(({ category, depth }) => (
+                          <option key={category.id} value={category.id}>
+                            {depth > 0 ? `${'— '.repeat(depth)}${category.name}` : category.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Cài đặt % thuế VAT
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Chế độ cài đặt VAT hàng loạt"
+                      value={bulkVatMode}
+                      onChange={(e) =>
+                        setBulkVatMode(e.target.value as BulkProductVatMode)
+                      }
+                      className="flex-1 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                    >
+                      <option value="keep">Giữ nguyên</option>
+                      <option value="set">Đặt % VAT</option>
+                      <option value="clear">Theo nhóm hàng</option>
+                    </select>
+                    {bulkVatMode === 'set' && (
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        aria-label="Nhập phần trăm thuế VAT hàng loạt"
+                        value={bulkVatVal}
+                        onChange={(e) => setBulkVatVal(e.target.value)}
+                        placeholder="VD: 8"
+                        className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
                     Hiển thị trang chủ
                   </label>
                   <select
@@ -1000,6 +1141,35 @@ export function ProductsAdminPanel({
                     <option value="show">Hiện lên trang chủ</option>
                     <option value="hide">Ẩn khỏi trang chủ</option>
                   </select>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Đơn vị tính cơ bản
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Chế độ sửa đơn vị tính cơ bản hàng loạt"
+                      value={bulkBaseUnitMode}
+                      onChange={(e) =>
+                        setBulkBaseUnitMode(e.target.value as BulkProductBaseUnitMode)
+                      }
+                      className="flex-1 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                    >
+                      <option value="keep">Giữ nguyên</option>
+                      <option value="set">Sửa thành</option>
+                    </select>
+                    {bulkBaseUnitMode === 'set' && (
+                      <input
+                        type="text"
+                        aria-label="Nhập đơn vị tính cơ bản mới"
+                        value={bulkBaseUnitVal}
+                        onChange={(e) => setBulkBaseUnitVal(e.target.value)}
+                        placeholder="Cái, Cây..."
+                        className="w-28 min-h-[36px] px-2 py-1 text-xs border border-slate-300 rounded-md"
+                      />
+                    )}
+                  </div>
                 </div>
 
                 <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
@@ -1116,6 +1286,7 @@ export function ProductsAdminPanel({
                           : product.stock <= 0;
                       const orderedQty = product.orderedQuantity ?? 0;
                       const baseUnitLabel = product.baseUnit ?? product.unit;
+                      const vatInfo = resolveProductVatPercent(product, categoryById);
                       const isSelected = selectedProductIdSet.has(product.id);
                       return (
                         <tr
@@ -1161,10 +1332,13 @@ export function ProductsAdminPanel({
                                   {product.name}
                                 </p>
                                 <p className="text-xs text-slate-500">
-                                  ĐVT: {product.unit}
+                                  ĐVT cơ bản: {baseUnitLabel}
+                                  {product.unit && product.unit !== baseUnitLabel
+                                    ? ` · Bán theo ${product.unit}`
+                                    : ''}
                                   {product.conversionRate &&
                                   product.conversionRate > 1
-                                    ? ` (1 ${product.unit} = ${product.conversionRate} ${product.baseUnit ?? 'Cái'})`
+                                    ? ` (1 ${product.unit} = ${product.conversionRate} ${baseUnitLabel})`
                                     : ''}
                                   {formatVariantsInput(product.variants)
                                     ? ` · Phân loại: ${formatVariantsInput(product.variants)}`
@@ -1191,7 +1365,13 @@ export function ProductsAdminPanel({
                               isInactive ? 'text-slate-600' : 'text-slate-900'
                             }`}
                           >
-                            {formatVnd(product.price)}
+                            <p>{formatVnd(product.price)}</p>
+                            {vatInfo.vatPercent !== null && (
+                              <p className="mt-0.5 text-[11px] font-medium text-slate-500">
+                                VAT {vatInfo.vatPercent}%
+                                {vatInfo.source === 'category' ? ' (nhóm)' : ''}
+                              </p>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-right tabular-nums">
                             <span
@@ -1251,6 +1431,7 @@ export function ProductsAdminPanel({
                     <th className="py-3 px-4">Tên nhóm hàng</th>
                     <th className="py-3 px-4">Nhóm cha</th>
                     <th className="py-3 px-4">Slug</th>
+                    <th className="py-3 px-4 text-center">Thuế VAT</th>
                     <th className="py-3 px-4 text-center">Thứ tự</th>
                     <th className="py-3 px-4">Trạng thái</th>
                     <th className="py-3 px-4 text-right">Thao tác</th>
@@ -1277,6 +1458,12 @@ export function ProductsAdminPanel({
                         </td>
                         <td className="py-3 px-4 font-mono text-xs text-slate-600">
                           {category.slug}
+                        </td>
+                        <td className="py-3 px-4 text-center tabular-nums text-xs font-semibold text-slate-700">
+                          {category.vatPercent !== null &&
+                          category.vatPercent !== undefined
+                            ? `${category.vatPercent}%`
+                            : '—'}
                         </td>
                         <td className="py-3 px-4 text-center tabular-nums text-slate-700">
                           {category.sortOrder}
@@ -1463,10 +1650,10 @@ export function ProductsAdminPanel({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Giá bán (VNĐ)
+                    Giá bán (VNĐ, đã gồm thuế)
                   </label>
                   <input
                     type="number"
@@ -1479,6 +1666,27 @@ export function ProductsAdminPanel({
                         sellingPrice: e.target.value,
                       }))
                     }
+                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Thuế GTGT (VAT %)
+                  </label>
+                  <input
+                    id="product-vat-percent"
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    value={productForm.vatPercent}
+                    onChange={(e) =>
+                      setProductForm((prev) => ({
+                        ...prev,
+                        vatPercent: e.target.value,
+                      }))
+                    }
+                    placeholder="Theo nhóm"
                     className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -1518,6 +1726,21 @@ export function ProductsAdminPanel({
                   />
                 </div>
               </div>
+              <p className="-mt-2 text-[11px] text-slate-500">
+                {(() => {
+                  const selectedCatVat = productForm.categoryId
+                    ? categoryById.get(productForm.categoryId)?.vatPercent
+                    : null;
+                  if (
+                    !productForm.vatPercent.trim() &&
+                    selectedCatVat !== null &&
+                    selectedCatVat !== undefined
+                  ) {
+                    return `Đang để trống — sẽ áp dụng VAT ${selectedCatVat}% theo nhóm hàng. Giá bán trên đã bao gồm thuế, hệ thống không cộng thêm.`;
+                  }
+                  return 'Lưu ý: Giá bán ra đã bao gồm thuế VAT, phần trăm thuế chỉ để quản lý/theo dõi và không tự cộng thêm vào giá bán.';
+                })()}
+              </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1917,7 +2140,7 @@ export function ProductsAdminPanel({
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Nhóm cha (nếu có)
@@ -1941,6 +2164,31 @@ export function ProductsAdminPanel({
                         </option>
                       ))}
                   </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="category-vat-percent"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Thuế VAT (%)
+                  </label>
+                  <input
+                    id="category-vat-percent"
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    value={categoryForm.vatPercent}
+                    onChange={(e) =>
+                      setCategoryForm((prev) => ({
+                        ...prev,
+                        vatPercent: e.target.value,
+                      }))
+                    }
+                    placeholder="VD: 8 hoặc 10"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
                 </div>
 
                 <div>

@@ -113,6 +113,8 @@ interface AdminPortalProps {
   isLoadingAdminProducts: boolean;
   adminProductsNotice?: string;
   onRefreshAdminProducts: () => Promise<void>;
+  pendingProductToEdit?: { product: Product; nonce: number } | null;
+  onConsumePendingProductToEdit?: () => void;
 
   purchaseOrders: PurchaseOrderRecord[];
   suppliers: SupplierRecord[];
@@ -199,6 +201,8 @@ export function AdminPortal({
   isLoadingAdminProducts,
   adminProductsNotice,
   onRefreshAdminProducts,
+  pendingProductToEdit = null,
+  onConsumePendingProductToEdit,
   purchaseOrders,
   suppliers,
   isLoadingPurchases,
@@ -550,6 +554,8 @@ export function AdminPortal({
             userRole={adminUser.role}
             isLoading={isLoadingAdminProducts}
             notice={adminProductsNotice}
+            pendingProductToEdit={pendingProductToEdit}
+            onConsumePendingProductToEdit={onConsumePendingProductToEdit}
             onRefresh={onRefreshAdminProducts}
           />
         )}

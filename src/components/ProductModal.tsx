@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Minus, Plus, X } from 'lucide-react';
+import { Minus, Package, Pencil, Plus, X } from 'lucide-react';
 import type { Product } from '../types/shop';
 import {
   clampOrderQuantity,
@@ -11,12 +11,16 @@ import { SafeImage } from './SafeImage';
 
 interface ProductModalProps {
   product: Product | null;
+  canEditInAdmin?: boolean;
+  onEditInAdmin?: (product: Product) => void;
   onClose: () => void;
   onAddToCart: (product: Product, variant: string, quantity: number) => void;
 }
 
 export function ProductModal({
   product,
+  canEditInAdmin = false,
+  onEditInAdmin,
   onClose,
   onAddToCart,
 }: ProductModalProps) {
@@ -176,8 +180,8 @@ export function ProductModal({
               </div>
             </div>
 
-            <div className="mt-6 pt-4 border-t border-slate-200">
-              <div className="flex items-center justify-between gap-3 mb-4">
+            <div className="mt-6 pt-4 border-t border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-3 mb-1.5">
                 <span className="text-xs text-slate-500">
                   Tình trạng:{' '}
                   <strong className="font-medium text-slate-800 tabular-nums">
@@ -244,6 +248,22 @@ export function ProductModal({
               >
                 Thêm vào giỏ · {formatVnd(product.price * quantity)}
               </button>
+
+              {canEditInAdmin && onEditInAdmin && (
+                <button
+                  type="button"
+                  data-testid="product-modal-edit-admin"
+                  onClick={() => {
+                    onClose();
+                    onEditInAdmin(product);
+                  }}
+                  className="w-full min-h-[40px] py-2 px-4 inline-flex items-center justify-center gap-2 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Package className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Chỉnh sửa trong Quản lý hàng hóa</span>
+                  <Pencil className="w-3 h-3 shrink-0" aria-hidden="true" />
+                </button>
+              )}
             </div>
           </div>
         </div>

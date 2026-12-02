@@ -109,6 +109,7 @@ export function mapSupabaseRowToCategory(
   row: Record<string, unknown>,
   index: number,
 ): CategoryNode {
+  const rawVat = parseOptionalNumber(row.vat_percent);
   return {
     id: String(row.id ?? `cat-${index}`),
     name: String(row.name ?? 'Danh mục').trim(),
@@ -116,6 +117,8 @@ export function mapSupabaseRowToCategory(
     parentId: typeof row.parent_id === 'string' && row.parent_id ? row.parent_id : null,
     sortOrder: Number.isFinite(Number(row.sort_order)) ? Number(row.sort_order) : index,
     isActive: row.is_active !== false,
+    vatPercent:
+      rawVat !== undefined ? Math.min(100, Math.max(0, Number(rawVat))) : null,
   };
 }
 
@@ -191,6 +194,18 @@ export function mapSupabaseRowToProduct(
     description: descriptionText,
     notes,
     featuredTag: parseOptionalString(row.featured_tag),
+    vatPercent: (() => {
+      const parsed = parseOptionalNumber(row.vat_percent);
+      return parsed !== undefined
+        ? Math.min(100, Math.max(0, Number(parsed)))
+        : null;
+    })(),
+    categoryVatPercent: (() => {
+      const parsed = parseOptionalNumber(row.category_vat_percent);
+      return parsed !== undefined
+        ? Math.min(100, Math.max(0, Number(parsed)))
+        : null;
+    })(),
     createdAtIso: parseOptionalString(row.created_at),
     updatedAtIso: parseOptionalString(row.updated_at),
   };

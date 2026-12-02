@@ -608,6 +608,7 @@ export interface UpsertCategoryInput {
   parentId: string | null;
   sortOrder: number;
   isActive: boolean;
+  vatPercent?: number | null;
 }
 
 export async function upsertAdminCategory(
@@ -620,24 +621,50 @@ export async function upsertAdminCategory(
 
   try {
     const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
-    const payload = {
+    const normalizedVat =
+      input.vatPercent !== null &&
+      input.vatPercent !== undefined &&
+      Number.isFinite(Number(input.vatPercent))
+        ? Math.min(100, Math.max(0, Number(Number(input.vatPercent).toFixed(2))))
+        : null;
+
+    const basePayload = {
       name: input.name.trim(),
       slug: input.slug.trim(),
       parent_id: input.parentId || null,
       sort_order: Number(input.sortOrder) || 0,
       is_active: Boolean(input.isActive),
     };
+    const extendedPayload = {
+      ...basePayload,
+      vat_percent: normalizedVat,
+    };
 
-    const query = input.id
-      ? supabase
-          .from(categoriesTable)
-          .update(payload)
-          .eq('id', input.id)
-          .select()
-          .single()
-      : supabase.from(categoriesTable).insert(payload).select().single();
+    const runSave = (payloadToSend: Record<string, unknown>) =>
+      input.id
+        ? supabase
+            .from(categoriesTable)
+            .update(payloadToSend)
+            .eq('id', input.id)
+            .select()
+            .single()
+        : supabase.from(categoriesTable).insert(payloadToSend).select().single();
 
-    const { data, error } = await query;
+    let { data, error } = await runSave(extendedPayload);
+
+    if (error && /vat_percent/i.test(error.message)) {
+      if (normalizedVat === null) {
+        const retry = await runSave(basePayload);
+        data = retry.data;
+        error = retry.error;
+      } else {
+        return {
+          errorMessage:
+            'Bảng categories trên Supabase chưa có cột vat_percent. Vui lòng chạy file db_creat/upgrade_schema_12.sql trong Supabase SQL Editor.',
+        };
+      }
+    }
+
     if (error || !data) {
       return { errorMessage: error?.message ?? 'Không thể lưu nhóm hàng.' };
     }
@@ -712,6 +739,8 @@ export async function fetchAdminProducts(
             ...rec,
             category_name: matchedCat?.name ?? rec.category_name,
             category_slug: matchedCat?.slug ?? rec.category_slug,
+            category_vat_percent:
+              matchedCat?.vatPercent ?? rec.category_vat_percent ?? null,
           },
           idx,
         );
@@ -751,6 +780,7 @@ export interface UpsertProductInput {
   imageUrls: string[];
   notes?: string;
   isActive: boolean;
+  vatPercent?: number | null;
 }
 
 export async function upsertAdminProduct(
@@ -769,6 +799,12 @@ export async function upsertAdminProduct(
     const cleanedPacks = (input.purchasePackOptions ?? [])
       .filter((p) => p.label.trim() && Number.isFinite(p.factor) && p.factor > 0)
       .map((p) => ({ label: p.label.trim(), factor: Number(p.factor) }));
+    const normalizedVat =
+      input.vatPercent !== null &&
+      input.vatPercent !== undefined &&
+      Number.isFinite(Number(input.vatPercent))
+        ? Math.min(100, Math.max(0, Number(Number(input.vatPercent).toFixed(2))))
+        : null;
 
     const basePayload: Record<string, unknown> = {
       category_id: input.categoryId || null,
@@ -803,6 +839,7 @@ export async function upsertAdminProduct(
       ...basePayload,
       variants: cleanedVariants,
       purchase_pack_options: cleanedPacks,
+      vat_percent: normalizedVat,
     };
 
     const runSave = (payloadToSend: Record<string, unknown>) =>
@@ -821,11 +858,22 @@ export async function upsertAdminProduct(
 
     let { data, error } = await runSave(extendedPayload);
 
-    // Fallback gracefully if DB hasn't run upgrade_schema_03 yet or image_urls/min_stock NOT NULL
+    // Fallback gracefully if DB hasn't run upgrade_schema_03/12 yet or image_urls/min_stock NOT NULL
     if (error) {
       const retryPayload = { ...extendedPayload };
       let shouldRetry = false;
 
+      if (/vat_percent/i.test(error.message)) {
+        if (normalizedVat === null) {
+          delete retryPayload.vat_percent;
+          shouldRetry = true;
+        } else {
+          return {
+            errorMessage:
+              'Bảng products trên Supabase chưa có cột vat_percent. Vui lòng chạy file db_creat/upgrade_schema_12.sql trong Supabase SQL Editor.',
+          };
+        }
+      }
       if (/purchase_pack_options/i.test(error.message)) {
         delete retryPayload.purchase_pack_options;
         shouldRetry = true;
@@ -1363,6 +1411,12 @@ export async function createPurchaseOrderInSupabase(
       unit: item.newProductUnit || item.unitLabel,
       conversion_rate: item.newProductConversionRate || item.conversionFactor || 1,
       image_urls: item.newProductImageUrls ?? [],
+      vat_percent:
+        item.newProductVatPercent !== null &&
+        item.newProductVatPercent !== undefined &&
+        Number.isFinite(Number(item.newProductVatPercent))
+          ? Math.min(100, Math.max(0, Number(item.newProductVatPercent)))
+          : null,
     }));
 
     const basePayload = {
@@ -2372,6 +2426,9 @@ export async function createWholesaleOrderInSupabase(
 
 export async function bulkUpdateAdminProducts(input: {
   productIds: string[];
+  categoryId?: string | null;
+  vatPercent?: number | null;
+  baseUnit?: string;
   isActive?: boolean;
   minStock?: number | null;
   maxStock?: number | null;
@@ -2389,6 +2446,18 @@ export async function bulkUpdateAdminProducts(input: {
   }
 
   const payload: Record<string, unknown> = {};
+  if (input.categoryId !== undefined) {
+    payload.category_id = input.categoryId || null;
+  }
+  if (input.vatPercent !== undefined) {
+    payload.vat_percent =
+      input.vatPercent !== null && Number.isFinite(Number(input.vatPercent))
+        ? Math.min(100, Math.max(0, Number(Number(input.vatPercent).toFixed(2))))
+        : null;
+  }
+  if (input.baseUnit !== undefined && input.baseUnit.trim()) {
+    payload.base_unit = input.baseUnit.trim();
+  }
   if (typeof input.isActive === 'boolean') {
     payload.is_active = input.isActive;
   }
@@ -2422,6 +2491,14 @@ export async function bulkUpdateAdminProducts(input: {
         .update({ ...payload, min_stock: 0 })
         .in('id', remoteIds);
       error = retry.error;
+    }
+
+    if (error && /vat_percent/i.test(error.message)) {
+      return {
+        updatedCount: 0,
+        errorMessage:
+          'Bảng products trên Supabase chưa có cột vat_percent. Vui lòng chạy file db_creat/upgrade_schema_12.sql trong Supabase SQL Editor.',
+      };
     }
 
     if (error) {

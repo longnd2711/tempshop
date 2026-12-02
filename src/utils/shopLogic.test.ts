@@ -101,8 +101,10 @@ import {
   parseAdminRouteFromHash,
   parseImageUrlsInput,
   parseNullableStockBound,
+  parseNullableVatPercent,
   parseVariantsInput,
   resolveAllowedAdminTab,
+  resolveProductVatPercent,
   REVENUE_PERIOD_LABELS,
   slugifyVietnamese,
   sumExtraFees,
@@ -3717,10 +3719,181 @@ test('adminExcelLogic generates 2-row sample templates and parses all 5 Excel/CS
   assert.equal(parsedCashbook.rows[0].amount, 55000);
 });
 
+test('VAT percent parsing, category inheritance, Supabase mapping, and tax-inclusive selling price preservation', () => {
+  assert.deepEqual(parseNullableVatPercent(''), { value: null, isValid: true });
+  assert.deepEqual(parseNullableVatPercent(null), { value: null, isValid: true });
+  assert.deepEqual(parseNullableVatPercent('8'), { value: 8, isValid: true });
+  assert.deepEqual(parseNullableVatPercent('10.5%'), { value: 10.5, isValid: true });
+  assert.deepEqual(parseNullableVatPercent('0'), { value: 0, isValid: true });
+  assert.equal(parseNullableVatPercent('-1').isValid, false);
+  assert.equal(parseNullableVatPercent('101').isValid, false);
+  assert.equal(parseNullableVatPercent('abc').isValid, false);
 
+  const catWithVat = mapSupabaseRowToCategory(
+    {
+      id: 'cat-vat-8',
+      name: 'Vở học sinh',
+      slug: 'vo-hoc-sinh',
+      parent_id: null,
+      sort_order: 1,
+      is_active: true,
+      vat_percent: 8,
+    },
+    0,
+  );
+  assert.equal(catWithVat.vatPercent, 8);
 
+  // Inherited from category, selling price stays exact (no VAT added on top)
+  const productInherited = mapSupabaseRowToProduct(
+    {
+      id: 'prod-vat-inh',
+      category_id: 'cat-vat-8',
+      sku: 'VO-VAT-1',
+      name: 'Vở 96 trang',
+      selling_price: 12000,
+      stock_quantity: 10,
+      unit: 'Quyển',
+      vat_percent: null,
+      category_vat_percent: 8,
+    },
+    0,
+  );
+  assert.equal(productInherited.price, 12000);
+  assert.equal(productInherited.vatPercent, null);
+  assert.equal(productInherited.categoryVatPercent, 8);
+  assert.deepEqual(
+    resolveProductVatPercent(productInherited, [catWithVat]),
+    { vatPercent: 8, source: 'category' },
+  );
 
+  // Product-specific VAT overrides category VAT, selling price still untouched
+  const productOverride = mapSupabaseRowToProduct(
+    {
+      id: 'prod-vat-own',
+      category_id: 'cat-vat-8',
+      sku: 'VO-VAT-2',
+      name: 'Vở cao cấp',
+      selling_price: 25000,
+      stock_quantity: 5,
+      unit: 'Quyển',
+      vat_percent: 10,
+      category_vat_percent: 8,
+    },
+    1,
+  );
+  assert.equal(productOverride.price, 25000);
+  assert.deepEqual(
+    resolveProductVatPercent(productOverride, [catWithVat]),
+    { vatPercent: 10, source: 'product' },
+  );
 
+  // Excel round-trip preserves vatPercent without changing price
+  const prodRows = buildProductExportRows([productOverride, productInherited], [catWithVat]);
+  assert.equal(prodRows[0]['Thuế VAT (%)'], 10);
+  assert.equal(prodRows[1]['Thuế VAT (%)'], '');
+  const ws = XLSX.utils.json_to_sheet(prodRows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'HangHoa');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const imported = parseProductsImportWorkbook(
+    buf,
+    'vat-products.xlsx',
+    [productOverride, productInherited],
+    [catWithVat],
+  );
+  assert.equal(imported.errorMessage, undefined);
+  assert.equal(imported.rows[0].vatPercent, 10);
+  assert.equal(imported.rows[0].sellingPrice, 25000);
+  assert.equal(imported.rows[1].vatPercent, null);
+  assert.equal(imported.rows[1].sellingPrice, 12000);
+});
 
+test('buildBulkProductUpdatePayload validates and builds category, VAT %, homepage visibility, base unit, and stock bounds', () => {
+  const validBulk = buildBulkProductUpdatePayload({
+    productIds: ['p-1', 'p-2', 'p-1'],
+    categoryMode: 'set',
+    categoryId: 'cat-new',
+    vatMode: 'set',
+    vatValue: '8',
+    activeMode: 'hide',
+    baseUnitMode: 'set',
+    baseUnitValue: 'Hộp',
+    minStockMode: 'set',
+    minStockValue: '5',
+    maxStockMode: 'clear',
+    maxStockValue: '',
+  });
+  assert.equal(validBulk.errorMessage, undefined);
+  assert.deepEqual(validBulk.productIds, ['p-1', 'p-2']);
+  assert.equal(validBulk.categoryId, 'cat-new');
+  assert.equal(validBulk.vatPercent, 8);
+  assert.equal(validBulk.isActive, false);
+  assert.equal(validBulk.baseUnit, 'Hộp');
+  assert.equal(validBulk.minStock, 5);
+  assert.equal(validBulk.maxStock, null);
 
+  const clearCategoryAndVat = buildBulkProductUpdatePayload({
+    productIds: ['p-1'],
+    categoryMode: 'clear',
+    vatMode: 'clear',
+    activeMode: 'show',
+    minStockMode: 'keep',
+    minStockValue: '',
+    maxStockMode: 'keep',
+    maxStockValue: '',
+  });
+  assert.equal(clearCategoryAndVat.errorMessage, undefined);
+  assert.equal(clearCategoryAndVat.categoryId, null);
+  assert.equal(clearCategoryAndVat.vatPercent, null);
+  assert.equal(clearCategoryAndVat.isActive, true);
 
+  assert.ok(
+    buildBulkProductUpdatePayload({
+      productIds: ['p-1'],
+      categoryMode: 'set',
+      categoryId: '',
+      activeMode: 'keep',
+      minStockMode: 'keep',
+      minStockValue: '',
+      maxStockMode: 'keep',
+      maxStockValue: '',
+    }).errorMessage,
+  );
+
+  assert.ok(
+    buildBulkProductUpdatePayload({
+      productIds: ['p-1'],
+      vatMode: 'set',
+      vatValue: '120',
+      activeMode: 'keep',
+      minStockMode: 'keep',
+      minStockValue: '',
+      maxStockMode: 'keep',
+      maxStockValue: '',
+    }).errorMessage,
+  );
+
+  assert.ok(
+    buildBulkProductUpdatePayload({
+      productIds: ['p-1'],
+      baseUnitMode: 'set',
+      baseUnitValue: '   ',
+      activeMode: 'keep',
+      minStockMode: 'keep',
+      minStockValue: '',
+      maxStockMode: 'keep',
+      maxStockValue: '',
+    }).errorMessage,
+  );
+
+  assert.ok(
+    buildBulkProductUpdatePayload({
+      productIds: ['p-1'],
+      activeMode: 'keep',
+      minStockMode: 'keep',
+      minStockValue: '',
+      maxStockMode: 'keep',
+      maxStockValue: '',
+    }).errorMessage,
+  );
+});

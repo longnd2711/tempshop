@@ -20,6 +20,7 @@ export interface CategoryNode {
   parentId: string | null;
   sortOrder: number;
   isActive: boolean;
+  vatPercent?: number | null;
 }
 
 export interface PurchasePackOption {
@@ -56,6 +57,8 @@ export interface Product {
   notes?: string;
   featuredTag?: string;
   isActive?: boolean;
+  vatPercent?: number | null;
+  categoryVatPercent?: number | null;
   createdAtIso?: string;
   updatedAtIso?: string;
 }
@@ -402,6 +405,7 @@ export interface PurchaseOrderItem {
   newProductUnit?: string;
   newProductConversionRate?: number;
   newProductImageUrls?: string[];
+  newProductVatPercent?: number | null;
 }
 
 export interface PurchaseOrderRecord {
