@@ -1,3 +1,4 @@
+import QRCode from 'qrcode';
 import { HERO_IMAGE } from '../data/catalog';
 import type {
   OrderRecord,
@@ -6,9 +7,12 @@ import type {
   ShopSettings,
   StoreInfoCardConfig,
 } from '../types/shop';
-import { formatVnd } from './shopLogic';
+import { buildVietQrPayload } from './vietqr';
 
 export const SHOP_SETTINGS_STORAGE_KEY = 'vpp_huong_long_shop_settings_v1';
+export const K80_MIN_WIDTH_MM = 55;
+export const K80_MAX_WIDTH_MM = 90;
+export const K80_DEFAULT_WIDTH_MM = 80;
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   pageTitle: 'Văn phòng phẩm Hương Long — Đồ dùng học sinh, Đồ chơi & Tạp hóa',
@@ -71,12 +75,12 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   footerNote:
     'Hiện tại shop chỉ nhận giao hàng buổi tối, dự kiến sang năm sẽ mở cửa hàng trong khu, cảm ơn gia đình đã ủng hộ.',
   orderTemplate: {
-    title: 'PHIẾU ĐẶT HÀNG',
-    headerText: 'Giao hàng buổi tối 19:00 – 22:00 · Nhận tại CT2.1111',
-    footerText:
-      'Shop sẽ kiểm tra & đóng gói đơn hàng sớm nhất. Xin cảm ơn quý khách đã ủng hộ!',
+    title: 'HÓA ĐƠN ĐẶT HÀNG',
+    headerText: 'Văn phòng phẩm · Đồ dùng học sinh · Tạp hóa',
+    footerText: 'Cảm ơn quý khách đã ủng hộ cửa hàng!',
     paperSize: 'K80',
-    showShopContact: true,
+    paperWidthMm: K80_DEFAULT_WIDTH_MM,
+    showShopContact: false,
     showCustomerAddress: true,
     showBankQr: true,
     showNote: true,
@@ -84,15 +88,15 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   },
   invoiceTemplate: {
     title: 'HÓA ĐƠN BÁN HÀNG',
-    headerText: 'Văn phòng phẩm Hương Long · Đồ dùng học sinh & Tạp hóa',
-    footerText:
-      'Cảm ơn quý khách đã mua hàng! Kiểm tra hàng kỹ khi nhận, liên hệ Zalo shop nếu cần hỗ trợ.',
-    paperSize: 'A5',
-    showShopContact: true,
+    headerText: 'Văn phòng phẩm · Đồ dùng học sinh · Tạp hóa',
+    footerText: 'Cảm ơn quý khách đã ủng hộ cửa hàng!',
+    paperSize: 'K80',
+    paperWidthMm: K80_DEFAULT_WIDTH_MM,
+    showShopContact: false,
     showCustomerAddress: true,
     showBankQr: true,
     showNote: true,
-    showSignature: true,
+    showSignature: false,
   },
 };
 
@@ -114,6 +118,22 @@ function normalizePaperSize(
   return fallback;
 }
 
+export function clampK80PaperWidthMm(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) {
+    return K80_DEFAULT_WIDTH_MM;
+  }
+  return Math.min(K80_MAX_WIDTH_MM, Math.max(K80_MIN_WIDTH_MM, Math.round(num)));
+}
+
+function normalizePrintTitle(rawTitle: unknown, fallbackTitle: string): string {
+  const cleaned = sanitizeString(rawTitle, fallbackTitle).trim();
+  if (!cleaned || cleaned.toUpperCase() === 'PHIẾU ĐẶT HÀNG') {
+    return fallbackTitle;
+  }
+  return cleaned;
+}
+
 function normalizePrintTemplate(
   raw: unknown,
   fallback: PrintTemplateConfig,
@@ -121,10 +141,13 @@ function normalizePrintTemplate(
   const obj =
     raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   return {
-    title: sanitizeString(obj.title, fallback.title),
+    title: normalizePrintTitle(obj.title, fallback.title),
     headerText: sanitizeString(obj.headerText, fallback.headerText),
     footerText: sanitizeString(obj.footerText, fallback.footerText),
     paperSize: normalizePaperSize(obj.paperSize, fallback.paperSize),
+    paperWidthMm: clampK80PaperWidthMm(
+      obj.paperWidthMm ?? fallback.paperWidthMm ?? K80_DEFAULT_WIDTH_MM,
+    ),
     showShopContact: sanitizeBoolean(
       obj.showShopContact,
       fallback.showShopContact,
@@ -244,6 +267,159 @@ function escapeHtml(raw: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+export function formatPrintNumber(amount: number): string {
+  const clean = Math.round(Number(amount) || 0);
+  return clean.toLocaleString('en-US');
+}
+
+export function formatOrderDayMonth(
+  order: Pick<OrderRecord, 'createdAt' | 'createdAtIso'>,
+): string {
+  const rawDisplay = (order.createdAt || '').trim();
+  const vnMatch = rawDisplay.match(/(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?/);
+  if (vnMatch) {
+    return `${vnMatch[1].padStart(2, '0')}/${vnMatch[2].padStart(2, '0')}`;
+  }
+
+  if (order.createdAtIso) {
+    const parsed = new Date(order.createdAtIso);
+    if (!Number.isNaN(parsed.getTime())) {
+      const dd = String(parsed.getDate()).padStart(2, '0');
+      const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+      return `${dd}/${mm}`;
+    }
+  }
+
+  const now = new Date();
+  return `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+const VN_DIGITS = [
+  'không',
+  'một',
+  'hai',
+  'ba',
+  'bốn',
+  'năm',
+  'sáu',
+  'bảy',
+  'tám',
+  'chín',
+];
+
+function readThreeDigitsVn(num: number, showZeroHundreds: boolean): string {
+  const hundreds = Math.floor(num / 100);
+  const tens = Math.floor((num % 100) / 10);
+  const ones = num % 10;
+  const parts: string[] = [];
+
+  if (hundreds > 0 || showZeroHundreds) {
+    parts.push(`${VN_DIGITS[hundreds]} trăm`);
+  }
+  if (tens === 0 && ones > 0 && (hundreds > 0 || showZeroHundreds)) {
+    parts.push('linh');
+  } else if (tens === 1) {
+    parts.push('mười');
+  } else if (tens > 1) {
+    parts.push(`${VN_DIGITS[tens]} mươi`);
+  }
+
+  if (ones > 0) {
+    if (ones === 1 && tens > 1) {
+      parts.push('mốt');
+    } else if (ones === 5 && tens >= 1) {
+      parts.push('lăm');
+    } else {
+      parts.push(VN_DIGITS[ones]);
+    }
+  }
+
+  return parts.join(' ');
+}
+
+export function formatVndInWords(amount: number): string {
+  const clean = Math.max(0, Math.round(Number(amount) || 0));
+  if (clean === 0) return 'Không đồng';
+
+  const units = ['', 'nghìn', 'triệu', 'tỷ', 'nghìn tỷ', 'triệu tỷ'];
+  const groups: number[] = [];
+  let remaining = clean;
+  while (remaining > 0) {
+    groups.push(remaining % 1000);
+    remaining = Math.floor(remaining / 1000);
+  }
+
+  const words: string[] = [];
+  for (let i = groups.length - 1; i >= 0; i -= 1) {
+    const groupVal = groups[i];
+    if (groupVal === 0) continue;
+    const hasHigherGroup = i < groups.length - 1;
+    const chunk = readThreeDigitsVn(groupVal, hasHigherGroup);
+    if (chunk) {
+      words.push(units[i] ? `${chunk} ${units[i]}` : chunk);
+    }
+  }
+
+  const joined = `${words.join(' ').replace(/\s+/g, ' ').trim()} đồng`;
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+export function resolveOrderPrintTitle(
+  tpl: PrintTemplateConfig,
+  mode: 'order' | 'invoice',
+): string {
+  const raw = (tpl.title ?? '').trim();
+  if (mode === 'order') {
+    if (
+      !raw ||
+      raw.toUpperCase() === 'PHIẾU ĐẶT HÀNG' ||
+      raw.toUpperCase() === 'HÓA ĐƠN BÁN HÀNG'
+    ) {
+      return 'HÓA ĐƠN ĐẶT HÀNG';
+    }
+    return raw;
+  }
+  if (
+    !raw ||
+    raw.toUpperCase() === 'PHIẾU ĐẶT HÀNG' ||
+    raw.toUpperCase() === 'HÓA ĐƠN ĐẶT HÀNG'
+  ) {
+    return 'HÓA ĐƠN BÁN HÀNG';
+  }
+  return raw;
+}
+
+function buildInlineVietQrSvg(
+  params: {
+    bankBin?: string;
+    accountNumber: string;
+    amount: number;
+    orderId: string;
+  },
+  sizePx: number,
+): string {
+  try {
+    const payload = buildVietQrPayload(params);
+    const qr = QRCode.create(payload, { errorCorrectionLevel: 'M' });
+    const count = qr.modules.size;
+    const margin = 2;
+    const totalSize = count + margin * 2;
+    const pathParts: string[] = [];
+
+    for (let row = 0; row < count; row += 1) {
+      for (let col = 0; col < count; col += 1) {
+        if (qr.modules.get(row, col)) {
+          pathParts.push(`M${col + margin},${row + margin}h1v1h-1z`);
+        }
+      }
+    }
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalSize} ${totalSize}" width="${sizePx}" height="${sizePx}" shape-rendering="crispEdges" role="img" aria-label="Mã QR chuyển khoản ${escapeHtml(params.orderId)}"><rect width="100%" height="100%" fill="#ffffff"/><path d="${pathParts.join('')}" fill="#0f172a"/></svg>`;
+  } catch {
+    return '';
+  }
+}
+
 export function buildOrderPrintHtml(
   order: OrderRecord,
   settings: ShopSettings,
@@ -251,200 +427,302 @@ export function buildOrderPrintHtml(
 ): string {
   const tpl =
     mode === 'invoice' ? settings.invoiceTemplate : settings.orderTemplate;
+  const resolvedTitle = resolveOrderPrintTitle(tpl, mode);
+  const k80WidthMm = clampK80PaperWidthMm(tpl.paperWidthMm);
+  const scale = tpl.paperSize === 'K80' ? k80WidthMm / 80 : tpl.paperSize === 'A5' ? 1.08 : 1.16;
+
   const pageWidth =
     tpl.paperSize === 'K80'
-      ? '80mm'
+      ? `${k80WidthMm}mm`
       : tpl.paperSize === 'A5'
         ? '148mm'
         : '210mm';
   const bodyMaxWidth =
     tpl.paperSize === 'K80'
-      ? '74mm'
+      ? `${k80WidthMm}mm`
       : tpl.paperSize === 'A5'
-        ? '136mm'
-        : '190mm';
-  const fontSize = tpl.paperSize === 'K80' ? '12px' : '13px';
+        ? '138mm'
+        : '192mm';
+  const px = (base: number) => `${(base * scale).toFixed(1)}px`;
+
+  const dayMonth = formatOrderDayMonth(order);
+  const customerInfoParts = [
+    (order.customerName || '').trim(),
+    ...(tpl.showCustomerAddress
+      ? [(order.address || '').trim(), (order.phone || '').trim()]
+      : []),
+  ].filter(Boolean);
+  const customerSummaryLine = customerInfoParts.join(' - ');
 
   const itemsRowsHtml = order.items
-    .map((item, idx) => {
+    .map((item) => {
       const qty = Math.max(0, Number(item.quantity) || 0);
       const unitPrice = Math.max(0, Number(item.unitPrice) || 0);
       const lineTotal = Math.round(unitPrice * qty);
       const variantLabel =
         item.variant && item.variant !== 'Tiêu chuẩn'
-          ? ` (${escapeHtml(item.variant)})`
+          ? ` - ${escapeHtml(item.variant)}`
           : '';
+      const unitLabel = item.unit ? ` (${escapeHtml(item.unit)})` : '';
       return `
-        <tr>
-          <td class="col-idx">${idx + 1}</td>
-          <td class="col-name">
-            <div class="item-title">${escapeHtml(item.name)}${variantLabel}</div>
-            <div class="item-meta">${escapeHtml(item.sku)} · ${escapeHtml(item.unit)}</div>
-          </td>
+        <tr class="item-name-row">
+          <td colspan="3" class="item-title">${escapeHtml(item.name)}${variantLabel}${unitLabel}</td>
+        </tr>
+        <tr class="item-detail-row">
+          <td class="col-price">${escapeHtml(formatPrintNumber(unitPrice))}</td>
           <td class="col-qty">${qty}</td>
-          <td class="col-price">${escapeHtml(formatVnd(unitPrice))}</td>
-          <td class="col-total">${escapeHtml(formatVnd(lineTotal))}</td>
+          <td class="col-total">${escapeHtml(formatPrintNumber(lineTotal))}</td>
         </tr>
       `;
     })
     .join('');
 
-  const extraFeesHtml =
-    Array.isArray(order.extraFees) && order.extraFees.length > 0
-      ? order.extraFees
+  const discountAmount = Math.max(0, Number(order.discountAmount ?? 0) || 0);
+  const shippingFee = Math.max(0, Number(order.shippingFee ?? 0) || 0);
+  const extraFeesList = Array.isArray(order.extraFees)
+    ? order.extraFees.filter((f) => Math.max(0, Number(f.amount) || 0) > 0)
+    : [];
+  const extraFeeTotal = Math.max(
+    0,
+    Math.round(Number(order.extraFeeTotal ?? 0) || 0),
+  );
+  const paidAmount = Math.max(0, Number(order.paidAmount ?? 0) || 0);
+  const remainingAmount = Math.max(0, Math.round(order.total - paidAmount));
+  const qrAmount =
+    paidAmount > 0 && remainingAmount > 0
+      ? remainingAmount
+      : Math.max(0, Math.round(order.total));
+
+  const extraFeesRowsHtml =
+    extraFeesList.length > 0
+      ? extraFeesList
           .map(
             (fee) => `
-          <div class="summary-row">
-            <span>Phụ phí (${escapeHtml(fee.label)})</span>
-            <span>+${escapeHtml(formatVnd(fee.amount))}</span>
-          </div>
+          <tr>
+            <td class="sum-label">Phụ phí (${escapeHtml(fee.label)}):</td>
+            <td class="sum-val">${escapeHtml(formatPrintNumber(fee.amount))}</td>
+          </tr>
         `,
           )
           .join('')
+      : extraFeeTotal > 0
+        ? `
+          <tr>
+            <td class="sum-label">Phụ phí:</td>
+            <td class="sum-val">${escapeHtml(formatPrintNumber(extraFeeTotal))}</td>
+          </tr>
+        `
+        : '';
+
+  const qrSizePx = Math.round(
+    (tpl.paperSize === 'K80' ? 128 : 136) * Math.min(1.2, Math.max(0.68, scale)),
+  );
+  const qrSvg =
+    tpl.showBankQr && settings.bankAccountNumber
+      ? buildInlineVietQrSvg(
+          {
+            bankBin: settings.bankBin,
+            accountNumber: settings.bankAccountNumber,
+            amount: qrAmount,
+            orderId: order.orderCode,
+          },
+          qrSizePx,
+        )
       : '';
-
-  const discountAmount = Math.max(0, Number(order.discountAmount ?? 0) || 0);
-  const shippingFee = Math.max(0, Number(order.shippingFee ?? 0) || 0);
-  const paidAmount = Math.max(0, Number(order.paidAmount ?? 0) || 0);
-  const remainingAmount = Math.max(0, Math.round(order.total - paidAmount));
-
-  const deliveryLabel =
-    order.deliveryMethod === 'pickup'
-      ? `Nhận tại ${settings.pickupAddress}`
-      : 'Giao tận nơi';
-  const paymentLabel =
-    order.paymentMethod === 'transfer'
-      ? `Chuyển khoản (${settings.bankName})`
-      : 'Tiền mặt (COD)';
 
   return `<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>${escapeHtml(tpl.title)} - ${escapeHtml(order.orderCode)}</title>
+  <title>${escapeHtml(resolvedTitle)} - ${escapeHtml(order.orderCode)}</title>
   <style>
-    @page { size: ${pageWidth} auto; margin: ${tpl.paperSize === 'K80' ? '3mm' : '8mm'}; }
+    @page { size: ${pageWidth} auto; margin: ${tpl.paperSize === 'K80' ? '1.5mm' : '8mm'}; }
     * { box-sizing: border-box; }
+    @media screen {
+      html {
+        background: #e2e8f0;
+        padding: 12px 0;
+      }
+      body {
+        box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+      }
+    }
+    @media print {
+      html, body {
+        background: #ffffff !important;
+        padding: 0;
+        box-shadow: none !important;
+      }
+    }
     body {
       margin: 0 auto;
-      padding: ${tpl.paperSize === 'K80' ? '8px' : '16px'};
-      max-width: ${bodyMaxWidth};
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-      font-size: ${fontSize};
-      line-height: 1.45;
+      padding: ${tpl.paperSize === 'K80' ? `${(2.5 * scale).toFixed(1)}mm ${(3 * scale).toFixed(1)}mm` : '16px'};
+      width: ${bodyMaxWidth};
+      max-width: 100%;
+      font-family: "Times New Roman", Times, Georgia, serif;
+      font-size: ${px(11.5)};
+      line-height: 1.38;
       color: #0f172a;
       background: #ffffff;
     }
     .doc-header {
       text-align: center;
-      border-bottom: 1.5px dashed #cbd5e1;
-      padding-bottom: 10px;
-      margin-bottom: 10px;
+      margin-bottom: ${px(8)};
     }
     .shop-name {
-      font-size: ${tpl.paperSize === 'K80' ? '15px' : '18px'};
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: ${px(14.5)};
       font-weight: 800;
       text-transform: uppercase;
       letter-spacing: 0.02em;
     }
     .header-sub {
-      font-size: 11px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: ${px(10)};
       color: #475569;
-      margin-top: 2px;
+      margin-top: ${px(2)};
     }
     .doc-title {
-      margin-top: 8px;
-      font-size: ${tpl.paperSize === 'K80' ? '14px' : '16px'};
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      margin-top: ${px(7)};
+      font-size: ${px(13.5)};
       font-weight: 800;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
     }
-    .meta-grid {
-      font-size: ${tpl.paperSize === 'K80' ? '11.5px' : '12.5px'};
-      margin-bottom: 10px;
+    .doc-meta-line {
+      margin-top: ${px(4)};
+      font-size: ${px(11)};
+      font-weight: 600;
+      color: #0f172a;
     }
-    .meta-row {
-      display: flex;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 3px;
+    .doc-customer-line {
+      margin-top: ${px(2)};
+      font-size: ${px(11)};
+      color: #1e293b;
+      word-break: break-word;
     }
-    .meta-label { color: #64748b; white-space: nowrap; }
-    .meta-val { font-weight: 600; text-align: right; word-break: break-word; }
-    table {
+    .items-table {
       width: 100%;
       border-collapse: collapse;
-      margin: 8px 0 10px;
-      font-size: ${tpl.paperSize === 'K80' ? '11px' : '12.5px'};
+      margin: ${px(7)} 0 ${px(6)};
+      font-size: ${px(11.5)};
+      font-variant-numeric: tabular-nums;
     }
-    th {
-      border-top: 1px solid #334155;
-      border-bottom: 1px solid #334155;
-      padding: 5px 3px;
-      text-align: left;
+    .items-table thead th {
+      border-top: 1.5px solid #0f172a;
+      border-bottom: 1.5px solid #0f172a;
+      padding: ${px(4)} ${px(2)};
       font-weight: 700;
       color: #0f172a;
     }
-    td {
-      border-bottom: 1px dashed #e2e8f0;
-      padding: 5px 3px;
-      vertical-align: top;
+    .col-price { width: 38%; text-align: left; }
+    .col-qty { width: 22%; text-align: center; }
+    .col-total { width: 40%; text-align: right; }
+    .item-name-row td {
+      padding: ${px(4.5)} ${px(2)} ${px(1)};
+      font-weight: 500;
+      border-bottom: none;
+      word-break: break-word;
     }
-    .col-idx { width: 22px; text-align: center; }
-    .col-qty { width: 34px; text-align: center; font-weight: 600; }
-    .col-price, .col-total, th.col-price, th.col-total { text-align: right; white-space: nowrap; }
-    .col-total { font-weight: 700; }
-    .item-title { font-weight: 600; }
-    .item-meta { font-size: 10.5px; color: #64748b; }
-    .summary-box {
-      border-top: 1.5px solid #0f172a;
-      padding-top: 8px;
-      margin-top: 4px;
+    .item-detail-row td {
+      padding: ${px(1)} ${px(2)} ${px(4.5)};
+      border-bottom: 1px dashed #334155;
+      vertical-align: middle;
     }
-    .summary-row {
-      display: flex;
-      justify-content: space-between;
-      margin-bottom: 4px;
-      font-size: ${tpl.paperSize === 'K80' ? '11.5px' : '12.5px'};
+    .item-detail-row .col-total {
+      font-weight: 500;
     }
-    .summary-total {
-      display: flex;
-      justify-content: space-between;
-      font-size: ${tpl.paperSize === 'K80' ? '14px' : '16px'};
+    .summary-wrap {
+      margin-top: ${px(5)};
+    }
+    .summary-table {
+      margin-left: auto;
+      border-collapse: collapse;
+      font-size: ${px(11.5)};
+      font-variant-numeric: tabular-nums;
+    }
+    .summary-table td {
+      padding: ${px(1.5)} ${px(2)};
+      vertical-align: baseline;
+    }
+    .sum-label {
+      text-align: right;
+      font-weight: 700;
+      padding-right: ${px(12)} !important;
+      white-space: nowrap;
+    }
+    .sum-val {
+      text-align: right;
+      font-weight: 700;
+      min-width: ${px(58)};
+      white-space: nowrap;
+    }
+    .sum-grand td {
+      padding-top: ${px(3)};
+      font-size: ${px(12.2)};
       font-weight: 800;
-      margin-top: 6px;
-      padding-top: 6px;
-      border-top: 1px dashed #94a3b8;
+    }
+    .amount-words {
+      margin-top: ${px(4)};
+      text-align: center;
+      font-style: italic;
+      font-size: ${px(11)};
+      color: #0f172a;
     }
     .note-box {
-      margin-top: 8px;
-      padding: 6px 8px;
+      margin-top: ${px(7)};
+      padding: ${px(4)} ${px(6)};
       background: #f8fafc;
-      border: 1px solid #e2e8f0;
-      border-radius: 6px;
-      font-size: 11.5px;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: ${px(10.5)};
     }
-    .bank-box {
-      margin-top: 10px;
-      padding: 8px;
-      border: 1px dashed #64748b;
-      border-radius: 6px;
-      font-size: 11.5px;
+    .doc-footer {
+      margin-top: ${px(8)};
+      text-align: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: ${px(10)};
+      color: #475569;
     }
     .signatures {
-      margin-top: 18px;
+      margin-top: ${px(12)};
       display: grid;
       grid-template-columns: 1fr 1fr;
       text-align: center;
-      font-size: 11.5px;
+      font-size: ${px(10.5)};
     }
-    .sig-col { min-height: 58px; }
-    .doc-footer {
-      margin-top: 14px;
+    .sig-col { min-height: ${px(46)}; }
+    .bank-qr-footer {
+      margin-top: ${px(9)};
+      padding-top: ${px(8)};
+      border-top: 1px dashed #64748b;
       text-align: center;
-      font-size: 11px;
-      color: #475569;
-      border-top: 1px dashed #cbd5e1;
-      padding-top: 8px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    }
+    .qr-title {
+      font-size: ${px(10.5)};
+      font-weight: 700;
+      text-transform: uppercase;
+      margin-bottom: ${px(5)};
+      color: #0f172a;
+    }
+    .qr-svg-wrap {
+      display: inline-flex;
+      padding: ${px(3)};
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+    }
+    .qr-info {
+      margin-top: ${px(5)};
+      font-size: ${px(10.5)};
+      line-height: 1.4;
+      color: #0f172a;
+    }
+    .qr-info strong {
+      font-weight: 700;
     }
   </style>
 </head>
@@ -452,45 +730,16 @@ export function buildOrderPrintHtml(
   <div class="doc-header">
     <div class="shop-name">${escapeHtml(settings.shopName)}</div>
     ${tpl.headerText ? `<div class="header-sub">${escapeHtml(tpl.headerText)}</div>` : ''}
-    ${
-      tpl.showShopContact
-        ? `<div class="header-sub">Zalo: ${escapeHtml(settings.zaloPhone)} · Điểm nhận: ${escapeHtml(settings.pickupAddress)}</div>`
-        : ''
-    }
-    <div class="doc-title">${escapeHtml(tpl.title)}</div>
+    <div class="doc-title">${escapeHtml(resolvedTitle)}</div>
+    <div class="doc-meta-line">${escapeHtml(order.orderCode)} - Ngày ${escapeHtml(dayMonth)}</div>
+    ${customerSummaryLine ? `<div class="doc-customer-line">${escapeHtml(customerSummaryLine)}</div>` : ''}
   </div>
 
-  <div class="meta-grid">
-    <div class="meta-row">
-      <span class="meta-label">Mã đơn:</span>
-      <span class="meta-val">${escapeHtml(order.orderCode)}</span>
-    </div>
-    <div class="meta-row">
-      <span class="meta-label">Thời gian:</span>
-      <span class="meta-val">${escapeHtml(order.createdAt || '')}</span>
-    </div>
-    <div class="meta-row">
-      <span class="meta-label">Khách hàng:</span>
-      <span class="meta-val">${escapeHtml(order.customerName)} · ${escapeHtml(order.phone)}</span>
-    </div>
-    ${
-      tpl.showCustomerAddress && order.address
-        ? `<div class="meta-row"><span class="meta-label">Địa chỉ:</span><span class="meta-val">${escapeHtml(order.address)}</span></div>`
-        : ''
-    }
-    <div class="meta-row">
-      <span class="meta-label">Hình thức:</span>
-      <span class="meta-val">${escapeHtml(deliveryLabel)} · ${escapeHtml(paymentLabel)}</span>
-    </div>
-  </div>
-
-  <table>
+  <table class="items-table">
     <thead>
       <tr>
-        <th class="col-idx">#</th>
-        <th>Sản phẩm</th>
-        <th class="col-qty">SL</th>
         <th class="col-price">Đơn giá</th>
+        <th class="col-qty">SL</th>
         <th class="col-total">Thành tiền</th>
       </tr>
     </thead>
@@ -499,32 +748,49 @@ export function buildOrderPrintHtml(
     </tbody>
   </table>
 
-  <div class="summary-box">
-    <div class="summary-row">
-      <span>Tạm tính</span>
-      <span>${escapeHtml(formatVnd(order.subtotal))}</span>
-    </div>
-    ${
-      discountAmount > 0
-        ? `<div class="summary-row"><span>Chiết khấu / Giảm giá</span><span>-${escapeHtml(formatVnd(discountAmount))}</span></div>`
-        : ''
-    }
-    ${
-      shippingFee > 0
-        ? `<div class="summary-row"><span>Phí giao hàng</span><span>+${escapeHtml(formatVnd(shippingFee))}</span></div>`
-        : ''
-    }
-    ${extraFeesHtml}
-    <div class="summary-total">
-      <span>TỔNG THANH TOÁN</span>
-      <span>${escapeHtml(formatVnd(order.total))}</span>
-    </div>
-    ${
-      paidAmount > 0
-        ? `<div class="summary-row"><span>Đã thanh toán</span><span>${escapeHtml(formatVnd(paidAmount))}</span></div>
-           <div class="summary-row"><span>Còn lại</span><span>${escapeHtml(formatVnd(remainingAmount))}</span></div>`
-        : ''
-    }
+  <div class="summary-wrap">
+    <table class="summary-table">
+      <tbody>
+        <tr>
+          <td class="sum-label">Tổng tiền hàng:</td>
+          <td class="sum-val">${escapeHtml(formatPrintNumber(order.subtotal))}</td>
+        </tr>
+        ${
+          discountAmount > 0
+            ? `<tr>
+                <td class="sum-label">Giảm giá :</td>
+                <td class="sum-val">${escapeHtml(formatPrintNumber(discountAmount))}</td>
+              </tr>`
+            : ''
+        }
+        ${
+          shippingFee > 0
+            ? `<tr>
+                <td class="sum-label">Phí giao hàng:</td>
+                <td class="sum-val">${escapeHtml(formatPrintNumber(shippingFee))}</td>
+              </tr>`
+            : ''
+        }
+        ${extraFeesRowsHtml}
+        <tr class="sum-grand">
+          <td class="sum-label">Tổng thanh toán:</td>
+          <td class="sum-val">${escapeHtml(formatPrintNumber(order.total))}</td>
+        </tr>
+        ${
+          paidAmount > 0
+            ? `<tr>
+                <td class="sum-label">Đã thanh toán:</td>
+                <td class="sum-val">${escapeHtml(formatPrintNumber(paidAmount))}</td>
+              </tr>
+              <tr>
+                <td class="sum-label">Còn lại:</td>
+                <td class="sum-val">${escapeHtml(formatPrintNumber(remainingAmount))}</td>
+              </tr>`
+            : ''
+        }
+      </tbody>
+    </table>
+    <div class="amount-words">(${escapeHtml(formatVndInWords(order.total))})</div>
   </div>
 
   ${
@@ -534,12 +800,8 @@ export function buildOrderPrintHtml(
   }
 
   ${
-    tpl.showBankQr && settings.bankAccountNumber
-      ? `<div class="bank-box">
-          <strong>Chuyển khoản ${escapeHtml(settings.bankName)}:</strong>
-          STK <strong>${escapeHtml(settings.bankAccountNumber)}</strong> · Chủ TK: ${escapeHtml(settings.bankAccountName)}<br/>
-          Nội dung CK: <strong>${escapeHtml(order.orderCode)}</strong>
-        </div>`
+    tpl.footerText
+      ? `<div class="doc-footer">${escapeHtml(tpl.footerText)}</div>`
       : ''
   }
 
@@ -553,8 +815,16 @@ export function buildOrderPrintHtml(
   }
 
   ${
-    tpl.footerText
-      ? `<div class="doc-footer">${escapeHtml(tpl.footerText)}</div>`
+    tpl.showBankQr && settings.bankAccountNumber
+      ? `<div class="bank-qr-footer">
+          <div class="qr-title">Quét mã QR chuyển khoản</div>
+          ${qrSvg ? `<div class="qr-svg-wrap">${qrSvg}</div>` : ''}
+          <div class="qr-info">
+            <div>Ngân hàng: <strong>${escapeHtml(settings.bankName)}</strong> · STK: <strong>${escapeHtml(settings.bankAccountNumber)}</strong></div>
+            <div>Chủ TK: <strong>${escapeHtml(settings.bankAccountName)}</strong></div>
+            <div>Số tiền: <strong>${escapeHtml(formatPrintNumber(qrAmount))} đ</strong> · Nội dung: <strong>${escapeHtml(order.orderCode)}</strong></div>
+          </div>
+        </div>`
       : ''
   }
 </body>

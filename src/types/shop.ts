@@ -174,6 +174,7 @@ export interface PrintTemplateConfig {
   headerText: string;
   footerText: string;
   paperSize: PrintPaperSize;
+  paperWidthMm?: number;
   showShopContact: boolean;
   showCustomerAddress: boolean;
   showBankQr: boolean;

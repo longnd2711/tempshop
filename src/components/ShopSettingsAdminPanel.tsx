@@ -17,7 +17,11 @@ import type {
 } from '../types/shop';
 import {
   DEFAULT_SHOP_SETTINGS,
+  K80_DEFAULT_WIDTH_MM,
+  K80_MAX_WIDTH_MM,
+  K80_MIN_WIDTH_MM,
   buildOrderPrintHtml,
+  clampK80PaperWidthMm,
   printOrderDocument,
 } from '../utils/shopSettings';
 
@@ -97,9 +101,35 @@ export function ShopSettingsAdminPanel({
     text: string;
   } | null>(null);
 
+  const unifiedPrintTemplate = useMemo<PrintTemplateConfig>(
+    () => ({
+      ...draft.orderTemplate,
+      paperWidthMm: clampK80PaperWidthMm(
+        draft.orderTemplate.paperWidthMm ?? K80_DEFAULT_WIDTH_MM,
+      ),
+      showShopContact: false,
+    }),
+    [draft.orderTemplate],
+  );
+
+  const syncedDraft = useMemo<ShopSettings>(
+    () => ({
+      ...draft,
+      orderTemplate: {
+        ...unifiedPrintTemplate,
+        title: 'HÓA ĐƠN ĐẶT HÀNG',
+      },
+      invoiceTemplate: {
+        ...unifiedPrintTemplate,
+        title: 'HÓA ĐƠN BÁN HÀNG',
+      },
+    }),
+    [draft, unifiedPrintTemplate],
+  );
+
   const previewHtml = useMemo(
-    () => buildOrderPrintHtml(SAMPLE_PREVIEW_ORDER, draft, previewMode),
-    [draft, previewMode],
+    () => buildOrderPrintHtml(SAMPLE_PREVIEW_ORDER, syncedDraft, previewMode),
+    [syncedDraft, previewMode],
   );
 
   const updateField = <K extends keyof ShopSettings>(
@@ -123,17 +153,25 @@ export function ShopSettingsAdminPanel({
     setStatusNotice(null);
   };
 
-  const updatePrintTemplate = (
-    which: 'orderTemplate' | 'invoiceTemplate',
-    patch: Partial<PrintTemplateConfig>,
-  ) => {
-    setDraft((prev) => ({
-      ...prev,
-      [which]: {
-        ...prev[which],
+  const updateUnifiedPrintTemplate = (patch: Partial<PrintTemplateConfig>) => {
+    setDraft((prev) => {
+      const mergedBase: PrintTemplateConfig = {
+        ...prev.orderTemplate,
         ...patch,
-      },
-    }));
+        showShopContact: false,
+      };
+      return {
+        ...prev,
+        orderTemplate: {
+          ...mergedBase,
+          title: 'HÓA ĐƠN ĐẶT HÀNG',
+        },
+        invoiceTemplate: {
+          ...mergedBase,
+          title: 'HÓA ĐƠN BÁN HÀNG',
+        },
+      };
+    });
     setStatusNotice(null);
   };
 
@@ -142,7 +180,7 @@ export function ShopSettingsAdminPanel({
     setIsSaving(true);
     setStatusNotice(null);
     try {
-      const res = await onSaveSettings(draft);
+      const res = await onSaveSettings(syncedDraft);
       setDraft(res.settings);
       setStatusNotice({
         type: res.success ? 'success' : 'error',
@@ -166,41 +204,51 @@ export function ShopSettingsAdminPanel({
     });
   };
 
-  const renderTemplateEditor = (
-    label: string,
-    which: 'orderTemplate' | 'invoiceTemplate',
-  ) => {
-    const tpl = draft[which];
+  const renderUnifiedPrintEditor = () => {
+    const tpl = unifiedPrintTemplate;
+    const widthMm = clampK80PaperWidthMm(tpl.paperWidthMm);
+    const scalePercent = Math.round((widthMm / 80) * 100);
+
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-          <h4 className="font-display text-sm font-bold text-slate-900">{label}</h4>
-          <button
-            type="button"
-            onClick={() => {
-              const mode = which === 'invoiceTemplate' ? 'invoice' : 'order';
-              setPreviewMode(mode);
-              printOrderDocument(SAMPLE_PREVIEW_ORDER, draft, mode);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <Printer className="h-3.5 w-3.5" />
-            In thử mẫu
-          </button>
+      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+          <div>
+            <h4 className="font-display text-base font-bold text-slate-900">
+              Mẫu in gộp (Đặt hàng &amp; Bán hàng)
+            </h4>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Dùng chung bố cục cho cả 2 loại phiếu; tiêu đề tự đổi thành{' '}
+              <strong className="text-slate-700">HÓA ĐƠN ĐẶT HÀNG</strong> /{' '}
+              <strong className="text-slate-700">HÓA ĐƠN BÁN HÀNG</strong>.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewMode('order');
+                printOrderDocument(SAMPLE_PREVIEW_ORDER, syncedDraft, 'order');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              In thử Đặt hàng
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewMode('invoice');
+                printOrderDocument(SAMPLE_PREVIEW_ORDER, syncedDraft, 'invoice');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              In thử Bán hàng
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Tiêu đề phiếu in
-            </label>
-            <input
-              type="text"
-              value={tpl.title}
-              onChange={(e) => updatePrintTemplate(which, { title: e.target.value })}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
-            />
-          </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
               Khổ giấy in
@@ -208,54 +256,146 @@ export function ShopSettingsAdminPanel({
             <select
               value={tpl.paperSize}
               onChange={(e) =>
-                updatePrintTemplate(which, {
+                updateUnifiedPrintTemplate({
                   paperSize: e.target.value as PrintPaperSize,
                 })
               }
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-2 focus:outline-blue-700"
+              className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-2 focus:outline-blue-700"
             >
               <option value="K80">Khổ K80 (Máy in bill nhiệt 80mm)</option>
               <option value="A5">Khổ A5 (148mm × 210mm)</option>
               <option value="A4">Khổ A4 (210mm × 297mm)</option>
             </select>
           </div>
+
+          <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 flex flex-col justify-center">
+            <span className="text-[11px] font-medium text-slate-500">
+              Tiêu đề tự động theo loại phiếu
+            </span>
+            <span className="text-xs font-bold text-slate-800 mt-0.5">
+              HÓA ĐƠN ĐẶT HÀNG / HÓA ĐƠN BÁN HÀNG
+            </span>
+          </div>
         </div>
 
+        {tpl.paperSize === 'K80' && (
+          <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="k80-paper-width-range"
+                className="text-xs font-bold text-slate-800"
+              >
+                Độ rộng giấy thực tế (tự scale {K80_MIN_WIDTH_MM}–{K80_MAX_WIDTH_MM}mm)
+              </label>
+              <span className="font-mono text-xs font-bold text-blue-800 bg-white border border-blue-200 px-2 py-0.5 rounded-md tabular-nums">
+                {widthMm} mm · Scale {scalePercent}%
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <input
+                id="k80-paper-width-range"
+                type="range"
+                min={K80_MIN_WIDTH_MM}
+                max={K80_MAX_WIDTH_MM}
+                step={1}
+                value={widthMm}
+                onChange={(e) =>
+                  updateUnifiedPrintTemplate({
+                    paperWidthMm: clampK80PaperWidthMm(e.target.value),
+                  })
+                }
+                className="flex-1 accent-blue-700 cursor-pointer"
+              />
+              <div className="flex items-center gap-1 shrink-0">
+                <input
+                  type="number"
+                  aria-label="Nhập độ rộng giấy thực tế (mm)"
+                  min={K80_MIN_WIDTH_MM}
+                  max={K80_MAX_WIDTH_MM}
+                  step={1}
+                  value={widthMm}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    if (Number.isFinite(parsed)) {
+                      updateUnifiedPrintTemplate({
+                        paperWidthMm: Math.min(
+                          K80_MAX_WIDTH_MM,
+                          Math.max(K80_MIN_WIDTH_MM, Math.round(parsed)),
+                        ),
+                      });
+                    }
+                  }}
+                  className="w-16 min-h-[34px] px-2 py-1 text-xs font-mono font-semibold text-right bg-white border border-slate-300 rounded-md"
+                />
+                <span className="text-xs font-medium text-slate-600">mm</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[58, 72, 76, 80, 90].map((presetMm) => (
+                <button
+                  key={presetMm}
+                  type="button"
+                  onClick={() =>
+                    updateUnifiedPrintTemplate({ paperWidthMm: presetMm })
+                  }
+                  className={`px-2 py-1 text-[11px] font-semibold rounded-md border cursor-pointer transition-colors ${
+                    widthMm === presetMm
+                      ? 'bg-blue-700 text-white border-blue-700'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  {presetMm}mm
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">
-            Dòng giới thiệu đầu phiếu
+          <label
+            htmlFor="print-template-subtitle"
+            className="block text-xs font-medium text-slate-700 mb-1"
+          >
+            Subtitle (dòng chữ nhỏ bên dưới tên shop)
           </label>
           <input
+            id="print-template-subtitle"
             type="text"
             value={tpl.headerText}
             onChange={(e) =>
-              updatePrintTemplate(which, { headerText: e.target.value })
+              updateUnifiedPrintTemplate({ headerText: e.target.value })
             }
-            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+            placeholder="VD: Văn phòng phẩm · Đồ dùng học sinh · Tạp hóa"
+            className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
           />
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">
-            Lời cảm ơn / chân phiếu
+          <label
+            htmlFor="print-template-footer"
+            className="block text-xs font-medium text-slate-700 mb-1"
+          >
+            Lời cảm ơn / ghi chú trên phiếu
           </label>
           <textarea
+            id="print-template-footer"
             rows={2}
             value={tpl.footerText}
             onChange={(e) =>
-              updatePrintTemplate(which, { footerText: e.target.value })
+              updateUnifiedPrintTemplate({ footerText: e.target.value })
             }
             className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
           />
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs">
           {(
             [
-              ['showShopContact', 'Hiện Zalo & Điểm nhận'],
-              ['showCustomerAddress', 'Hiện địa chỉ khách'],
-              ['showBankQr', 'Hiện thông tin CK'],
-              ['showNote', 'Hiện ghi chú đơn'],
+              ['showCustomerAddress', 'Hiện địa chỉ & điện thoại khách'],
+              ['showBankQr', 'Hiện mã QR & thông tin chuyển khoản'],
+              ['showNote', 'Hiện ghi chú đơn hàng'],
               ['showSignature', 'Hiện ô chữ ký'],
             ] as const
           ).map(([fieldKey, fieldLabel]) => (
@@ -267,7 +407,7 @@ export function ShopSettingsAdminPanel({
                 type="checkbox"
                 checked={tpl[fieldKey]}
                 onChange={(e) =>
-                  updatePrintTemplate(which, { [fieldKey]: e.target.checked })
+                  updateUnifiedPrintTemplate({ [fieldKey]: e.target.checked })
                 }
                 className="rounded border-slate-300 text-blue-700"
               />
@@ -820,11 +960,7 @@ export function ShopSettingsAdminPanel({
       {activeSubTab === 'print' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           <div className="xl:col-span-6 space-y-5">
-            {renderTemplateEditor('Mẫu in Phiếu đặt hàng', 'orderTemplate')}
-            {renderTemplateEditor(
-              'Mẫu in Hóa đơn bán hàng',
-              'invoiceTemplate',
-            )}
+            {renderUnifiedPrintEditor()}
           </div>
 
           <div className="xl:col-span-6 bg-white border border-slate-200 rounded-xl p-4 space-y-3">
@@ -845,7 +981,7 @@ export function ShopSettingsAdminPanel({
                       : 'text-slate-600'
                   }`}
                 >
-                  Phiếu đặt hàng
+                  Hóa đơn đặt hàng
                 </button>
                 <button
                   type="button"
@@ -865,7 +1001,7 @@ export function ShopSettingsAdminPanel({
               <iframe
                 title="Xem trước mẫu in"
                 srcDoc={previewHtml}
-                className="w-full h-[540px] bg-white rounded border border-slate-200"
+                className="w-full h-[640px] bg-white rounded border border-slate-200"
               />
             </div>
           </div>

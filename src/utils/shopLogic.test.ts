@@ -182,8 +182,11 @@ import {
 } from './adminExcelLogic';
 import {
   buildOrderPrintHtml,
+  clampK80PaperWidthMm,
   DEFAULT_SHOP_SETTINGS,
   formatFacebookHref,
+  formatOrderDayMonth,
+  formatVndInWords,
   formatZaloHref,
   normalizeShopSettings,
 } from './shopSettings';
@@ -3473,12 +3476,58 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
   };
 
   const orderHtml = buildOrderPrintHtml(sampleOrder, DEFAULT_SHOP_SETTINGS, 'order');
-  assert.ok(orderHtml.includes(DEFAULT_SHOP_SETTINGS.orderTemplate.title));
+  assert.ok(orderHtml.includes('HÓA ĐƠN ĐẶT HÀNG'));
   assert.ok(orderHtml.includes('80mm'));
   assert.ok(orderHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt; Chị Lan'));
   assert.equal(orderHtml.includes('<script>alert(1)</script>'), false);
-  assert.ok(orderHtml.includes('Bút bi gel'));
-  assert.ok(orderHtml.includes('Chuyển khoản (VIB)'));
+  assert.ok(orderHtml.includes('DH-1201-0900-AB - Ngày 01/12'));
+  assert.ok(
+    orderHtml.includes(
+      '&lt;script&gt;alert(1)&lt;/script&gt; Chị Lan - CT2.0808 Chung cư BCA - 0912345678',
+    ),
+  );
+  assert.equal(orderHtml.includes('Hình thức:'), false);
+  assert.equal(orderHtml.includes('Điểm nhận:'), false);
+  assert.ok(orderHtml.includes('Bút bi gel - Mực xanh (Cây)'));
+  assert.ok(orderHtml.includes('Đơn giá'));
+  assert.ok(orderHtml.includes('Thành tiền'));
+  assert.ok(orderHtml.includes('Tổng tiền hàng:'));
+  assert.ok(orderHtml.includes('Giảm giá :'));
+  assert.ok(orderHtml.includes('Phụ phí (Giao hàng):'));
+  assert.ok(orderHtml.includes('Tổng thanh toán:'));
+  assert.ok(orderHtml.includes('(Năm mươi lăm nghìn đồng)'));
+  assert.ok(orderHtml.includes('<svg '));
+  assert.ok(orderHtml.includes(DEFAULT_SHOP_SETTINGS.bankAccountNumber));
+
+  const invoiceDefaultHtml = buildOrderPrintHtml(
+    sampleOrder,
+    DEFAULT_SHOP_SETTINGS,
+    'invoice',
+  );
+  assert.ok(invoiceDefaultHtml.includes('HÓA ĐƠN BÁN HÀNG'));
+  assert.ok(invoiceDefaultHtml.includes('80mm'));
+
+  // K80 paper width clamping & proportional scaling (55..90mm)
+  assert.equal(clampK80PaperWidthMm(40), 55);
+  assert.equal(clampK80PaperWidthMm(58), 58);
+  assert.equal(clampK80PaperWidthMm(120), 90);
+  const scaled58Settings = normalizeShopSettings({
+    orderTemplate: {
+      paperSize: 'K80',
+      paperWidthMm: 58,
+      headerText: 'Subtitle thử nghiệm',
+    },
+  });
+  const scaled58Html = buildOrderPrintHtml(sampleOrder, scaled58Settings, 'order');
+  assert.ok(scaled58Html.includes('size: 58mm auto'));
+  assert.ok(scaled58Html.includes('width: 58mm'));
+  assert.ok(scaled58Html.includes('Subtitle thử nghiệm'));
+
+  // Vietnamese number in words & DD/MM helper checks
+  assert.equal(formatVndInWords(0), 'Không đồng');
+  assert.equal(formatVndInWords(76000), 'Bảy mươi sáu nghìn đồng');
+  assert.equal(formatVndInWords(105000), 'Một trăm linh năm nghìn đồng');
+  assert.equal(formatOrderDayMonth({ createdAt: '5/2/2026, 08:15' }), '05/02');
 
   const customInvoiceSettings = normalizeShopSettings({
     invoiceTemplate: {
@@ -3492,6 +3541,8 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
   assert.ok(invoiceHtml.includes('HÓA ĐƠN TEST'));
   assert.ok(invoiceHtml.includes('210mm'));
   assert.equal(invoiceHtml.includes('CT2.0808 Chung cư BCA'), false);
+  assert.equal(invoiceHtml.includes('0912345678'), false);
+  assert.ok(invoiceHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt; Chị Lan'));
   assert.equal(invoiceHtml.includes(DEFAULT_SHOP_SETTINGS.bankAccountNumber), false);
 });
 
