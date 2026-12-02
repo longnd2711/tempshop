@@ -2170,3 +2170,75 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
 
   return result;
 }
+
+export type BulkCategoryVatMode = 'keep' | 'set' | 'clear';
+export type BulkCategoryActiveMode = 'keep' | 'show' | 'hide';
+
+export interface BulkCategoryUpdateInput {
+  categoryIds: string[];
+  vatMode?: BulkCategoryVatMode;
+  vatValue?: string;
+  activeMode: BulkCategoryActiveMode;
+}
+
+export function buildBulkCategoryUpdatePayload(
+  input: BulkCategoryUpdateInput,
+): {
+  categoryIds: string[];
+  vatPercent?: number | null;
+  isActive?: boolean;
+  errorMessage?: string;
+} {
+  const cleanIds = Array.from(
+    new Set(input.categoryIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (cleanIds.length === 0) {
+    return {
+      categoryIds: [],
+      errorMessage: 'Vui lòng chọn ít nhất 1 nhóm hàng để cập nhật.',
+    };
+  }
+
+  const result: {
+    categoryIds: string[];
+    vatPercent?: number | null;
+    isActive?: boolean;
+  } = {
+    categoryIds: cleanIds,
+  };
+
+  const vatMode = input.vatMode ?? 'keep';
+  if (vatMode === 'clear') {
+    result.vatPercent = null;
+  } else if (vatMode === 'set') {
+    const rawVat = (input.vatValue ?? '').trim();
+    if (!rawVat) {
+      return {
+        categoryIds: cleanIds,
+        errorMessage: 'Vui lòng nhập % thuế GTGT (VAT) hợp lệ từ 0 đến 100.',
+      };
+    }
+    const parsedVat = parseNullableVatPercent(rawVat);
+    if (!parsedVat.isValid || parsedVat.value === null) {
+      return {
+        categoryIds: cleanIds,
+        errorMessage: '% thuế GTGT (VAT) phải nằm trong khoảng 0 đến 100.',
+      };
+    }
+    result.vatPercent = parsedVat.value;
+  }
+
+  if (input.activeMode === 'show') result.isActive = true;
+  else if (input.activeMode === 'hide') result.isActive = false;
+
+  if (result.vatPercent === undefined && result.isActive === undefined) {
+    return {
+      categoryIds: cleanIds,
+      errorMessage:
+        'Vui lòng chọn ít nhất 1 thay đổi (% thuế GTGT hoặc Trạng thái hiển thị).',
+    };
+  }
+
+  return result;
+}
+

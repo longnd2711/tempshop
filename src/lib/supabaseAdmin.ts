@@ -699,6 +699,99 @@ export async function deleteAdminCategory(
   }
 }
 
+export async function bulkUpdateAdminCategories(input: {
+  categoryIds: string[];
+  vatPercent?: number | null;
+  isActive?: boolean;
+}): Promise<{ updatedCount: number; errorMessage?: string }> {
+  const remoteIds = Array.from(
+    new Set(input.categoryIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteIds.length === 0) {
+    return { updatedCount: 0, errorMessage: 'Không có nhóm hàng hợp lệ để cập nhật.' };
+  }
+
+  const { supabaseUrl, supabaseAnonKey, categoriesTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { updatedCount: 0, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  const payload: Record<string, unknown> = {};
+  if (input.vatPercent !== undefined) {
+    payload.vat_percent =
+      input.vatPercent !== null && Number.isFinite(Number(input.vatPercent))
+        ? Math.min(100, Math.max(0, Number(Number(input.vatPercent).toFixed(2))))
+        : null;
+  }
+  if (typeof input.isActive === 'boolean') {
+    payload.is_active = input.isActive;
+  }
+
+  if (Object.keys(payload).length === 0) {
+    return { updatedCount: 0, errorMessage: 'Chưa có trường nào được chọn để cập nhật.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { error } = await supabase
+      .from(categoriesTable)
+      .update(payload)
+      .in('id', remoteIds);
+
+    if (error && /vat_percent/i.test(error.message)) {
+      return {
+        updatedCount: 0,
+        errorMessage:
+          'Bảng categories trên Supabase chưa có cột vat_percent. Vui lòng chạy file db_creat/upgrade_schema_12.sql trong Supabase SQL Editor.',
+      };
+    }
+
+    if (error) {
+      return { updatedCount: 0, errorMessage: error.message };
+    }
+    return { updatedCount: remoteIds.length };
+  } catch (err) {
+    return {
+      updatedCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi cập nhật hàng loạt nhóm hàng',
+    };
+  }
+}
+
+export async function bulkDeleteAdminCategories(
+  categoryIds: string[],
+): Promise<{ deletedCount: number; errorMessage?: string }> {
+  const remoteIds = Array.from(
+    new Set(categoryIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
+  );
+  if (remoteIds.length === 0) {
+    return { deletedCount: 0, errorMessage: 'Không có nhóm hàng hợp lệ để xóa.' };
+  }
+  const { supabaseUrl, supabaseAnonKey, categoriesTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { deletedCount: 0, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { error } = await supabase
+      .from(categoriesTable)
+      .delete()
+      .in('id', remoteIds);
+    if (error) {
+      return { deletedCount: 0, errorMessage: error.message };
+    }
+    return { deletedCount: remoteIds.length };
+  } catch (err) {
+    return {
+      deletedCount: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi xóa hàng loạt nhóm hàng',
+    };
+  }
+}
+
 export async function fetchAdminProducts(
   categories: CategoryNode[] = [],
 ): Promise<{

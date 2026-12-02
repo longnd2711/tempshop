@@ -57,6 +57,7 @@ import {
   mapSupabaseUserProfileRow,
 } from '../lib/supabaseAdmin';
 import {
+  buildBulkCategoryUpdatePayload,
   buildBulkProductUpdatePayload,
   buildMergedCustomerPreview,
   buildNeedImportCandidates,
@@ -3897,3 +3898,61 @@ test('buildBulkProductUpdatePayload validates and builds category, VAT %, homepa
     }).errorMessage,
   );
 });
+
+test('buildBulkCategoryUpdatePayload validates and builds VAT % and storefront visibility for selected categories', () => {
+  const validCatBulk = buildBulkCategoryUpdatePayload({
+    categoryIds: ['cat-1', 'cat-2', 'cat-1'],
+    vatMode: 'set',
+    vatValue: '8.5',
+    activeMode: 'hide',
+  });
+  assert.equal(validCatBulk.errorMessage, undefined);
+  assert.deepEqual(validCatBulk.categoryIds, ['cat-1', 'cat-2']);
+  assert.equal(validCatBulk.vatPercent, 8.5);
+  assert.equal(validCatBulk.isActive, false);
+
+  const clearCatVat = buildBulkCategoryUpdatePayload({
+    categoryIds: ['cat-1'],
+    vatMode: 'clear',
+    activeMode: 'show',
+  });
+  assert.equal(clearCatVat.errorMessage, undefined);
+  assert.equal(clearCatVat.vatPercent, null);
+  assert.equal(clearCatVat.isActive, true);
+
+  assert.ok(
+    buildBulkCategoryUpdatePayload({
+      categoryIds: [],
+      vatMode: 'set',
+      vatValue: '10',
+      activeMode: 'keep',
+    }).errorMessage,
+  );
+
+  assert.ok(
+    buildBulkCategoryUpdatePayload({
+      categoryIds: ['cat-1'],
+      vatMode: 'set',
+      vatValue: '150',
+      activeMode: 'keep',
+    }).errorMessage,
+  );
+
+  assert.ok(
+    buildBulkCategoryUpdatePayload({
+      categoryIds: ['cat-1'],
+      vatMode: 'set',
+      vatValue: '',
+      activeMode: 'keep',
+    }).errorMessage,
+  );
+
+  assert.ok(
+    buildBulkCategoryUpdatePayload({
+      categoryIds: ['cat-1'],
+      vatMode: 'keep',
+      activeMode: 'keep',
+    }).errorMessage,
+  );
+});
+

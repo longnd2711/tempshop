@@ -904,15 +904,19 @@ export function StaffPosPanel({
             </p>
           )}
 
-          {/* Product Quick-Pick List (gọn 3-5 sản phẩm) */}
+          {/* Product Quick-Pick List (5 dòng có cuộn trên màn hẹp, hiển thị tất cả trên màn rộng) */}
           <div className="border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] text-slate-600">
               <span className="font-semibold text-slate-700">
                 Chọn sản phẩm ({filteredProducts.length})
               </span>
-              <span>Cuộn để xem thêm</span>
+              <span className="lg:hidden">Cuộn để xem thêm (5 món)</span>
+              <span className="hidden lg:inline">Hiển thị tất cả sản phẩm</span>
             </div>
-            <div className="divide-y divide-slate-200 max-h-[248px] overflow-y-auto">
+            <div
+              data-testid="pos-product-list"
+              className="divide-y divide-slate-200 max-h-[252px] overflow-y-auto lg:max-h-none lg:overflow-visible"
+            >
               {filteredProducts.length === 0 ? (
                 <div className="py-8 px-4 text-center">
                   <p className="text-sm font-medium text-slate-800">

@@ -4,7 +4,6 @@ import {
   FolderSearch,
   FolderTree,
   Package,
-  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -14,7 +13,9 @@ import {
 import { getGoogleDriveAccessToken } from '../lib/googleDriveAuth';
 import { renameDriveFilesForSkuChange } from '../lib/googleDriveSync';
 import {
+  bulkDeleteAdminCategories,
   bulkDeleteAdminProducts,
+  bulkUpdateAdminCategories,
   bulkUpdateAdminProducts,
   deleteAdminCategory,
   deleteAdminProduct,
@@ -36,6 +37,7 @@ import {
   parseProductsImportWorkbook,
 } from '../utils/adminExcelLogic';
 import {
+  buildBulkCategoryUpdatePayload,
   buildBulkProductUpdatePayload,
   formatVariantsInput,
   matchesProductStockFilter,
@@ -45,6 +47,8 @@ import {
   parseVariantsInput,
   resolveProductVatPercent,
   slugifyVietnamese,
+  type BulkCategoryActiveMode,
+  type BulkCategoryVatMode,
   type BulkProductActiveMode,
   type BulkProductBaseUnitMode,
   type BulkProductCategoryMode,
@@ -200,6 +204,15 @@ export function ProductsAdminPanel({
   const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<
     string | null
   >(null);
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
+  const [bulkCatVatMode, setBulkCatVatMode] =
+    useState<BulkCategoryVatMode>('keep');
+  const [bulkCatVatVal, setBulkCatVatVal] = useState('');
+  const [bulkCatActiveMode, setBulkCatActiveMode] =
+    useState<BulkCategoryActiveMode>('keep');
+  const [isBulkCategoryApplying, setIsBulkCategoryApplying] = useState(false);
+  const [confirmBulkCategoryDelete, setConfirmBulkCategoryDelete] =
+    useState(false);
 
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
@@ -246,6 +259,41 @@ export function ProductsAdminPanel({
     }
     return result;
   }, [categories]);
+
+  const validSelectedCategoryIds = useMemo(() => {
+    const existingSet = new Set(categories.map((c) => c.id));
+    return selectedCategoryIds.filter((id) => existingSet.has(id));
+  }, [categories, selectedCategoryIds]);
+
+  const selectedCategoryIdSet = useMemo(
+    () => new Set(validSelectedCategoryIds),
+    [validSelectedCategoryIds],
+  );
+
+  const allCategoriesSelected =
+    orderedCategories.length > 0 &&
+    orderedCategories.every(({ category }) =>
+      selectedCategoryIdSet.has(category.id),
+    );
+
+  const toggleSelectAllCategories = () => {
+    const allIds = orderedCategories.map(({ category }) => category.id);
+    if (allCategoriesSelected) {
+      setSelectedCategoryIds([]);
+    } else {
+      setSelectedCategoryIds(allIds);
+    }
+    setConfirmBulkCategoryDelete(false);
+  };
+
+  const toggleSelectCategory = (categoryId: string) => {
+    setSelectedCategoryIds((prev) =>
+      prev.includes(categoryId)
+        ? prev.filter((id) => id !== categoryId)
+        : [...prev, categoryId],
+    );
+    setConfirmBulkCategoryDelete(false);
+  };
 
   const filteredProducts = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
@@ -636,6 +684,7 @@ export function ProductsAdminPanel({
       ...EMPTY_CATEGORY_FORM,
       sortOrder: String(categories.length + 1),
     });
+    setConfirmDeleteCategoryId(null);
     setCategoryError(null);
     setIsCategoryFormOpen(true);
   };
@@ -654,6 +703,7 @@ export function ProductsAdminPanel({
           : '',
       isActive: cat.isActive,
     });
+    setConfirmDeleteCategoryId(null);
     setCategoryError(null);
     setIsCategoryFormOpen(true);
   };
@@ -705,15 +755,72 @@ export function ProductsAdminPanel({
     }
   };
 
-  const handleDeleteCategory = async (cat: CategoryNode) => {
-    const res = await deleteAdminCategory(cat.id);
+  const handleDeleteCategoryById = async (
+    categoryId: string,
+    categoryName: string,
+  ) => {
+    const res = await deleteAdminCategory(categoryId);
     setConfirmDeleteCategoryId(null);
     if (res.errorMessage) {
-      setStatusFeedback(`Không thể xóa nhóm hàng: ${res.errorMessage}`);
+      setCategoryError(`Không thể xóa nhóm hàng: ${res.errorMessage}`);
       return;
     }
-    setStatusFeedback(`Đã xóa nhóm hàng "${cat.name}".`);
+    setIsCategoryFormOpen(false);
+    setSelectedCategoryIds((prev) => prev.filter((id) => id !== categoryId));
+    setStatusFeedback(`Đã xóa nhóm hàng "${categoryName}".`);
     await onRefresh();
+  };
+
+  const handleApplyBulkCategoryUpdate = async () => {
+    const built = buildBulkCategoryUpdatePayload({
+      categoryIds: validSelectedCategoryIds,
+      vatMode: bulkCatVatMode,
+      vatValue: bulkCatVatVal,
+      activeMode: bulkCatActiveMode,
+    });
+    if (built.errorMessage) {
+      setStatusFeedback(built.errorMessage);
+      return;
+    }
+
+    setIsBulkCategoryApplying(true);
+    try {
+      const res = await bulkUpdateAdminCategories(built);
+      if (res.errorMessage) {
+        setStatusFeedback(
+          `Không thể cập nhật hàng loạt nhóm hàng: ${res.errorMessage}`,
+        );
+        return;
+      }
+      setStatusFeedback(
+        `Đã cập nhật hàng loạt ${res.updatedCount} nhóm hàng.`,
+      );
+      setSelectedCategoryIds([]);
+      setBulkCatVatMode('keep');
+      setBulkCatVatVal('');
+      setBulkCatActiveMode('keep');
+      await onRefresh();
+    } finally {
+      setIsBulkCategoryApplying(false);
+    }
+  };
+
+  const handleBulkDeleteCategories = async () => {
+    if (validSelectedCategoryIds.length === 0) return;
+    setIsBulkCategoryApplying(true);
+    try {
+      const res = await bulkDeleteAdminCategories(validSelectedCategoryIds);
+      setConfirmBulkCategoryDelete(false);
+      if (res.errorMessage) {
+        setStatusFeedback(`Không thể xóa nhóm hàng: ${res.errorMessage}`);
+        return;
+      }
+      setStatusFeedback(`Đã xóa ${res.deletedCount} nhóm hàng đã chọn.`);
+      setSelectedCategoryIds([]);
+      await onRefresh();
+    } finally {
+      setIsBulkCategoryApplying(false);
+    }
   };
 
   return (
@@ -1413,120 +1520,239 @@ export function ProductsAdminPanel({
           </div>
         </div>
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-          {orderedCategories.length === 0 ? (
-            <div className="py-12 px-6 text-center">
-              <p className="font-display text-base font-semibold text-slate-900">
-                Chưa có nhóm hàng nào
-              </p>
-              <p className="mt-1 text-sm text-slate-500">
-                Nhấn &quot;Thêm nhóm hàng&quot; để khởi tạo danh mục sản phẩm.
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Tên nhóm hàng</th>
-                    <th className="py-3 px-4">Nhóm cha</th>
-                    <th className="py-3 px-4">Slug</th>
-                    <th className="py-3 px-4 text-center">Thuế VAT</th>
-                    <th className="py-3 px-4 text-center">Thứ tự</th>
-                    <th className="py-3 px-4">Trạng thái</th>
-                    <th className="py-3 px-4 text-right">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 text-sm">
-                  {orderedCategories.map(({ category, depth }) => {
-                    const parentName = category.parentId
-                      ? categoryById.get(category.parentId)?.name ?? '—'
-                      : 'Nhóm gốc';
-                    return (
-                      <tr
-                        key={category.id}
-                        className="hover:bg-slate-50/70 align-middle"
+        <div className="space-y-4">
+          {validSelectedCategoryIds.length > 0 && (
+            <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-bold text-blue-900">
+                    Đã chọn {validSelectedCategoryIds.length} nhóm hàng
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCategoryIds([]);
+                      setConfirmBulkCategoryDelete(false);
+                    }}
+                    className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                  >
+                    Bỏ chọn
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isBulkCategoryApplying}
+                    onClick={() => void handleApplyBulkCategoryUpdate()}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {isBulkCategoryApplying
+                        ? 'Đang cập nhật...'
+                        : `Áp dụng sửa (${validSelectedCategoryIds.length} nhóm)`}
+                    </span>
+                  </button>
+
+                  {confirmBulkCategoryDelete ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBulkCategoryApplying}
+                        onClick={() => void handleBulkDeleteCategories()}
+                        className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer disabled:opacity-60"
                       >
-                        <td className="py-3 px-4 font-semibold text-slate-900">
-                          <span style={{ paddingLeft: `${depth * 18}px` }}>
-                            {depth > 0 ? '└ ' : ''}
-                            {category.name}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-600">
-                          {parentName}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs text-slate-600">
-                          {category.slug}
-                        </td>
-                        <td className="py-3 px-4 text-center tabular-nums text-xs font-semibold text-slate-700">
-                          {category.vatPercent !== null &&
-                          category.vatPercent !== undefined
-                            ? `${category.vatPercent}%`
-                            : '—'}
-                        </td>
-                        <td className="py-3 px-4 text-center tabular-nums text-slate-700">
-                          {category.sortOrder}
-                        </td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={`inline-flex px-2.5 py-0.5 text-xs font-semibold rounded-md border ${
-                              category.isActive
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                : 'bg-slate-100 text-slate-600 border-slate-200'
-                            }`}
-                          >
-                            {category.isActive ? 'Hiển thị' : 'Đang ẩn'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {confirmDeleteCategoryId === category.id ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteCategory(category)}
-                                className="px-2.5 py-1 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
-                              >
-                                Xác nhận xóa
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteCategoryId(null)}
-                                className="px-2 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                              >
-                                Hủy
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => openEditCategory(category)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>Sửa</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmDeleteCategoryId(category.id)
-                                }
-                                aria-label={`Xóa nhóm ${category.name}`}
-                                className="inline-flex items-center p-1.5 text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                        Xác nhận xóa {validSelectedCategoryIds.length} nhóm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkCategoryDelete(false)}
+                        className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBulkCategoryApplying}
+                      onClick={() => setConfirmBulkCategoryDelete(true)}
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Xóa hàng loạt</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Cài đặt % thuế GTGT (VAT)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Chế độ cài đặt thuế GTGT nhóm hàng loạt"
+                      value={bulkCatVatMode}
+                      onChange={(e) =>
+                        setBulkCatVatMode(e.target.value as BulkCategoryVatMode)
+                      }
+                      className="flex-1 min-h-[36px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                    >
+                      <option value="keep">Giữ nguyên</option>
+                      <option value="set">Đặt % GTGT</option>
+                      <option value="clear">Xóa % thuế GTGT</option>
+                    </select>
+                    {bulkCatVatMode === 'set' && (
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        aria-label="Nhập phần trăm thuế GTGT nhóm hàng loạt"
+                        value={bulkCatVatVal}
+                        onChange={(e) => setBulkCatVatVal(e.target.value)}
+                        placeholder="VD: 8"
+                        className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Hiển thị trên cửa hàng
+                  </label>
+                  <select
+                    aria-label="Sửa trạng thái hiển thị nhóm hàng loạt"
+                    value={bulkCatActiveMode}
+                    onChange={(e) =>
+                      setBulkCatActiveMode(
+                        e.target.value as BulkCategoryActiveMode,
+                      )
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="keep">Giữ nguyên</option>
+                    <option value="show">Hiển thị trên cửa hàng</option>
+                    <option value="hide">Ẩn khỏi cửa hàng</option>
+                  </select>
+                </div>
+              </div>
             </div>
           )}
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+            {orderedCategories.length === 0 ? (
+              <div className="py-12 px-6 text-center">
+                <p className="font-display text-base font-semibold text-slate-900">
+                  Chưa có nhóm hàng nào
+                </p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Nhấn &quot;Thêm nhóm hàng&quot; để khởi tạo danh mục sản phẩm.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allCategoriesSelected}
+                          onChange={toggleSelectAllCategories}
+                          aria-label="Chọn tất cả nhóm hàng"
+                          className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                        />
+                      </th>
+                      <th className="py-3 px-4">Tên nhóm hàng</th>
+                      <th className="py-3 px-4">Nhóm cha</th>
+                      <th className="py-3 px-4">Slug</th>
+                      <th className="py-3 px-4 text-center">Thuế GTGT</th>
+                      <th className="py-3 px-4 text-center">Thứ tự</th>
+                      <th className="py-3 px-4">Trạng thái</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-sm">
+                    {orderedCategories.map(({ category, depth }) => {
+                      const parentName = category.parentId
+                        ? categoryById.get(category.parentId)?.name ?? '—'
+                        : 'Nhóm gốc';
+                      const isSelected = selectedCategoryIdSet.has(category.id);
+                      const isInactive = !category.isActive;
+                      return (
+                        <tr
+                          key={category.id}
+                          onClick={() => openEditCategory(category)}
+                          title="Nhấn để chỉnh sửa nhóm hàng"
+                          className={`align-middle cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-blue-50/70'
+                              : isInactive
+                                ? 'bg-slate-100 text-slate-500 hover:bg-slate-200/70'
+                                : 'hover:bg-blue-50/40'
+                          }`}
+                        >
+                          <td
+                            className="py-3 px-3 text-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectCategory(category.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`Chọn nhóm hàng ${category.name}`}
+                              className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-slate-900">
+                            <span style={{ paddingLeft: `${depth * 18}px` }}>
+                              {depth > 0 ? '└ ' : ''}
+                              {category.name}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-600">
+                            {parentName}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-slate-600">
+                            {category.slug}
+                          </td>
+                          <td className="py-3 px-4 text-center tabular-nums text-xs font-semibold text-slate-700">
+                            {category.vatPercent !== null &&
+                            category.vatPercent !== undefined ? (
+                              <span className="inline-flex px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 border border-blue-200">
+                                {category.vatPercent}%
+                              </span>
+                            ) : (
+                              <span className="text-slate-400 font-normal">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-center tabular-nums text-slate-700">
+                            {category.sortOrder}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`inline-flex px-2.5 py-0.5 text-xs font-semibold rounded-md border ${
+                                category.isActive
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              {category.isActive ? 'Hiển thị' : 'Đang ẩn'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -2234,22 +2460,62 @@ export function ProductsAdminPanel({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setIsCategoryFormOpen(false)}
-                  className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSavingCategory}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
-                >
-                  <Check className="w-4 h-4" aria-hidden="true" />
-                  <span>{isSavingCategory ? 'Đang lưu...' : 'Lưu nhóm hàng'}</span>
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-200">
+                <div>
+                  {categoryForm.id &&
+                    (confirmDeleteCategoryId === categoryForm.id ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteCategoryById(
+                              categoryForm.id!,
+                              categoryForm.name || categoryForm.slug,
+                            )
+                          }
+                          className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer"
+                        >
+                          Xác nhận xóa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCategoryId(null)}
+                          className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                        >
+                          Hủy xóa
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDeleteCategoryId(categoryForm.id!)
+                        }
+                        className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        <span>Xóa nhóm hàng</span>
+                      </button>
+                    ))}
+                </div>
+
+                <div className="flex items-center gap-2.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setIsCategoryFormOpen(false)}
+                    className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingCategory}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    <Check className="w-4 h-4" aria-hidden="true" />
+                    <span>{isSavingCategory ? 'Đang lưu...' : 'Lưu nhóm hàng'}</span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>
