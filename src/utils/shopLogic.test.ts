@@ -3417,6 +3417,8 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
     zaloPhone: '0916 319 452',
     infoCards: [
       { id: 'evening-delivery', title: 'Giao nhanh', description: 'Tối 19h', visible: false },
+      { id: 'pickup-ct2', title: 'Old card 2', description: 'Desc 2', visible: true },
+      { id: 'payment-direct', title: 'Old card 3', description: 'Desc 3', visible: true },
     ],
     invoiceTemplate: {
       paperSize: 'A5',
@@ -3424,9 +3426,9 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
     },
   });
   assert.equal(normalized.shopName, 'VPP Test');
-  assert.equal(normalized.infoCards.length, 3);
+  assert.equal(normalized.infoCards.length, 1);
   assert.equal(normalized.infoCards[0].visible, false);
-  assert.equal(normalized.infoCards[1].id, 'pickup-ct2');
+  assert.equal(normalized.infoCards[0].id, 'evening-delivery');
   assert.equal(normalized.invoiceTemplate.paperSize, 'A5');
   assert.equal(normalized.invoiceTemplate.showBankQr, false);
   assert.equal(normalized.orderTemplate.paperSize, 'K80');

@@ -42,15 +42,19 @@ export function StoreInfoSection({
               )}
 
               {visibleCards.length > 0 && (
-                <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div
+                  className={`mt-6 grid grid-cols-1 ${
+                    visibleCards.length > 1 ? 'sm:grid-cols-2' : ''
+                  } gap-4`}
+                >
                   {visibleCards.map(({ card, index }) => {
                     const Icon = cardIcons[index] ?? MapPin;
-                    const isWideCard = index === 2;
+                    const isWideCard = visibleCards.length === 1 || index === 2;
                     return (
                       <div
                         key={card.id}
                         className={`p-5 bg-white border border-slate-200 rounded-xl ${
-                          isWideCard ? 'sm:col-span-2' : ''
+                          isWideCard && visibleCards.length > 1 ? 'sm:col-span-2' : ''
                         }`}
                       >
                         <div className="flex items-center gap-2.5 text-slate-900 font-semibold text-sm">

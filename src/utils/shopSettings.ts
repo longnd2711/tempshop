@@ -48,20 +48,6 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
       description:
         'Miễn phí ship Chung cư Chiến Sĩ Bộ Công An, Green Star, An Bình. Giao điểm khác hoặc giờ hành chính vui lòng liên hệ shop.',
     },
-    {
-      id: 'pickup-ct2',
-      visible: true,
-      title: 'Soạn sẵn nhận tại CT2.1111',
-      description:
-        'Đặt trước để shop đóng gói sẵn. Shop sẽ nhắn ngay khi sẵn chuẩn bị xong.',
-    },
-    {
-      id: 'payment-direct',
-      visible: true,
-      title: 'Điểm nhận hàng trực tiếp: CT2.1111 · Zalo 0916 319 452',
-      description:
-        'Giao hàng buổi tối 19:00 – 22:00 hằng ngày · Hỗ trợ chuyển khoản VIB hoặc thanh toán tiền mặt khi nhận hàng (COD).',
-    },
   ],
   showQuickOrderCard: true,
   quickOrderTitle: 'Đặt hàng nhanh',

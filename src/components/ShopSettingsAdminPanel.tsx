@@ -810,7 +810,11 @@ export function ShopSettingsAdminPanel({
               />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+            <div
+              className={`grid grid-cols-1 ${
+                draft.infoCards.length > 1 ? 'md:grid-cols-3' : ''
+              } gap-4 pt-2`}
+            >
               {draft.infoCards.map((card, idx) => (
                 <div
                   key={card.id}

@@ -13,7 +13,6 @@ import type {
   CheckoutErrors,
   CheckoutFormData,
   CustomerRecord,
-  DeliveryMethod,
   OrderRecord,
   ShopSettings,
 } from '../types/shop';
@@ -143,7 +142,7 @@ function buildInitialCheckoutForm(isAuthenticated: boolean): CheckoutFormData {
       phone: saved.phone,
       address: saved.address,
       note: '',
-      deliveryMethod: saved.deliveryMethod,
+      deliveryMethod: 'delivery',
       paymentMethod: 'transfer',
     };
   }
@@ -228,7 +227,7 @@ export function CartDrawer({
 
   if (!isOpen) return null;
 
-  const summary = calculateCartSummary(items, form.deliveryMethod);
+  const summary = calculateCartSummary(items, 'delivery');
 
   const handleFieldChange = <K extends keyof CheckoutFormData>(
     key: K,
@@ -256,7 +255,12 @@ export function CartDrawer({
     event.preventDefault();
     if (items.length === 0) return;
 
-    const validationErrors = validateCheckoutForm(form, {
+    const checkoutForm: CheckoutFormData = {
+      ...form,
+      deliveryMethod: 'delivery',
+    };
+
+    const validationErrors = validateCheckoutForm(checkoutForm, {
       allowEmptyPhone: isAuthenticated,
     });
     if (Object.keys(validationErrors).length > 0) {
@@ -277,12 +281,9 @@ export function CartDrawer({
       createdAtIso: now.toISOString(),
       customerName: form.customerName.trim(),
       phone: form.phone.replace(/[\s.-]/g, '').trim(),
-      address:
-        form.deliveryMethod === 'pickup'
-          ? shopSettings.pickupButtonLabel || `Nhận tại ${shopSettings.pickupAddress}`
-          : form.address.trim(),
+      address: form.address.trim(),
       note: form.note.trim(),
-      deliveryMethod: form.deliveryMethod,
+      deliveryMethod: 'delivery',
       paymentMethod: 'transfer',
       items: [...items],
       subtotal: summary.subtotal,
@@ -300,7 +301,7 @@ export function CartDrawer({
     if (!isAuthenticated) {
       saveGuestCheckout({
         customerName: order.customerName,
-        deliveryMethod: order.deliveryMethod,
+        deliveryMethod: 'delivery',
         phone: order.phone,
         address: form.address.trim(),
       });
@@ -390,7 +391,7 @@ export function CartDrawer({
                       Đặt hàng thành công · Mã {confirmedOrder.orderCode}
                     </p>
                     <p className="mt-1 text-sm text-emerald-800">
-                      Shop đã tiếp nhận lúc {confirmedOrder.createdAt} và sẽ giao trong khung giờ {shopSettings.deliveryHours} hoặc nhắn báo ngay khi soạn xong tại {shopSettings.pickupAddress}.
+                      Shop đã tiếp nhận lúc {confirmedOrder.createdAt} và sẽ giao tận nơi trong khung giờ {shopSettings.deliveryHours}.
                     </p>
                   </div>
                 </div>
@@ -581,37 +582,6 @@ export function CartDrawer({
                   ) : null}
                 </div>
 
-                <div>
-                  <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Hình thức nhận hàng
-                  </span>
-                  <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-lg">
-                    {(
-                      [
-                        { id: 'delivery', label: 'Giao tận nơi' },
-                        {
-                          id: 'pickup',
-                          label:
-                            shopSettings.pickupButtonLabel ||
-                            `Nhận tại ${shopSettings.pickupAddress}`,
-                        },
-                      ] as { id: DeliveryMethod; label: string }[]
-                    ).map((option) => (
-                      <button
-                        key={option.id}
-                        type="button"
-                        onClick={() => handleFieldChange('deliveryMethod', option.id)}
-                        className={`py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                          form.deliveryMethod === option.id
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
 
                 <div>
                   <label
@@ -689,32 +659,30 @@ export function CartDrawer({
                   )}
                 </div>
 
-                {form.deliveryMethod === 'delivery' && (
-                  <div>
-                    <label
-                      htmlFor="checkout-address"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      Địa chỉ giao hàng *
-                    </label>
-                    <input
-                      id="checkout-address"
-                      type="text"
-                      required
-                      value={form.address}
-                      onChange={(e) =>
-                        handleFieldChange('address', e.target.value)
-                      }
-                      placeholder="Ví dụ: Phòng 1205 tòa CT2 Green Star..."
-                      className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
-                    />
-                    {errors.address && (
-                      <p role="alert" className="mt-1 text-xs text-red-600">
-                        {errors.address}
-                      </p>
-                    )}
-                  </div>
-                )}
+                <div>
+                  <label
+                    htmlFor="checkout-address"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Địa chỉ giao hàng *
+                  </label>
+                  <input
+                    id="checkout-address"
+                    type="text"
+                    required
+                    value={form.address}
+                    onChange={(e) =>
+                      handleFieldChange('address', e.target.value)
+                    }
+                    placeholder="Ví dụ: Phòng 1205 tòa CT2 Green Star..."
+                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
+                  />
+                  {errors.address && (
+                    <p role="alert" className="mt-1 text-xs text-red-600">
+                      {errors.address}
+                    </p>
+                  )}
+                </div>
 
                 <BankTransferQR
                   amount={summary.total}
