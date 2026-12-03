@@ -541,7 +541,6 @@ export const CUSTOMER_EXCEL_HEADERS = [
   'Số tài khoản',
   'Ngân hàng',
   'Email',
-  'Hạn mức công nợ',
   'Ghi chú',
 ];
 
@@ -557,7 +556,6 @@ export function buildCustomerSampleRows(): Record<string, unknown>[] {
       'Số tài khoản': '',
       'Ngân hàng': '',
       Email: 'lan.nguyen@example.com',
-      'Hạn mức công nợ': 1000000,
       'Ghi chú': 'Thường nhận hàng buổi tối sau 19h30',
     },
     {
@@ -570,7 +568,6 @@ export function buildCustomerSampleRows(): Record<string, unknown>[] {
       'Số tài khoản': '1903456789012',
       'Ngân hàng': 'Techcombank',
       Email: 'ketoan.conhue2@example.com',
-      'Hạn mức công nợ': 15000000,
       'Ghi chú': 'Xuất phiếu giao hàng có đóng dấu',
     },
   ];
@@ -589,7 +586,6 @@ export function buildCustomerExportRows(
     'Số tài khoản': c.bankAccount || '',
     'Ngân hàng': c.bankName || '',
     Email: c.email || '',
-    'Hạn mức công nợ': c.creditLimit ?? '',
     'Ghi chú': c.notes || '',
   }));
 }
@@ -601,7 +597,7 @@ export function exportCustomersToExcel(
   writeWorkbookFile(
     buildCustomerExportRows(customers),
     CUSTOMER_EXCEL_HEADERS,
-    [28, 15, 34, 18, 22, 16, 18, 16, 24, 16, 28],
+    [28, 15, 34, 18, 22, 16, 18, 16, 24, 28],
     'KhachHang',
     fileName || `khach-hang-${getDateTag()}.xlsx`,
   );
@@ -611,7 +607,7 @@ export function downloadCustomerTemplateExcel(): void {
   writeWorkbookFile(
     buildCustomerSampleRows(),
     CUSTOMER_EXCEL_HEADERS,
-    [28, 15, 34, 18, 22, 16, 18, 16, 24, 16, 28],
+    [28, 15, 34, 18, 22, 16, 18, 16, 24, 28],
     'MauKhachHang',
     'mau-nhap-khach-hang.xlsx',
   );
@@ -627,7 +623,6 @@ type CustomerColKey =
   | 'bankAccount'
   | 'bankName'
   | 'email'
-  | 'creditLimit'
   | 'notes';
 
 function matchCustomerHeader(norm: string): CustomerColKey | null {
@@ -640,7 +635,6 @@ function matchCustomerHeader(norm: string): CustomerColKey | null {
   if (['so tai khoan', 'tai khoan ngan hang', 'stk', 'bank account'].includes(norm)) return 'bankAccount';
   if (['ngan hang', 'bank name', 'bank'].includes(norm)) return 'bankName';
   if (['email', 'mail'].includes(norm)) return 'email';
-  if (['han muc cong no', 'han muc no', 'credit limit'].includes(norm)) return 'creditLimit';
   if (['ghi chu', 'notes', 'note'].includes(norm)) return 'notes';
   return null;
 }
@@ -696,10 +690,6 @@ export function parseCustomersImportWorkbook(
     }
 
     const existing = existingByPhone.get(phone);
-    const creditStr = cellStr(row, colMap, 'creditLimit');
-    const creditLimit = creditStr
-      ? Math.max(0, Math.round(parseExcelNumber(creditStr)))
-      : existing?.creditLimit ?? null;
 
     rows.push({
       id: existing?.id,
@@ -712,7 +702,6 @@ export function parseCustomersImportWorkbook(
       bankAccount: cellStr(row, colMap, 'bankAccount') || existing?.bankAccount || null,
       bankName: cellStr(row, colMap, 'bankName') || existing?.bankName || null,
       email: cellStr(row, colMap, 'email') || existing?.email || null,
-      creditLimit,
       notes: colMap.has('notes') ? cellStr(row, colMap, 'notes') : existing?.notes || '',
     });
 
@@ -827,7 +816,11 @@ export function buildOrderExportRows(orders: OrderRecord[]): Record<string, unkn
     const deliveryLabel =
       order.deliveryMethod === 'pickup' ? 'Nhận tại CT2.1111' : 'Giao tận nơi';
     const paymentLabel =
-      order.paymentMethod === 'cod' ? 'Tiền mặt (COD)' : 'Chuyển khoản';
+      order.paymentMethod === 'cash'
+        ? 'Tiền mặt'
+        : order.paymentMethod === 'cod'
+          ? 'Tiền mặt (COD)'
+          : 'Chuyển khoản';
     const extraFeesStr = formatExtraFeesCell(order.extraFees);
 
     const items = order.items.length > 0 ? order.items : [
@@ -1079,9 +1072,10 @@ export function parseOrdersImportWorkbook(
         : 'delivery';
 
       const payNorm = normalizeVietnameseText(cellStr(row, colMap, 'paymentMethod'));
-      const paymentMethod: PaymentMethod = payNorm.includes('tien mat') || payNorm === 'cod'
-        ? 'cod'
-        : 'transfer';
+      const paymentMethod: PaymentMethod =
+        payNorm.includes('tien mat') || payNorm === 'cash' || payNorm === 'cod'
+          ? 'cash'
+          : 'transfer';
 
       const isConfirmed = parseVietnameseBoolean(cellRaw(row, colMap, 'isConfirmed'), false);
       const isDelivered = parseVietnameseBoolean(cellRaw(row, colMap, 'isDelivered'), false);

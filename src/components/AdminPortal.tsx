@@ -79,10 +79,12 @@ interface AdminPortalProps {
   onToggleOrderPaid: (order: OrderRecord) => void;
   onCreateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
+    order?: OrderRecord;
     errorMessage?: string;
   }>;
   onUpdateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
+    order?: OrderRecord;
     errorMessage?: string;
   }>;
   onBulkUpdateOrders?: (
@@ -233,10 +235,28 @@ export function AdminPortal({
   const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
   const [pendingVoucherDraft, setPendingVoucherDraft] =
     useState<QuickVoucherDraft | null>(null);
+  const [pendingOrderCustomerFilter, setPendingOrderCustomerFilter] = useState<{
+    query: string;
+    label: string;
+    nonce: number;
+  } | null>(null);
 
   const handleOpenCashVoucher = (draft: QuickVoucherDraft) => {
     setPendingVoucherDraft(draft);
     onSelectTab('cashbook');
+  };
+
+  const handleViewCustomerOrderHistory = (customer: CustomerRecord) => {
+    const queryValue = customer.phone.trim() || customer.fullName.trim();
+    const labelValue =
+      [customer.fullName.trim(), customer.phone.trim()].filter(Boolean).join(' · ') ||
+      'Khách hàng';
+    setPendingOrderCustomerFilter({
+      query: queryValue,
+      label: labelValue,
+      nonce: Date.now(),
+    });
+    onSelectTab('orders');
   };
 
   const handleLoginSubmit = async (e: FormEvent) => {
@@ -502,6 +522,7 @@ export function AdminPortal({
             loginNonce={loginNonce}
             posOpenNonce={posOpenNonce}
             onRefresh={onRefreshOrders}
+            onRefreshCustomers={onRefreshCustomers}
             onBackToShop={onBackToShop}
             onToggleConfirm={onToggleOrderConfirm}
             onToggleDelivered={onToggleOrderDelivered}
@@ -511,6 +532,10 @@ export function AdminPortal({
             onBulkUpdateOrders={onBulkUpdateOrders}
             onBulkDeleteOrders={onBulkDeleteOrders}
             onOpenCashVoucher={handleOpenCashVoucher}
+            pendingCustomerFilter={pendingOrderCustomerFilter}
+            onClearPendingCustomerFilter={() =>
+              setPendingOrderCustomerFilter(null)
+            }
           />
         )}
 
@@ -544,6 +569,7 @@ export function AdminPortal({
             notice={customersNotice}
             onRefresh={onRefreshCustomers}
             onOpenCashVoucher={handleOpenCashVoucher}
+            onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
           />
         )}
 

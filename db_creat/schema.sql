@@ -111,6 +111,37 @@ $$;
 REVOKE ALL ON FUNCTION public.current_app_role() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.current_app_role() TO anon, authenticated;
 
+-- Hàm lấy email hiện tại của user đang đăng nhập
+CREATE OR REPLACE FUNCTION public.current_app_user_email()
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_email TEXT;
+BEGIN
+    IF auth.uid() IS NULL THEN
+        RETURN '';
+    END IF;
+
+    SELECT NULLIF(TRIM(email), '')
+    INTO v_email
+    FROM public.user_profiles
+    WHERE user_id = auth.uid();
+
+    IF v_email IS NULL THEN
+        v_email := NULLIF(TRIM(COALESCE(auth.jwt()->>'email', '')), '');
+    END IF;
+
+    RETURN COALESCE(v_email, '');
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.current_app_user_email() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.current_app_user_email() TO anon, authenticated;
+
 -- Tự động tạo hồ sơ mặc định role = 'staff' khi tạo user mới trong Authentication
 CREATE OR REPLACE FUNCTION public.handle_new_user_profile()
 RETURNS TRIGGER
@@ -166,6 +197,7 @@ CREATE TABLE public.categories (
     parent_id UUID REFERENCES public.categories(id) ON DELETE SET NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_active BOOLEAN NOT NULL DEFAULT true,
+    is_featured BOOLEAN NOT NULL DEFAULT false,
     vat_percent NUMERIC(5, 2) DEFAULT NULL CHECK (vat_percent IS NULL OR (vat_percent >= 0 AND vat_percent <= 100)),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -215,6 +247,7 @@ CREATE TABLE public.products (
     image_urls TEXT[],
     notes TEXT,
     is_active BOOLEAN NOT NULL DEFAULT true,
+    is_featured BOOLEAN NOT NULL DEFAULT false,
     vat_percent NUMERIC(5, 2) DEFAULT NULL CHECK (vat_percent IS NULL OR (vat_percent >= 0 AND vat_percent <= 100)),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -235,6 +268,33 @@ CREATE POLICY "Manager and Admin full access on products"
     TO authenticated
     USING (public.current_app_role() IN ('manager', 'admin'))
     WITH CHECK (public.current_app_role() IN ('manager', 'admin'));
+
+CREATE OR REPLACE FUNCTION public.get_product_sales_90d()
+RETURNS TABLE (
+    product_id UUID,
+    sales_count_90d NUMERIC
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        oi.product_id,
+        SUM(
+            GREATEST(COALESCE(oi.quantity, 0), 0) *
+            GREATEST(COALESCE(oi.conversion_factor, 1), 0.01)
+        )::NUMERIC AS sales_count_90d
+    FROM public.order_items oi
+    INNER JOIN public.orders o ON o.id = oi.order_id
+    WHERE oi.product_id IS NOT NULL
+      AND COALESCE(o.status, 'pending') <> 'cancelled'
+      AND o.created_at >= NOW() - INTERVAL '90 days'
+    GROUP BY oi.product_id;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_product_sales_90d() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_product_sales_90d() TO anon, authenticated;
 
 -- ============================================================================
 -- VIEW CÔNG KHAI CHO TRANG BÁN HÀNG (public_products)
@@ -261,9 +321,13 @@ SELECT
     p.created_at,
     p.updated_at,
     p.vat_percent,
-    c.vat_percent AS category_vat_percent
+    c.vat_percent AS category_vat_percent,
+    p.is_featured,
+    COALESCE(c.is_featured, false) AS category_is_featured,
+    COALESCE(s90.sales_count_90d, 0) AS sales_count_90d
 FROM public.products p
 LEFT JOIN public.categories c ON p.category_id = c.id
+LEFT JOIN public.get_product_sales_90d() s90 ON s90.product_id = p.id
 WHERE p.is_active = true
   AND (c.is_active IS NULL OR c.is_active = true);
 
@@ -348,7 +412,7 @@ CREATE POLICY "Manager and Admin full access on product_tier_prices"
 -- ============================================================================
 CREATE TABLE public.customers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    phone TEXT NOT NULL UNIQUE,
+    phone TEXT NOT NULL DEFAULT '',
     full_name TEXT NOT NULL DEFAULT '',
     default_address TEXT NOT NULL DEFAULT '',
     area TEXT,
@@ -358,7 +422,6 @@ CREATE TABLE public.customers (
     bank_account TEXT,
     bank_name TEXT,
     email TEXT,
-    credit_limit NUMERIC(12, 2),
     notes TEXT NOT NULL DEFAULT '',
     total_orders INTEGER NOT NULL DEFAULT 0 CHECK (total_orders >= 0),
     total_spent NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (total_spent >= 0),
@@ -368,6 +431,8 @@ CREATE TABLE public.customers (
 );
 
 CREATE INDEX idx_customers_phone ON public.customers(phone);
+CREATE UNIQUE INDEX uq_customers_nonempty_phone ON public.customers(phone) WHERE phone <> '';
+CREATE INDEX idx_customers_fullname_empty_phone ON public.customers(LOWER(full_name)) WHERE phone = '';
 CREATE INDEX idx_customers_last_order ON public.customers(last_order_at DESC);
 CREATE INDEX idx_customers_area ON public.customers(area);
 CREATE INDEX idx_customers_group ON public.customers(customer_group);
@@ -413,7 +478,8 @@ CREATE TABLE public.orders (
         CHECK (delivery_method IN ('delivery', 'pickup')),
     address TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
-    payment_method TEXT NOT NULL DEFAULT 'transfer',
+    payment_method TEXT NOT NULL DEFAULT 'transfer'
+        CONSTRAINT orders_payment_method_check CHECK (payment_method IN ('transfer', 'cash', 'cod')),
     subtotal NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (subtotal >= 0),
     discount_amount NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (discount_amount >= 0),
     shipping_fee NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (shipping_fee >= 0),
@@ -433,6 +499,9 @@ CREATE TABLE public.orders (
     confirmed_at TIMESTAMPTZ,
     delivered_at TIMESTAMPTZ,
     paid_at TIMESTAMPTZ,
+    confirmed_by_email TEXT NOT NULL DEFAULT '',
+    delivered_by_email TEXT NOT NULL DEFAULT '',
+    paid_by_email TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -447,6 +516,106 @@ CREATE TRIGGER trg_orders_updated_at
     BEFORE UPDATE ON public.orders
     FOR EACH ROW
     EXECUTE FUNCTION public.set_updated_at();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_orders_audit_actors()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_actor TEXT := '';
+BEGIN
+    IF auth.uid() IS NOT NULL THEN
+        v_actor := public.current_app_user_email();
+    END IF;
+
+    NEW.payment_method := CASE
+        WHEN LOWER(TRIM(COALESCE(NEW.payment_method, ''))) IN ('cash', 'cod')
+            THEN LOWER(TRIM(NEW.payment_method))
+        ELSE 'transfer'
+    END;
+
+    IF TG_OP = 'INSERT' THEN
+        IF COALESCE(NEW.is_confirmed, false) = true THEN
+            NEW.confirmed_at := COALESCE(NEW.confirmed_at, NOW());
+            IF v_actor <> '' AND NULLIF(TRIM(COALESCE(NEW.confirmed_by_email, '')), '') IS NULL THEN
+                NEW.confirmed_by_email := v_actor;
+            END IF;
+        ELSE
+            NEW.confirmed_at := NULL;
+            NEW.confirmed_by_email := '';
+        END IF;
+
+        IF COALESCE(NEW.is_delivered, false) = true THEN
+            NEW.delivered_at := COALESCE(NEW.delivered_at, NOW());
+            IF v_actor <> '' AND NULLIF(TRIM(COALESCE(NEW.delivered_by_email, '')), '') IS NULL THEN
+                NEW.delivered_by_email := v_actor;
+            END IF;
+        ELSE
+            NEW.delivered_at := NULL;
+            NEW.delivered_by_email := '';
+        END IF;
+
+        IF COALESCE(NEW.is_paid, false) = true THEN
+            NEW.paid_at := COALESCE(NEW.paid_at, NOW());
+            IF v_actor <> '' AND NULLIF(TRIM(COALESCE(NEW.paid_by_email, '')), '') IS NULL THEN
+                NEW.paid_by_email := v_actor;
+            END IF;
+        ELSE
+            NEW.paid_at := NULL;
+            NEW.paid_by_email := '';
+        END IF;
+    ELSE
+        IF COALESCE(NEW.is_confirmed, false) = true THEN
+            NEW.confirmed_at := COALESCE(NEW.confirmed_at, NOW());
+            IF COALESCE(OLD.is_confirmed, false) = false
+               OR NULLIF(TRIM(COALESCE(NEW.confirmed_by_email, '')), '') IS NULL THEN
+                IF v_actor <> '' THEN
+                    NEW.confirmed_by_email := v_actor;
+                END IF;
+            END IF;
+        ELSE
+            NEW.confirmed_at := NULL;
+            NEW.confirmed_by_email := '';
+        END IF;
+
+        IF COALESCE(NEW.is_delivered, false) = true THEN
+            NEW.delivered_at := COALESCE(NEW.delivered_at, NOW());
+            IF COALESCE(OLD.is_delivered, false) = false
+               OR NULLIF(TRIM(COALESCE(NEW.delivered_by_email, '')), '') IS NULL THEN
+                IF v_actor <> '' THEN
+                    NEW.delivered_by_email := v_actor;
+                END IF;
+            END IF;
+        ELSE
+            NEW.delivered_at := NULL;
+            NEW.delivered_by_email := '';
+        END IF;
+
+        IF COALESCE(NEW.is_paid, false) = true THEN
+            NEW.paid_at := COALESCE(NEW.paid_at, NOW());
+            IF COALESCE(OLD.is_paid, false) = false
+               OR NEW.payment_method IS DISTINCT FROM OLD.payment_method
+               OR NULLIF(TRIM(COALESCE(NEW.paid_by_email, '')), '') IS NULL THEN
+                IF v_actor <> '' THEN
+                    NEW.paid_by_email := v_actor;
+                END IF;
+            END IF;
+        ELSE
+            NEW.paid_at := NULL;
+            NEW.paid_by_email := '';
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_orders_audit_actors
+    BEFORE INSERT OR UPDATE ON public.orders
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_fn_orders_audit_actors();
 
 ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 
@@ -608,6 +777,12 @@ BEGIN
     IF COALESCE(OLD.status, 'pending') <> 'cancelled'
        AND COALESCE(NEW.status, 'pending') = 'cancelled'
        AND COALESCE(OLD.stock_deducted, false) = true THEN
+        PERFORM set_config('app.stock_movement_type', 'sale_cancel_in', true);
+        PERFORM set_config('app.stock_ref_type', 'order', true);
+        PERFORM set_config('app.stock_ref_id', NEW.id::text, true);
+        PERFORM set_config('app.stock_ref_code', COALESCE(NEW.order_code, ''), true);
+        PERFORM set_config('app.stock_note', 'Hoàn kho do hủy đơn ' || COALESCE(NEW.order_code, ''), true);
+
         FOR v_prod IN
             SELECT
                 COALESCE(oi.product_id, p.id) AS resolved_product_id,
@@ -629,6 +804,12 @@ BEGIN
     ELSIF COALESCE(OLD.status, 'pending') = 'cancelled'
           AND COALESCE(NEW.status, 'pending') <> 'cancelled'
           AND COALESCE(OLD.stock_deducted, false) = false THEN
+        PERFORM set_config('app.stock_movement_type', 'sale_out', true);
+        PERFORM set_config('app.stock_ref_type', 'order', true);
+        PERFORM set_config('app.stock_ref_id', NEW.id::text, true);
+        PERFORM set_config('app.stock_ref_code', COALESCE(NEW.order_code, ''), true);
+        PERFORM set_config('app.stock_note', 'Trừ kho do mở lại đơn ' || COALESCE(NEW.order_code, ''), true);
+
         FOR v_prod IN
             SELECT
                 COALESCE(oi.product_id, p.id) AS resolved_product_id,
@@ -657,6 +838,165 @@ CREATE TRIGGER trg_orders_stock_on_status_change
     BEFORE UPDATE OF status ON public.orders
     FOR EACH ROW
     EXECUTE FUNCTION public.trg_fn_orders_stock_on_status_change();
+
+-- ============================================================================
+-- 05b. Bảng Thẻ kho (stock_movements) & trigger tự động ghi biến động tồn kho
+-- ============================================================================
+CREATE TABLE public.stock_movements (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    product_id UUID NOT NULL REFERENCES public.products(id) ON DELETE CASCADE,
+    sku TEXT NOT NULL DEFAULT '',
+    product_name TEXT NOT NULL DEFAULT '',
+    movement_type TEXT NOT NULL CHECK (
+        movement_type IN (
+            'purchase_in',
+            'sale_out',
+            'sale_cancel_in',
+            'order_edit_adjust',
+            'manual_adjust',
+            'initial_stock'
+        )
+    ),
+    quantity_delta NUMERIC(12, 2) NOT NULL,
+    stock_before NUMERIC(12, 2) NOT NULL,
+    stock_after NUMERIC(12, 2) NOT NULL,
+    reference_code TEXT NOT NULL DEFAULT '',
+    reference_type TEXT NOT NULL DEFAULT 'manual',
+    reference_id UUID,
+    note TEXT NOT NULL DEFAULT '',
+    actor_email TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_stock_movements_product_date ON public.stock_movements(product_id, created_at DESC);
+CREATE INDEX idx_stock_movements_created_at ON public.stock_movements(created_at DESC);
+CREATE INDEX idx_stock_movements_ref_code ON public.stock_movements(reference_code);
+
+ALTER TABLE public.stock_movements ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Manager and Admin manage stock_movements"
+    ON public.stock_movements
+    FOR ALL
+    TO authenticated
+    USING (public.current_app_role() IN ('manager', 'admin'))
+    WITH CHECK (public.current_app_role() IN ('manager', 'admin'));
+
+GRANT SELECT, INSERT ON public.stock_movements TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.trg_fn_products_stock_movement()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_before NUMERIC(12, 2);
+    v_after NUMERIC(12, 2);
+    v_delta NUMERIC(12, 2);
+    v_movement_type TEXT;
+    v_ref_type TEXT;
+    v_raw_ref_id TEXT;
+    v_ref_id UUID := NULL;
+    v_ref_code TEXT;
+    v_note TEXT;
+    v_actor TEXT;
+BEGIN
+    v_actor := public.current_app_user_email();
+    v_ref_type := COALESCE(NULLIF(TRIM(current_setting('app.stock_ref_type', true)), ''), 'manual');
+    v_raw_ref_id := NULLIF(TRIM(COALESCE(current_setting('app.stock_ref_id', true), '')), '');
+    IF v_raw_ref_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
+        v_ref_id := v_raw_ref_id::UUID;
+    END IF;
+    v_ref_code := COALESCE(TRIM(current_setting('app.stock_ref_code', true)), '');
+    v_note := COALESCE(TRIM(current_setting('app.stock_note', true)), '');
+
+    IF TG_OP = 'INSERT' THEN
+        v_before := 0;
+        v_after := COALESCE(NEW.stock_quantity, 0);
+        v_delta := v_after;
+        IF v_delta = 0 THEN
+            RETURN NEW;
+        END IF;
+
+        v_movement_type := COALESCE(NULLIF(TRIM(current_setting('app.stock_movement_type', true)), ''), 'initial_stock');
+        IF v_movement_type NOT IN ('purchase_in', 'sale_out', 'sale_cancel_in', 'order_edit_adjust', 'manual_adjust', 'initial_stock') THEN
+            v_movement_type := 'initial_stock';
+        END IF;
+
+        INSERT INTO public.stock_movements (
+            product_id, sku, product_name, movement_type,
+            quantity_delta, stock_before, stock_after,
+            reference_code, reference_type, reference_id, note, actor_email
+        )
+        VALUES (
+            NEW.id,
+            COALESCE(NEW.sku, ''),
+            COALESCE(NEW.name, ''),
+            v_movement_type,
+            v_delta,
+            v_before,
+            v_after,
+            v_ref_code,
+            v_ref_type,
+            v_ref_id,
+            COALESCE(NULLIF(v_note, ''), 'Khởi tạo tồn kho ban đầu'),
+            v_actor
+        );
+        RETURN NEW;
+    END IF;
+
+    v_before := COALESCE(OLD.stock_quantity, 0);
+    v_after := COALESCE(NEW.stock_quantity, 0);
+    v_delta := v_after - v_before;
+    IF v_delta = 0 THEN
+        RETURN NEW;
+    END IF;
+
+    v_movement_type := NULLIF(TRIM(COALESCE(current_setting('app.stock_movement_type', true), '')), '');
+    IF v_movement_type IS NULL OR v_movement_type NOT IN (
+        'purchase_in', 'sale_out', 'sale_cancel_in', 'order_edit_adjust', 'manual_adjust', 'initial_stock'
+    ) THEN
+        v_movement_type := 'manual_adjust';
+    END IF;
+
+    IF v_note = '' THEN
+        v_note := CASE v_movement_type
+            WHEN 'purchase_in' THEN 'Nhập kho từ đơn nhập hàng'
+            WHEN 'sale_out' THEN 'Xuất bán theo đơn hàng'
+            WHEN 'sale_cancel_in' THEN 'Hoàn kho do hủy / xóa đơn hàng'
+            WHEN 'order_edit_adjust' THEN 'Điều chỉnh do sửa / xóa chứng từ'
+            ELSE 'Điều chỉnh tồn kho thủ công'
+        END;
+    END IF;
+
+    INSERT INTO public.stock_movements (
+        product_id, sku, product_name, movement_type,
+        quantity_delta, stock_before, stock_after,
+        reference_code, reference_type, reference_id, note, actor_email
+    )
+    VALUES (
+        NEW.id,
+        COALESCE(NEW.sku, ''),
+        COALESCE(NEW.name, ''),
+        v_movement_type,
+        v_delta,
+        v_before,
+        v_after,
+        v_ref_code,
+        v_ref_type,
+        v_ref_id,
+        v_note,
+        v_actor
+    );
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_products_stock_movement
+    AFTER INSERT OR UPDATE OF stock_quantity ON public.products
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_fn_products_stock_movement();
 
 -- ============================================================================
 -- 06. Bảng Nhà cung cấp (suppliers), Đơn nhập hàng (purchase_orders) & Chi tiết nhập
@@ -831,6 +1171,41 @@ CREATE POLICY "Manager and Admin full access on cash_vouchers"
 -- ============================================================================
 -- 07. RPC đặt hàng công khai & POS tại quầy (create_public_order)
 -- ============================================================================
+CREATE OR REPLACE FUNCTION public.merge_customer_addresses(
+    p_existing TEXT,
+    p_next TEXT
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+    v_parts TEXT[] := ARRAY[]::TEXT[];
+    v_seen TEXT[] := ARRAY[]::TEXT[];
+    v_raw TEXT;
+    v_item TEXT;
+    v_key TEXT;
+BEGIN
+    FOR v_raw IN
+        SELECT part
+        FROM unnest(
+            string_to_array(COALESCE(p_existing, ''), ';') ||
+            string_to_array(COALESCE(p_next, ''), ';')
+        ) AS part
+    LOOP
+        v_item := TRIM(v_raw);
+        v_key := LOWER(v_item);
+        IF v_item <> ''
+           AND v_key NOT IN ('tại quầy', 'tai quay', 'nhận tại ct2.1111')
+           AND NOT (v_key = ANY(v_seen)) THEN
+            v_seen := array_append(v_seen, v_key);
+            v_parts := array_append(v_parts, v_item);
+        END IF;
+    END LOOP;
+    RETURN array_to_string(v_parts, '; ');
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.create_public_order(
     p_order_code TEXT,
     p_customer_name TEXT DEFAULT '',
@@ -845,7 +1220,8 @@ CREATE OR REPLACE FUNCTION public.create_public_order(
     p_mark_paid BOOLEAN DEFAULT false,
     p_status TEXT DEFAULT 'pending',
     p_mark_delivered BOOLEAN DEFAULT false,
-    p_extra_fees JSONB DEFAULT '[]'::jsonb
+    p_extra_fees JSONB DEFAULT '[]'::jsonb,
+    p_customer_id UUID DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -854,7 +1230,7 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_order_id UUID;
-    v_customer_id UUID;
+    v_customer_id UUID := NULL;
     v_created_at TIMESTAMPTZ;
     v_item JSONB;
     v_fee JSONB;
@@ -877,7 +1253,10 @@ DECLARE
     v_clean_phone TEXT;
     v_clean_name TEXT;
     v_clean_address TEXT;
+    v_clean_payment TEXT;
+    v_merged_address TEXT;
     v_role TEXT;
+    v_actor_email TEXT := '';
     v_is_staff BOOLEAN := false;
     v_is_confirmed BOOLEAN := false;
     v_is_delivered BOOLEAN := false;
@@ -893,8 +1272,16 @@ BEGIN
     v_clean_phone := REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g');
     v_clean_name := COALESCE(TRIM(p_customer_name), '');
     v_clean_address := COALESCE(TRIM(p_address), '');
+    v_clean_payment := CASE
+        WHEN LOWER(TRIM(COALESCE(p_payment_method, ''))) IN ('cash', 'cod')
+            THEN LOWER(TRIM(p_payment_method))
+        ELSE 'transfer'
+    END;
     v_role := public.current_app_role();
     v_is_staff := auth.uid() IS NOT NULL AND v_role IN ('staff', 'manager', 'admin');
+    IF v_is_staff THEN
+        v_actor_email := public.current_app_user_email();
+    END IF;
 
     IF auth.uid() IS NULL AND v_clean_phone = '' THEN
         RAISE EXCEPTION 'Thiếu số điện thoại liên hệ';
@@ -949,38 +1336,89 @@ BEGIN
     v_paid_amount := CASE WHEN v_is_paid THEN v_total_amount ELSE 0 END;
     v_stock_deducted := (v_status <> 'cancelled');
 
-    IF v_clean_phone <> '' THEN
+    IF v_is_staff AND p_customer_id IS NOT NULL THEN
+        SELECT id INTO v_customer_id FROM public.customers WHERE id = p_customer_id;
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                full_name = COALESCE(
+                    NULLIF(CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END, ''),
+                    full_name
+                ),
+                phone = CASE WHEN v_clean_phone <> '' AND phone = '' THEN v_clean_phone ELSE phone END,
+                default_address = public.merge_customer_addresses(default_address, v_clean_address),
+                total_orders = total_orders + 1,
+                total_spent = total_spent + v_total_amount,
+                last_order_at = NOW()
+            WHERE id = v_customer_id;
+        END IF;
+    END IF;
+
+    IF v_customer_id IS NULL AND v_clean_phone <> '' THEN
+        v_merged_address := public.merge_customer_addresses('', v_clean_address);
         INSERT INTO public.customers (
             phone, full_name, default_address, total_orders, total_spent, last_order_at
         )
         VALUES (
             v_clean_phone,
-            CASE WHEN v_clean_name = 'Khách lẻ' THEN '' ELSE v_clean_name END,
-            CASE WHEN v_clean_address IN ('Tại quầy', 'Nhận tại CT2.1111') THEN '' ELSE v_clean_address END,
+            CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
+            v_merged_address,
             1,
             v_total_amount,
             NOW()
         )
-        ON CONFLICT (phone) DO UPDATE SET
+        ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
             full_name = COALESCE(
-                NULLIF(CASE WHEN EXCLUDED.full_name = 'Khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
+                NULLIF(CASE WHEN LOWER(EXCLUDED.full_name) = 'khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
                 public.customers.full_name
             ),
-            default_address = COALESCE(
-                NULLIF(EXCLUDED.default_address, ''),
-                public.customers.default_address
+            default_address = public.merge_customer_addresses(
+                public.customers.default_address,
+                EXCLUDED.default_address
             ),
             total_orders = public.customers.total_orders + 1,
             total_spent = public.customers.total_spent + v_total_amount,
             last_order_at = NOW()
         RETURNING id INTO v_customer_id;
+    ELSIF v_customer_id IS NULL AND v_is_staff AND v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
+        SELECT id INTO v_customer_id
+        FROM public.customers
+        WHERE phone = ''
+          AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
+        ORDER BY updated_at DESC
+        LIMIT 1;
+
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                default_address = public.merge_customer_addresses(default_address, v_clean_address),
+                total_orders = total_orders + 1,
+                total_spent = total_spent + v_total_amount,
+                last_order_at = NOW()
+            WHERE id = v_customer_id;
+        ELSE
+            INSERT INTO public.customers (
+                phone, full_name, default_address, total_orders, total_spent, last_order_at
+            )
+            VALUES (
+                '',
+                v_clean_name,
+                public.merge_customer_addresses('', v_clean_address),
+                1,
+                v_total_amount,
+                NOW()
+            )
+            RETURNING id INTO v_customer_id;
+        END IF;
     END IF;
 
     INSERT INTO public.orders (
         order_code, customer_id, customer_name, phone, delivery_method, address, note,
         payment_method, subtotal, discount_amount, shipping_fee, extra_fees, extra_fee_total,
         total_amount, paid_amount, status, is_confirmed, is_delivered, is_paid,
-        confirmed_at, delivered_at, paid_at, order_type, stock_deducted
+        confirmed_at, delivered_at, paid_at,
+        confirmed_by_email, delivered_by_email, paid_by_email,
+        order_type, stock_deducted
     )
     VALUES (
         TRIM(p_order_code),
@@ -990,7 +1428,7 @@ BEGIN
         p_delivery_method,
         v_clean_address,
         COALESCE(TRIM(p_note), ''),
-        COALESCE(NULLIF(TRIM(p_payment_method), ''), 'transfer'),
+        v_clean_payment,
         v_subtotal,
         v_discount,
         0,
@@ -1005,10 +1443,19 @@ BEGIN
         CASE WHEN v_is_confirmed THEN NOW() ELSE NULL END,
         CASE WHEN v_is_delivered THEN NOW() ELSE NULL END,
         CASE WHEN v_is_paid THEN NOW() ELSE NULL END,
+        CASE WHEN v_is_confirmed THEN v_actor_email ELSE '' END,
+        CASE WHEN v_is_delivered THEN v_actor_email ELSE '' END,
+        CASE WHEN v_is_paid THEN v_actor_email ELSE '' END,
         'retail',
         v_stock_deducted
     )
     RETURNING id, created_at INTO v_order_id, v_created_at;
+
+    PERFORM set_config('app.stock_movement_type', 'sale_out', true);
+    PERFORM set_config('app.stock_ref_type', 'order', true);
+    PERFORM set_config('app.stock_ref_id', v_order_id::text, true);
+    PERFORM set_config('app.stock_ref_code', TRIM(p_order_code), true);
+    PERFORM set_config('app.stock_note', 'Xuất bán đơn ' || TRIM(p_order_code), true);
 
     FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
     LOOP
@@ -1072,8 +1519,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN, JSONB) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN, JSONB) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN, JSONB, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN, JSONB, UUID) TO anon, authenticated;
 
 -- RPC cập nhật đơn hàng đã đặt từ tab POS (update_public_order)
 CREATE OR REPLACE FUNCTION public.update_public_order(
@@ -1091,7 +1538,8 @@ CREATE OR REPLACE FUNCTION public.update_public_order(
     p_mark_delivered BOOLEAN DEFAULT false,
     p_mark_paid BOOLEAN DEFAULT false,
     p_status TEXT DEFAULT 'pending',
-    p_extra_fees JSONB DEFAULT '[]'::jsonb
+    p_extra_fees JSONB DEFAULT '[]'::jsonb,
+    p_customer_id UUID DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -1101,10 +1549,16 @@ AS $$
 DECLARE
     v_role TEXT;
     v_target_order_id UUID;
+    v_prev_customer_id UUID;
+    v_customer_id UUID := NULL;
     v_prev_is_paid BOOLEAN := false;
     v_prev_paid_amount NUMERIC(12, 2) := 0;
     v_prev_stock_deducted BOOLEAN := false;
     v_prev_prod RECORD;
+    v_clean_phone TEXT;
+    v_clean_name TEXT;
+    v_clean_address TEXT;
+    v_clean_payment TEXT;
     v_item JSONB;
     v_fee JSONB;
     v_fee_label TEXT;
@@ -1136,15 +1590,15 @@ BEGIN
     END IF;
 
     IF p_order_id IS NOT NULL THEN
-        SELECT id, is_paid, paid_amount, COALESCE(stock_deducted, false)
-        INTO v_target_order_id, v_prev_is_paid, v_prev_paid_amount, v_prev_stock_deducted
+        SELECT id, customer_id, is_paid, paid_amount, COALESCE(stock_deducted, false)
+        INTO v_target_order_id, v_prev_customer_id, v_prev_is_paid, v_prev_paid_amount, v_prev_stock_deducted
         FROM public.orders
         WHERE id = p_order_id;
     END IF;
 
     IF v_target_order_id IS NULL AND COALESCE(TRIM(p_order_code), '') <> '' THEN
-        SELECT id, is_paid, paid_amount, COALESCE(stock_deducted, false)
-        INTO v_target_order_id, v_prev_is_paid, v_prev_paid_amount, v_prev_stock_deducted
+        SELECT id, customer_id, is_paid, paid_amount, COALESCE(stock_deducted, false)
+        INTO v_target_order_id, v_prev_customer_id, v_prev_is_paid, v_prev_paid_amount, v_prev_stock_deducted
         FROM public.orders
         WHERE order_code = TRIM(p_order_code);
     END IF;
@@ -1202,6 +1656,90 @@ BEGIN
     END;
     v_next_stock_deducted := (v_status <> 'cancelled');
 
+    v_clean_phone := REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g');
+    v_clean_name := COALESCE(TRIM(p_customer_name), '');
+    v_clean_address := COALESCE(TRIM(p_address), '');
+    v_clean_payment := CASE
+        WHEN LOWER(TRIM(COALESCE(p_payment_method, ''))) IN ('cash', 'cod')
+            THEN LOWER(TRIM(p_payment_method))
+        ELSE 'transfer'
+    END;
+
+    IF COALESCE(p_customer_id, v_prev_customer_id) IS NOT NULL THEN
+        SELECT id INTO v_customer_id
+        FROM public.customers
+        WHERE id = COALESCE(p_customer_id, v_prev_customer_id);
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                full_name = COALESCE(
+                    NULLIF(CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END, ''),
+                    full_name
+                ),
+                phone = CASE WHEN v_clean_phone <> '' AND phone = '' THEN v_clean_phone ELSE phone END,
+                default_address = public.merge_customer_addresses(default_address, v_clean_address),
+                last_order_at = NOW()
+            WHERE id = v_customer_id;
+        END IF;
+    ELSIF v_clean_phone <> '' THEN
+        INSERT INTO public.customers (
+            phone, full_name, default_address, total_orders, total_spent, last_order_at
+        )
+        VALUES (
+            v_clean_phone,
+            CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
+            public.merge_customer_addresses('', v_clean_address),
+            1,
+            v_total_amount,
+            NOW()
+        )
+        ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+            full_name = COALESCE(
+                NULLIF(CASE WHEN LOWER(EXCLUDED.full_name) = 'khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
+                public.customers.full_name
+            ),
+            default_address = public.merge_customer_addresses(
+                public.customers.default_address,
+                EXCLUDED.default_address
+            ),
+            last_order_at = NOW()
+        RETURNING id INTO v_customer_id;
+    ELSIF v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
+        SELECT id INTO v_customer_id
+        FROM public.customers
+        WHERE phone = ''
+          AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
+        ORDER BY updated_at DESC
+        LIMIT 1;
+
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                default_address = public.merge_customer_addresses(default_address, v_clean_address),
+                last_order_at = NOW()
+            WHERE id = v_customer_id;
+        ELSE
+            INSERT INTO public.customers (
+                phone, full_name, default_address, total_orders, total_spent, last_order_at
+            )
+            VALUES (
+                '',
+                v_clean_name,
+                public.merge_customer_addresses('', v_clean_address),
+                1,
+                v_total_amount,
+                NOW()
+            )
+            RETURNING id INTO v_customer_id;
+        END IF;
+    END IF;
+
+    PERFORM set_config('app.stock_movement_type', 'order_edit_adjust', true);
+    PERFORM set_config('app.stock_ref_type', 'order', true);
+    PERFORM set_config('app.stock_ref_id', v_target_order_id::text, true);
+    PERFORM set_config('app.stock_ref_code', TRIM(p_order_code), true);
+    PERFORM set_config('app.stock_note', 'Cập nhật mặt hàng đơn ' || TRIM(p_order_code), true);
+
     IF v_prev_stock_deducted THEN
         FOR v_prev_prod IN
             SELECT
@@ -1224,12 +1762,13 @@ BEGIN
 
     UPDATE public.orders
     SET
-        customer_name = COALESCE(TRIM(p_customer_name), ''),
-        phone = REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g'),
+        customer_id = COALESCE(v_customer_id, customer_id),
+        customer_name = v_clean_name,
+        phone = v_clean_phone,
         delivery_method = p_delivery_method,
-        address = COALESCE(TRIM(p_address), ''),
+        address = v_clean_address,
         note = COALESCE(TRIM(p_note), ''),
-        payment_method = COALESCE(NULLIF(TRIM(p_payment_method), ''), 'transfer'),
+        payment_method = v_clean_payment,
         subtotal = v_subtotal,
         discount_amount = v_discount,
         extra_fees = v_clean_extra_fees,
@@ -1297,6 +1836,7 @@ BEGIN
 
     RETURN jsonb_build_object(
         'id', v_target_order_id,
+        'customer_id', v_customer_id,
         'order_code', TRIM(p_order_code),
         'subtotal', v_subtotal,
         'discount_amount', v_discount,
@@ -1308,8 +1848,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT, JSONB) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT, JSONB) TO authenticated;
+REVOKE ALL ON FUNCTION public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT, JSONB, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT, JSONB, UUID) TO authenticated;
 
 -- RPC Xuất bán buôn (create_wholesale_order) - Manager & Admin
 CREATE OR REPLACE FUNCTION public.create_wholesale_order(
@@ -1336,6 +1876,7 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_role TEXT;
+    v_actor_email TEXT := '';
     v_order_id UUID;
     v_created_at TIMESTAMPTZ;
     v_customer_id UUID := NULL;
@@ -1344,6 +1885,7 @@ DECLARE
     v_clean_phone TEXT;
     v_clean_name TEXT;
     v_clean_address TEXT;
+    v_clean_payment TEXT;
     v_item JSONB;
     v_fee JSONB;
     v_fee_label TEXT;
@@ -1371,6 +1913,7 @@ BEGIN
     IF auth.uid() IS NULL OR v_role NOT IN ('manager', 'admin') THEN
         RAISE EXCEPTION 'Chỉ tài khoản quản lý (manager/admin) mới được phép lập đơn xuất bán buôn';
     END IF;
+    v_actor_email := public.current_app_user_email();
 
     IF COALESCE(TRIM(p_order_code), '') = '' THEN
         RAISE EXCEPTION 'Thiếu mã phiếu xuất bán buôn';
@@ -1434,12 +1977,18 @@ BEGIN
     v_clean_phone := REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g');
     v_clean_name := COALESCE(NULLIF(TRIM(p_customer_name), ''), 'Khách sỉ');
     v_clean_address := COALESCE(TRIM(p_address), '');
+    v_clean_payment := CASE
+        WHEN LOWER(TRIM(COALESCE(p_payment_method, ''))) IN ('cash', 'cod')
+            THEN LOWER(TRIM(p_payment_method))
+        ELSE 'transfer'
+    END;
 
     IF p_customer_id IS NOT NULL THEN
         SELECT id INTO v_customer_id FROM public.customers WHERE id = p_customer_id;
         IF v_customer_id IS NOT NULL THEN
             UPDATE public.customers
             SET
+                default_address = public.merge_customer_addresses(default_address, v_clean_address),
                 total_orders = total_orders + 1,
                 total_spent = total_spent + v_total_amount,
                 last_order_at = NOW()
@@ -1455,16 +2004,16 @@ BEGIN
         VALUES (
             v_clean_phone,
             CASE WHEN v_clean_name = 'Khách sỉ' THEN '' ELSE v_clean_name END,
-            CASE WHEN v_clean_address IN ('Tại quầy', 'Nhận tại kho / quầy') THEN '' ELSE v_clean_address END,
+            public.merge_customer_addresses('', v_clean_address),
             'Khách sỉ',
             v_tier_id,
             1,
             v_total_amount,
             NOW()
         )
-        ON CONFLICT (phone) DO UPDATE SET
+        ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
             full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), public.customers.full_name),
-            default_address = COALESCE(NULLIF(EXCLUDED.default_address, ''), public.customers.default_address),
+            default_address = public.merge_customer_addresses(public.customers.default_address, EXCLUDED.default_address),
             default_price_tier_id = COALESCE(public.customers.default_price_tier_id, v_tier_id),
             total_orders = public.customers.total_orders + 1,
             total_spent = public.customers.total_spent + v_total_amount,
@@ -1477,6 +2026,7 @@ BEGIN
         payment_method, subtotal, discount_amount, shipping_fee, extra_fees, extra_fee_total,
         total_amount, paid_amount, status, is_confirmed, is_delivered, is_paid,
         confirmed_at, delivered_at, paid_at,
+        confirmed_by_email, delivered_by_email, paid_by_email,
         order_type, price_tier_id, price_tier_name, stock_deducted
     )
     VALUES (
@@ -1487,7 +2037,7 @@ BEGIN
         p_delivery_method,
         v_clean_address,
         COALESCE(TRIM(p_note), ''),
-        COALESCE(NULLIF(TRIM(p_payment_method), ''), 'transfer'),
+        v_clean_payment,
         v_subtotal,
         v_discount,
         0,
@@ -1502,12 +2052,21 @@ BEGIN
         NOW(),
         CASE WHEN v_is_delivered THEN NOW() ELSE NULL END,
         CASE WHEN v_is_paid THEN NOW() ELSE NULL END,
+        v_actor_email,
+        CASE WHEN v_is_delivered THEN v_actor_email ELSE '' END,
+        CASE WHEN v_is_paid THEN v_actor_email ELSE '' END,
         'wholesale',
         v_tier_id,
         v_tier_name,
         true
     )
     RETURNING id, created_at INTO v_order_id, v_created_at;
+
+    PERFORM set_config('app.stock_movement_type', 'sale_out', true);
+    PERFORM set_config('app.stock_ref_type', 'order', true);
+    PERFORM set_config('app.stock_ref_id', v_order_id::text, true);
+    PERFORM set_config('app.stock_ref_code', TRIM(p_order_code), true);
+    PERFORM set_config('app.stock_note', 'Xuất bán buôn ' || TRIM(p_order_code), true);
 
     FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
     LOOP
@@ -1601,7 +2160,7 @@ DECLARE
     v_email TEXT;
     v_po_id UUID;
     v_imported_at TIMESTAMPTZ;
-    v_supplier_id UUID := NULL;
+    v_supplier_id UUID := p_supplier_id;
     v_supplier_name TEXT := COALESCE(TRIM(p_supplier_name), '');
     v_item JSONB;
     v_fee JSONB;
@@ -1715,6 +2274,12 @@ BEGIN
         COALESCE(v_email, '')
     )
     RETURNING id, imported_at INTO v_po_id, v_imported_at;
+
+    PERFORM set_config('app.stock_movement_type', 'purchase_in', true);
+    PERFORM set_config('app.stock_ref_type', 'purchase_order', true);
+    PERFORM set_config('app.stock_ref_id', v_po_id::text, true);
+    PERFORM set_config('app.stock_ref_code', TRIM(p_po_code), true);
+    PERFORM set_config('app.stock_note', 'Nhập kho phiếu ' || TRIM(p_po_code), true);
 
     FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
     LOOP
@@ -1919,11 +2484,10 @@ DECLARE
     v_total_spent NUMERIC(12, 2) := 0;
     v_last_order_at TIMESTAMPTZ;
     v_next_phone TEXT;
-    v_next_credit NUMERIC(12, 2);
 BEGIN
     v_role := public.current_app_role();
-    IF v_role IS NULL OR v_role NOT IN ('manager', 'admin') THEN
-        RAISE EXCEPTION 'Chỉ quản lý (manager/admin) mới được phép gộp khách hàng';
+    IF v_role IS NULL OR v_role NOT IN ('staff', 'manager', 'admin') THEN
+        RAISE EXCEPTION 'Chỉ nhân viên, quản lý hoặc quản trị viên mới được phép gộp khách hàng';
     END IF;
 
     IF p_primary_id IS NULL THEN
@@ -1973,15 +2537,6 @@ BEGIN
         'g'
     );
 
-    v_next_credit := CASE
-        WHEN p_merged ? 'credit_limit' THEN
-            CASE
-                WHEN NULLIF(TRIM(COALESCE(p_merged->>'credit_limit', '')), '') IS NULL THEN NULL
-                ELSE GREATEST((p_merged->>'credit_limit')::NUMERIC(12, 2), 0)
-            END
-        ELSE v_primary.credit_limit
-    END;
-
     UPDATE public.customers
     SET
         phone = v_next_phone,
@@ -2017,7 +2572,6 @@ BEGIN
             WHEN p_merged ? 'email' THEN NULLIF(TRIM(COALESCE(p_merged->>'email', '')), '')
             ELSE email
         END,
-        credit_limit = v_next_credit,
         notes = CASE
             WHEN p_merged ? 'notes' THEN COALESCE(TRIM(p_merged->>'notes'), '')
             ELSE notes
@@ -2432,6 +2986,8 @@ BEGIN
         'deliver',
         'undeliver',
         'pay',
+        'pay_cash',
+        'pay_transfer',
         'unpay',
         'cancel',
         'reopen',
@@ -2501,6 +3057,22 @@ BEGIN
             paid_amount = total_amount,
             paid_at = COALESCE(paid_at, NOW())
         WHERE id = ANY(v_order_ids);
+    ELSIF v_action = 'pay_cash' THEN
+        UPDATE public.orders
+        SET
+            is_paid = true,
+            payment_method = 'cash',
+            paid_amount = total_amount,
+            paid_at = COALESCE(paid_at, NOW())
+        WHERE id = ANY(v_order_ids);
+    ELSIF v_action = 'pay_transfer' THEN
+        UPDATE public.orders
+        SET
+            is_paid = true,
+            payment_method = 'transfer',
+            paid_amount = total_amount,
+            paid_at = COALESCE(paid_at, NOW())
+        WHERE id = ANY(v_order_ids);
     ELSIF v_action = 'unpay' THEN
         UPDATE public.orders
         SET
@@ -2533,8 +3105,8 @@ BEGIN
                 ELSE delivery_method
             END,
             payment_method = CASE
-                WHEN NULLIF(TRIM(COALESCE(p_payment_method, '')), '') IS NOT NULL
-                    THEN TRIM(p_payment_method)
+                WHEN LOWER(TRIM(COALESCE(p_payment_method, ''))) IN ('transfer', 'cash', 'cod')
+                    THEN LOWER(TRIM(p_payment_method))
                 ELSE payment_method
             END
         WHERE id = ANY(v_order_ids);
@@ -2629,6 +3201,8 @@ BEGIN
 
     FOR v_prod IN
         SELECT
+            o.id AS order_id,
+            o.order_code,
             COALESCE(oi.product_id, p.id) AS resolved_product_id,
             SUM(
                 GREATEST(COALESCE(oi.quantity, 0), 0)
@@ -2644,9 +3218,15 @@ BEGIN
           AND COALESCE(o.status, 'pending') <> 'cancelled'
           AND COALESCE(o.stock_deducted, false) = true
           AND COALESCE(oi.product_id, p.id) IS NOT NULL
-        GROUP BY COALESCE(oi.product_id, p.id)
+        GROUP BY o.id, o.order_code, COALESCE(oi.product_id, p.id)
     LOOP
         IF COALESCE(v_prod.restore_qty, 0) > 0 THEN
+            PERFORM set_config('app.stock_movement_type', 'sale_cancel_in', true);
+            PERFORM set_config('app.stock_ref_type', 'order', true);
+            PERFORM set_config('app.stock_ref_id', v_prod.order_id::text, true);
+            PERFORM set_config('app.stock_ref_code', COALESCE(v_prod.order_code, ''), true);
+            PERFORM set_config('app.stock_note', 'Hoàn kho do xóa đơn ' || COALESCE(v_prod.order_code, ''), true);
+
             UPDATE public.products
             SET stock_quantity = stock_quantity + v_prod.restore_qty
             WHERE id = v_prod.resolved_product_id;
@@ -2737,21 +3317,30 @@ BEGIN
 
     FOR v_prod IN
         SELECT
+            po.id AS po_id,
+            po.po_code,
             COALESCE(poi.product_id, p.id) AS resolved_product_id,
             SUM(
                 GREATEST(COALESCE(poi.quantity, 0), 0)
                 * GREATEST(COALESCE(poi.conversion_factor, 1), 0.01)
             ) AS revert_qty
         FROM public.purchase_order_items poi
+        JOIN public.purchase_orders po ON po.id = poi.purchase_order_id
         LEFT JOIN public.products p
             ON poi.product_id IS NULL
            AND NULLIF(TRIM(poi.sku), '') IS NOT NULL
            AND UPPER(p.sku) = UPPER(TRIM(poi.sku))
         WHERE poi.purchase_order_id = ANY(v_po_ids)
           AND COALESCE(poi.product_id, p.id) IS NOT NULL
-        GROUP BY COALESCE(poi.product_id, p.id)
+        GROUP BY po.id, po.po_code, COALESCE(poi.product_id, p.id)
     LOOP
         IF COALESCE(v_prod.revert_qty, 0) > 0 THEN
+            PERFORM set_config('app.stock_movement_type', 'order_edit_adjust', true);
+            PERFORM set_config('app.stock_ref_type', 'purchase_order', true);
+            PERFORM set_config('app.stock_ref_id', v_prod.po_id::text, true);
+            PERFORM set_config('app.stock_ref_code', COALESCE(v_prod.po_code, ''), true);
+            PERFORM set_config('app.stock_note', 'Hoàn tác tồn kho do xóa phiếu nhập ' || COALESCE(v_prod.po_code, ''), true);
+
             UPDATE public.products
             SET stock_quantity = stock_quantity - v_prod.revert_qty
             WHERE id = v_prod.resolved_product_id;

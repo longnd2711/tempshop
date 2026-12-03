@@ -71,7 +71,9 @@ import {
 } from '../utils/purchaseExcelLogic';
 import {
   formatVnd,
+  getProductActivityTimestamp,
   normalizeVietnameseText,
+  searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
@@ -295,13 +297,16 @@ export function PurchasesAdminPanel({
   );
 
   const filteredNeedImportCandidates = useMemo(() => {
-    const norm = normalizeVietnameseText(needImportSearch);
-    if (!norm) return needImportCandidates;
-    return needImportCandidates.filter((c) =>
-      normalizeVietnameseText(
-        `${c.product.sku} ${c.product.barcode ?? ''} ${c.product.name}`,
-      ).includes(norm),
+    if (!needImportSearch.trim()) return needImportCandidates;
+    const rankedProducts = searchAndRankProducts(
+      needImportCandidates.map((c) => c.product),
+      needImportSearch,
+      { includeExtraFields: false },
     );
+    const candById = new Map(needImportCandidates.map((c) => [c.product.id, c]));
+    return rankedProducts
+      .map((p) => candById.get(p.id))
+      .filter((c): c is (typeof needImportCandidates)[number] => Boolean(c));
   }, [needImportCandidates, needImportSearch]);
 
   const resolvedNeedRows = useMemo(
@@ -352,11 +357,12 @@ export function PurchasesAdminPanel({
 
   const filteredProductOptions = useMemo(() => {
     const newestFirst = sortProductsByNewest(products);
-    const norm = normalizeVietnameseText(productFilterText);
-    if (!norm) return newestFirst;
-    return newestFirst.filter((p) =>
-      normalizeVietnameseText(`${p.sku} ${p.barcode ?? ''} ${p.name}`).includes(norm),
-    );
+    if (!productFilterText.trim()) return newestFirst;
+    return searchAndRankProducts(newestFirst, productFilterText, {
+      includeExtraFields: false,
+      secondaryComparator: (a, b) =>
+        getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
+    });
   }, [products, productFilterText]);
 
   const getPoKey = (po: PurchaseOrderRecord) => po.id ?? po.poCode;

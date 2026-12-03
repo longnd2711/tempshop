@@ -14,6 +14,7 @@ import type {
   PrintPaperSize,
   PrintTemplateConfig,
   ShopSettings,
+  SortOption,
 } from '../types/shop';
 import {
   DEFAULT_SHOP_SETTINGS,
@@ -22,6 +23,7 @@ import {
   K80_MIN_WIDTH_MM,
   buildOrderPrintHtml,
   clampK80PaperWidthMm,
+  normalizeSortOption,
   printOrderDocument,
 } from '../utils/shopSettings';
 
@@ -678,6 +680,35 @@ export function ShopSettingsAdminPanel({
 
       {activeSubTab === 'homepage' && (
         <div className="space-y-5">
+          {/* 0. Thứ tự sắp xếp danh mục mặc định */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h3 className="font-display text-base font-bold text-slate-900">
+                Cách sắp xếp mặc định trang chủ
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Thứ tự hiển thị ban đầu khi khách mở cửa hàng (khuyến nghị &quot;Phổ biến &amp; thường bán&quot;: ưu tiên còn hàng, hàng/nhóm nổi bật và bán chạy 90 ngày).
+              </p>
+            </div>
+            <select
+              aria-label="Cách sắp xếp mặc định trang chủ"
+              value={normalizeSortOption(draft.defaultCatalogSort, 'popular')}
+              onChange={(e) =>
+                updateField(
+                  'defaultCatalogSort',
+                  normalizeSortOption(e.target.value as SortOption, 'popular'),
+                )
+              }
+              className="min-h-[40px] sm:w-64 px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+            >
+              <option value="popular">Phổ biến &amp; thường bán</option>
+              <option value="newest">Cập nhật gần nhất</option>
+              <option value="name-asc">Theo tên (A–Z)</option>
+              <option value="price-asc">Giá thấp đến cao</option>
+              <option value="price-desc">Giá cao đến thấp</option>
+            </select>
+          </div>
+
           {/* 1. Khối giới thiệu đầu trang (Hero) */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-3">

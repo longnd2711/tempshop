@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
-  AlertTriangle,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -50,7 +49,9 @@ import {
 } from '../utils/adminLogic';
 import {
   formatVnd,
+  getProductActivityTimestamp,
   normalizeVietnameseText,
+  searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
 import {
@@ -503,24 +504,12 @@ export function WholesaleExportPanel({
     const activeOnly = sortProductsByNewest(
       products.filter((p) => p.isActive !== false),
     );
-    const norm = normalizeVietnameseText(productQuery);
-    if (!norm) return activeOnly.slice(0, 8);
-
-    const exactMatches: Product[] = [];
-    const partialMatches: Product[] = [];
-    for (const p of activeOnly) {
-      const skuNorm = normalizeVietnameseText(p.sku);
-      const barcodeNorm = normalizeVietnameseText(p.barcode ?? '');
-      if (skuNorm === norm || (barcodeNorm && barcodeNorm === norm)) {
-        exactMatches.push(p);
-      } else {
-        const hay = normalizeVietnameseText(`${p.sku} ${p.barcode ?? ''} ${p.name}`);
-        if (hay.includes(norm)) {
-          partialMatches.push(p);
-        }
-      }
-    }
-    return [...exactMatches, ...partialMatches].slice(0, 10);
+    if (!productQuery.trim()) return activeOnly.slice(0, 8);
+    return searchAndRankProducts(activeOnly, productQuery, {
+      includeExtraFields: false,
+      secondaryComparator: (a, b) =>
+        getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
+    }).slice(0, 10);
   }, [productQuery, products]);
 
   const matchingCustomers = useMemo(() => {
@@ -870,18 +859,15 @@ export function WholesaleExportPanel({
   };
 
   const matrixProducts = useMemo(() => {
-    const norm = normalizeVietnameseText(matrixQuery);
     const list = sortProductsByNewest(
       products.filter((p) => p.isActive !== false),
     );
-    if (!norm) return list.slice(0, 80);
-    return list
-      .filter((p) =>
-        normalizeVietnameseText(`${p.sku} ${p.name} ${p.categoryLabel}`).includes(
-          norm,
-        ),
-      )
-      .slice(0, 80);
+    if (!matrixQuery.trim()) return list.slice(0, 80);
+    return searchAndRankProducts(list, matrixQuery, {
+      includeExtraFields: true,
+      secondaryComparator: (a, b) =>
+        getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
+    }).slice(0, 80);
   }, [matrixQuery, products]);
 
   const dirtyEntriesForMatrixTier = useMemo(() => {
@@ -1232,22 +1218,6 @@ export function WholesaleExportPanel({
                     >
                       Công nợ hiện tại: {formatVnd(selectedCustomerDebt.debtAmount)}
                     </span>
-                    {selectedCustomer.creditLimit !== null &&
-                      selectedCustomer.creditLimit !== undefined && (
-                        <span className="text-slate-500 tabular-nums">
-                          · Hạn mức: {formatVnd(selectedCustomer.creditLimit)}
-                        </span>
-                      )}
-                    {(selectedCustomerDebt.overCreditLimit ||
-                      (selectedCustomer.creditLimit !== null &&
-                        selectedCustomer.creditLimit !== undefined &&
-                        selectedCustomerDebt.debtAmount + remainingDebtOnOrder >
-                          selectedCustomer.creditLimit)) && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 font-semibold bg-rose-50 text-rose-800 border border-rose-200 rounded">
-                        <AlertTriangle className="w-3 h-3" aria-hidden="true" />
-                        <span>Vượt hạn mức công nợ</span>
-                      </span>
-                    )}
                   </div>
                 )}
               </div>

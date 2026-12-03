@@ -17,6 +17,7 @@ import type {
 } from '../types/shop';
 import {
   buildCategorySidebarTree,
+  FEATURED_CATEGORY_FILTER,
   filterAndSortProducts,
   normalizeCategoryKey,
 } from '../utils/shopLogic';
@@ -125,6 +126,17 @@ export function CatalogSection({
       prev[activeParentId] ? prev : { ...prev, [activeParentId]: true },
     );
   }, [activeParentId]);
+
+  const featuredCategories = useMemo(
+    () =>
+      categoryTree
+        .filter((c) => c.isActive && c.isFeatured)
+        .sort(
+          (a, b) =>
+            a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'vi'),
+        ),
+    [categoryTree],
+  );
 
   const visibleProducts = products.slice(0, visibleCount);
   const remainingCount = Math.max(0, products.length - visibleProducts.length);
@@ -306,6 +318,7 @@ export function CatalogSection({
               onChange={(e) => onSortChange(e.target.value as SortOption)}
               className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
             >
+              <option value="popular">Phổ biến &amp; thường bán</option>
               <option value="newest">Cập nhật gần nhất</option>
               <option value="name-asc">Theo tên (A–Z)</option>
               <option value="price-asc">Giá thấp đến cao</option>
@@ -359,7 +372,9 @@ export function CatalogSection({
                   <span>
                     Nhóm:{' '}
                     <strong className="font-semibold text-slate-900">
-                      {selectedCategory}
+                      {selectedCategory === FEATURED_CATEGORY_FILTER
+                        ? 'Hàng thường bán'
+                        : selectedCategory}
                     </strong>
                   </span>
                 )}
@@ -430,6 +445,52 @@ export function CatalogSection({
           )}
 
           <div className="flex-1 min-w-0">
+            <div
+              data-testid="catalog-quick-filters"
+              aria-label="Lọc nhanh nhóm nổi bật"
+              className="mb-3 flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                onClick={() => onSelectCategory('all')}
+                className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  selectedCategory === 'all'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                Tất cả
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectCategory(FEATURED_CATEGORY_FILTER)}
+                className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                  selectedCategory === FEATURED_CATEGORY_FILTER
+                    ? 'bg-blue-700 text-white border-blue-700'
+                    : 'bg-white text-blue-700 border-blue-200 hover:bg-blue-50'
+                }`}
+              >
+                Hàng thường bán
+              </button>
+              {featuredCategories.map((cat) => {
+                const isCatActive = isCategorySelected(cat.name);
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => onSelectCategory(cat.name)}
+                    className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                      isCatActive
+                        ? 'bg-blue-700 text-white border-blue-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {cat.name}
+                  </button>
+                );
+              })}
+            </div>
+
             {isLoadingCatalog ? (
               <div
                 className={`grid grid-cols-2 gap-2.5 sm:gap-3.5 lg:gap-4 ${

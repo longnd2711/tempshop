@@ -5,6 +5,7 @@ import type {
   PrintPaperSize,
   PrintTemplateConfig,
   ShopSettings,
+  SortOption,
   StoreInfoCardConfig,
 } from '../types/shop';
 import { buildVietQrPayload } from './vietqr';
@@ -84,7 +85,24 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
     showNote: true,
     showSignature: false,
   },
+  defaultCatalogSort: 'popular',
 };
+
+export function normalizeSortOption(
+  value: unknown,
+  fallback: SortOption = 'popular',
+): SortOption {
+  if (
+    value === 'popular' ||
+    value === 'newest' ||
+    value === 'name-asc' ||
+    value === 'price-asc' ||
+    value === 'price-desc'
+  ) {
+    return value;
+  }
+  return fallback;
+}
 
 function sanitizeString(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value : fallback;
@@ -228,6 +246,10 @@ export function normalizeShopSettings(raw: unknown): ShopSettings {
     invoiceTemplate: normalizePrintTemplate(
       obj.invoiceTemplate,
       def.invoiceTemplate,
+    ),
+    defaultCatalogSort: normalizeSortOption(
+      obj.defaultCatalogSort,
+      def.defaultCatalogSort ?? 'popular',
     ),
   };
 }
@@ -762,18 +784,6 @@ export function buildOrderPrintHtml(
           <td class="sum-label">Tổng thanh toán:</td>
           <td class="sum-val">${escapeHtml(formatPrintNumber(order.total))}</td>
         </tr>
-        ${
-          paidAmount > 0
-            ? `<tr>
-                <td class="sum-label">Đã thanh toán:</td>
-                <td class="sum-val">${escapeHtml(formatPrintNumber(paidAmount))}</td>
-              </tr>
-              <tr>
-                <td class="sum-label">Còn lại:</td>
-                <td class="sum-val">${escapeHtml(formatPrintNumber(remainingAmount))}</td>
-              </tr>`
-            : ''
-        }
       </tbody>
     </table>
     <div class="amount-words">(${escapeHtml(formatVndInWords(order.total))})</div>

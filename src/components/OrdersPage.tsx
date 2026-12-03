@@ -47,7 +47,11 @@ import {
   getOrderRemainingDebt,
   getStaffMinOrderDateTime,
 } from '../utils/adminLogic';
-import { loadPosTabsState } from '../utils/posLogic';
+import {
+  getPaymentMethodLabel,
+  isCashPaymentMethod,
+  loadPosTabsState,
+} from '../utils/posLogic';
 import { formatVnd } from '../utils/shopLogic';
 import {
   DEFAULT_SHOP_SETTINGS,
@@ -69,17 +73,26 @@ interface OrdersPageProps {
   loginNonce?: number;
   posOpenNonce?: number;
   onRefresh: () => void;
+  onRefreshCustomers?: () => Promise<void> | void;
   onBackToShop: () => void;
   onToggleConfirm: (order: OrderRecord) => void;
   onToggleDelivered: (order: OrderRecord) => void;
   onTogglePaid: (order: OrderRecord) => void;
   onOpenCashVoucher?: (draft: QuickVoucherDraft) => void;
+  pendingCustomerFilter?: {
+    query: string;
+    label: string;
+    nonce: number;
+  } | null;
+  onClearPendingCustomerFilter?: () => void;
   onCreateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
+    order?: OrderRecord;
     errorMessage?: string;
   }>;
   onUpdateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
+    order?: OrderRecord;
     errorMessage?: string;
   }>;
   onBulkUpdateOrders?: (
@@ -113,11 +126,14 @@ export function OrdersPage({
   loginNonce = 0,
   posOpenNonce = 0,
   onRefresh,
+  onRefreshCustomers,
   onBackToShop,
   onToggleConfirm,
   onToggleDelivered,
   onTogglePaid,
   onOpenCashVoucher,
+  pendingCustomerFilter = null,
+  onClearPendingCustomerFilter,
   onCreateOrder,
   onUpdateOrder,
   onBulkUpdateOrders,
@@ -156,6 +172,22 @@ export function OrdersPage({
   const [confirmFilter, setConfirmFilter] = useState<ConfirmFilter>('all');
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilter>('all');
   const [payFilter, setPayFilter] = useState<PayFilter>('all');
+  const [activeCustomerFilterLabel, setActiveCustomerFilterLabel] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    if (!pendingCustomerFilter || !pendingCustomerFilter.nonce) return;
+    setViewMode('list');
+    setQuery(pendingCustomerFilter.query);
+    setConfirmFilter('all');
+    setDeliveryFilter('all');
+    setPayFilter('all');
+    setDateFrom(userRole === 'staff' ? staffMinDateTime : '');
+    setDateTo('');
+    setDateClampNotice(null);
+    setActiveCustomerFilterLabel(pendingCustomerFilter.label);
+  }, [pendingCustomerFilter, userRole, staffMinDateTime]);
 
   useEffect(() => {
     if (userRole === 'staff') {
@@ -190,6 +222,8 @@ export function OrdersPage({
     setDateFrom(clampOrderFromDateForRole(freshDefault.from, userRole));
     setDateTo(freshDefault.to);
     setDateClampNotice(null);
+    setActiveCustomerFilterLabel(null);
+    onClearPendingCustomerFilter?.();
   };
 
   const filteredOrders = useMemo(
@@ -263,6 +297,8 @@ export function OrdersPage({
         deliver: 'đã giao hàng',
         undeliver: 'chuyển chưa giao',
         pay: 'đã thanh toán',
+        pay_cash: 'đã thu tiền mặt',
+        pay_transfer: 'đã chuyển khoản',
         unpay: 'chuyển chưa thanh toán',
         cancel: 'đã hủy đơn',
         reopen: 'đã mở lại đơn',
@@ -430,6 +466,7 @@ export function OrdersPage({
           pendingOrderToLoad={orderToOpenInPos}
           onCreateOrder={onCreateOrder}
           onUpdateOrder={onUpdateOrder}
+          onRefreshCustomers={onRefreshCustomers}
           onDraftTabCountChange={setDraftTabCount}
         />
       ) : (
@@ -467,6 +504,25 @@ export function OrdersPage({
               className="px-4 py-3 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg"
             >
               {notice}
+            </div>
+          )}
+
+          {activeCustomerFilterLabel && (
+            <div
+              role="status"
+              className="px-4 py-2.5 text-xs sm:text-sm text-blue-950 bg-blue-50 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                Đang lọc lịch sử mua hàng của khách:{' '}
+                <strong>{activeCustomerFilterLabel}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={handleResetOrderFilters}
+                className="px-2.5 py-1 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+              >
+                Bỏ lọc khách hàng
+              </button>
             </div>
           )}
 
@@ -603,7 +659,9 @@ export function OrdersPage({
                   >
                     <option value="all">Tất cả</option>
                     <option value="unpaid">Chưa thanh toán</option>
-                    <option value="paid">Đã thanh toán</option>
+                    <option value="paid_cash">Đã thu tiền mặt</option>
+                    <option value="paid_transfer">Đã chuyển khoản</option>
+                    <option value="paid">Tất cả đã thanh toán</option>
                   </select>
                 </div>
               </div>
@@ -722,10 +780,18 @@ export function OrdersPage({
                         <button
                           type="button"
                           disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('pay')}
+                          onClick={() => void handleRunBulkOrderAction('pay_cash')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Đã thu tiền mặt
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBulkSubmitting}
+                          onClick={() => void handleRunBulkOrderAction('pay_transfer')}
                           className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
                         >
-                          Đã thanh toán
+                          Đã chuyển khoản
                         </button>
                         <button
                           type="button"
@@ -850,7 +916,7 @@ export function OrdersPage({
                       className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                     >
                       <option value="">-- Giữ nguyên --</option>
-                      <option value="cod">Tiền mặt / COD</option>
+                      <option value="cash">Tiền mặt</option>
                       <option value="transfer">Chuyển khoản</option>
                     </select>
                   </div>
@@ -1093,6 +1159,14 @@ export function OrdersPage({
                               </>
                             )}
                           </button>
+                          {order.confirmedByEmail && (
+                            <p
+                              title={`Xác nhận bởi: ${order.confirmedByEmail}`}
+                              className="mt-1 text-[11px] text-slate-500 max-w-[150px] truncate"
+                            >
+                              {order.confirmedByEmail}
+                            </p>
+                          )}
                         </td>
 
                         <td className="py-4 px-4 whitespace-nowrap">
@@ -1114,17 +1188,27 @@ export function OrdersPage({
                               {order.isDelivered ? 'Đã giao' : 'Chưa giao'}
                             </span>
                           </button>
+                          {order.deliveredByEmail && (
+                            <p
+                              title={`Giao hàng bởi: ${order.deliveredByEmail}`}
+                              className="mt-1 text-[11px] text-slate-500 max-w-[150px] truncate"
+                            >
+                              {order.deliveredByEmail}
+                            </p>
+                          )}
                         </td>
 
                         <td className="py-4 px-4 whitespace-nowrap">
-                          <div className="flex flex-col items-start gap-1.5">
+                          <div className="flex flex-col items-start gap-1">
                             <button
                               type="button"
                               onClick={() => onTogglePaid(order)}
                               aria-pressed={order.isPaid}
                               className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                                 order.isPaid
-                                  ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'
+                                  ? isCashPaymentMethod(order.paymentMethod)
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                    : 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'
                                   : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
                               }`}
                             >
@@ -1133,9 +1217,26 @@ export function OrdersPage({
                                 aria-hidden="true"
                               />
                               <span>
-                                {order.isPaid ? 'Đã thanh toán' : 'Chưa thanh toán'}
+                                {order.isPaid
+                                  ? isCashPaymentMethod(order.paymentMethod)
+                                    ? 'Đã thu tiền mặt'
+                                    : 'Đã chuyển khoản'
+                                  : 'Chưa thanh toán'}
                               </span>
                             </button>
+                            {!order.isPaid && (
+                              <span className="text-[11px] text-slate-500">
+                                Hình thức: {getPaymentMethodLabel(order.paymentMethod)}
+                              </span>
+                            )}
+                            {order.paidByEmail && (
+                              <p
+                                title={`Thu tiền bởi: ${order.paidByEmail}`}
+                                className="text-[11px] text-slate-500 max-w-[160px] truncate"
+                              >
+                                {order.paidByEmail}
+                              </p>
+                            )}
                             {!order.isPaid &&
                               order.status !== 'cancelled' &&
                               onOpenCashVoucher && (

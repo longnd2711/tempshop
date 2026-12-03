@@ -103,9 +103,11 @@ export function ProductCard({
             <p className="text-sm sm:text-[15px] font-bold text-slate-900 tabular-nums leading-tight">
               {formatVnd(product.price)}
             </p>
-            {product.featuredTag && (
+            {(product.featuredTag ||
+              product.isFeatured ||
+              product.categoryIsFeatured) && (
               <span className="text-[11px] text-blue-700 font-medium whitespace-nowrap shrink-0 truncate max-w-[45%]">
-                {product.featuredTag}
+                {product.featuredTag || 'Thường bán'}
               </span>
             )}
           </div>

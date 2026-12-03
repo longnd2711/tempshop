@@ -81,10 +81,88 @@ export function getProductActivityTimestamp(
   return Math.max(validUpdated, validCreated);
 }
 
+export const DEFAULT_SORT_OPTION: SortOption = 'popular';
+export const FEATURED_CATEGORY_FILTER = '__featured__';
+
 export function sortProductsByNewest(products: Product[]): Product[] {
   return [...products].sort(
     (a, b) => getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
   );
+}
+
+export function isProductFeatured(
+  product: Pick<Product, 'isFeatured' | 'categoryIsFeatured' | 'categoryId' | 'category' | 'categoryLabel'>,
+  categoryTree: CategoryNode[] = [],
+): boolean {
+  if (product.isFeatured || product.categoryIsFeatured) {
+    return true;
+  }
+  if (categoryTree.length === 0) return false;
+  const prodCatKey = normalizeCategoryKey(
+    product.category || product.categoryLabel || '',
+  );
+  return categoryTree.some(
+    (cat) =>
+      Boolean(cat.isFeatured) &&
+      ((product.categoryId && cat.id === product.categoryId) ||
+        (prodCatKey.length > 0 && normalizeCategoryKey(cat.name) === prodCatKey)),
+  );
+}
+
+export function compareProductsByPopularCombined(
+  a: Product,
+  b: Product,
+  categoryTree: CategoryNode[] = [],
+): number {
+  // 1. In-stock products ALWAYS rank before out-of-stock products
+  const aInStock = a.stock > 0 ? 0 : 1;
+  const bInStock = b.stock > 0 ? 0 : 1;
+  if (aInStock !== bInStock) {
+    return aInStock - bInStock;
+  }
+
+  // 2. Featured tier (product.isFeatured = 2, category-featured = 1, regular = 0)
+  const aFeaturedTier = a.isFeatured
+    ? 2
+    : isProductFeatured(a, categoryTree)
+      ? 1
+      : 0;
+  const bFeaturedTier = b.isFeatured
+    ? 2
+    : isProductFeatured(b, categoryTree)
+      ? 1
+      : 0;
+  if (aFeaturedTier !== bFeaturedTier) {
+    return bFeaturedTier - aFeaturedTier;
+  }
+
+  // 3. 90-day sales volume descending
+  const aSales90 = Number.isFinite(Number(a.salesCount90d))
+    ? Number(a.salesCount90d)
+    : 0;
+  const bSales90 = Number.isFinite(Number(b.salesCount90d))
+    ? Number(b.salesCount90d)
+    : 0;
+  if (aSales90 !== bSales90) {
+    return bSales90 - aSales90;
+  }
+
+  // 4. Products with images before missing-image items
+  const aHasImage = a.image ? 0 : 1;
+  const bHasImage = b.image ? 0 : 1;
+  if (aHasImage !== bHasImage) {
+    return aHasImage - bHasImage;
+  }
+
+  // 5. Fallback to popularRank, recent activity, and Vietnamese name
+  if (a.popularRank !== b.popularRank) {
+    return a.popularRank - b.popularRank;
+  }
+  const timeDiff = getProductActivityTimestamp(b) - getProductActivityTimestamp(a);
+  if (timeDiff !== 0) {
+    return timeDiff;
+  }
+  return a.name.localeCompare(b.name, 'vi');
 }
 
 export function normalizeVietnameseText(input: string): string {
@@ -97,11 +175,491 @@ export function normalizeVietnameseText(input: string): string {
     .trim();
 }
 
+export function normalizeVietnameseWithDiacritics(input: string): string {
+  return input
+    .normalize('NFC')
+    .toLocaleLowerCase('vi')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function normalizeCategoryKey(input: string): string {
   return normalizeVietnameseText(input)
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function tokenizeSearchText(input: string): string[] {
+  return input.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+function normalizeCodeCompact(input: string): string {
+  return normalizeVietnameseText(input).replace(/[^a-z0-9]/g, '');
+}
+
+function damerauDistanceBounded(
+  a: string,
+  b: string,
+  maxDist: number,
+): number {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (m === 0) return n <= maxDist ? n : maxDist + 1;
+  if (n === 0) return m <= maxDist ? m : maxDist + 1;
+
+  const d: number[][] = Array.from({ length: m + 1 }, () =>
+    new Array<number>(n + 1).fill(0),
+  );
+  for (let i = 0; i <= m; i++) d[i][0] = i;
+  for (let j = 0; j <= n; j++) d[0][j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    let rowMin = maxDist + 1;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(
+        d[i - 1][j] + 1,
+        d[i][j - 1] + 1,
+        d[i - 1][j - 1] + cost,
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, d[i - 2][j - 2] + cost);
+      }
+      d[i][j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+  }
+  return d[m][n] <= maxDist ? d[m][n] : maxDist + 1;
+}
+
+interface PreparedProductQuery {
+  rawDiacritic: string;
+  norm: string;
+  compact: string;
+  hasDiacritics: boolean;
+  tokensRaw: string[];
+  tokensNorm: string[];
+}
+
+function prepareProductQuery(rawQuery: string): PreparedProductQuery {
+  const rawDiacritic = normalizeVietnameseWithDiacritics(rawQuery);
+  const norm = normalizeVietnameseText(rawQuery);
+  const tokensRaw = tokenizeSearchText(rawDiacritic);
+  const tokensNorm = tokensRaw.map((t) => normalizeVietnameseText(t));
+  return {
+    rawDiacritic,
+    norm,
+    compact: normalizeCodeCompact(rawQuery),
+    hasDiacritics: rawDiacritic !== norm,
+    tokensRaw,
+    tokensNorm,
+  };
+}
+
+interface TokenMatchSummary {
+  matched: boolean;
+  allInName: boolean;
+  exactCount: number;
+  prefixCount: number;
+  diacriticExactCount: number;
+  outOfOrderPenalty: number;
+  firstPos: number;
+}
+
+function matchTokensInPool(
+  qTokensRaw: string[],
+  qTokensNorm: string[],
+  pTokensRaw: string[],
+  pTokensNorm: string[],
+  nameTokenCount: number,
+  requireDiacritics: boolean,
+): TokenMatchSummary {
+  if (qTokensNorm.length === 0) {
+    return {
+      matched: false,
+      allInName: false,
+      exactCount: 0,
+      prefixCount: 0,
+      diacriticExactCount: 0,
+      outOfOrderPenalty: 0,
+      firstPos: 999,
+    };
+  }
+
+  let allInName = true;
+  let exactCount = 0;
+  let prefixCount = 0;
+  let diacriticExactCount = 0;
+  let lastPos = -1;
+  let outOfOrderPenalty = 0;
+  let firstPos = 999;
+
+  for (let qi = 0; qi < qTokensNorm.length; qi++) {
+    const qRaw = qTokensRaw[qi];
+    const qNorm = qTokensNorm[qi];
+    if (!qNorm) continue;
+
+    let bestIdx = -1;
+    let bestSubRank = 99;
+    let bestInName = false;
+    let bestRawMatched = false;
+
+    for (let pi = 0; pi < pTokensNorm.length; pi++) {
+      const pRaw = pTokensRaw[pi] ?? '';
+      const pNorm = pTokensNorm[pi] ?? '';
+      const inName = pi < nameTokenCount;
+      let rank = 99;
+      let rawMatched = false;
+
+      if (pRaw === qRaw) {
+        rank = 0;
+        rawMatched = true;
+      } else if (pRaw.startsWith(qRaw)) {
+        rank = 1;
+        rawMatched = true;
+      } else if (!requireDiacritics) {
+        if (pNorm === qNorm) {
+          rank = 2;
+        } else if (pNorm.startsWith(qNorm)) {
+          rank = 3;
+        } else if (qNorm.length >= 4 && pNorm.includes(qNorm)) {
+          rank = 4;
+        }
+      } else if (qRaw.length >= 4 && pRaw.includes(qRaw)) {
+        rank = 2;
+        rawMatched = true;
+      }
+
+      if (rank < 99) {
+        const weightedRank = rank * 10 + (inName ? 0 : 5);
+        const currentBestWeighted = bestSubRank * 10 + (bestInName ? 0 : 5);
+        if (bestIdx === -1 || weightedRank < currentBestWeighted) {
+          bestIdx = pi;
+          bestSubRank = rank;
+          bestInName = inName;
+          bestRawMatched = rawMatched;
+        }
+      }
+    }
+
+    if (bestIdx === -1) {
+      return {
+        matched: false,
+        allInName: false,
+        exactCount: 0,
+        prefixCount: 0,
+        diacriticExactCount: 0,
+        outOfOrderPenalty: 0,
+        firstPos: 999,
+      };
+    }
+
+    if (!bestInName) allInName = false;
+    if (bestRawMatched) diacriticExactCount += 1;
+    if (bestSubRank === 0 || bestSubRank === 2) {
+      exactCount += 1;
+    } else {
+      prefixCount += 1;
+    }
+    if (bestIdx < firstPos) firstPos = bestIdx;
+    if (lastPos > bestIdx) outOfOrderPenalty += 1;
+    lastPos = bestIdx;
+  }
+
+  return {
+    matched: true,
+    allInName,
+    exactCount,
+    prefixCount,
+    diacriticExactCount,
+    outOfOrderPenalty,
+    firstPos,
+  };
+}
+
+function evaluateDirectProductMatch(
+  product: Product,
+  q: PreparedProductQuery,
+  includeExtraFields: boolean,
+): number | null {
+  const skuCompact = normalizeCodeCompact(product.sku);
+  const barcodeCompact = normalizeCodeCompact(product.barcode ?? '');
+  const isCodeLikeQuery = !q.hasDiacritics && !q.rawDiacritic.includes(' ');
+
+  // Tier 0: Exact barcode / SKU (for non-diacritic code-like queries)
+  if (q.compact && isCodeLikeQuery) {
+    if (barcodeCompact && barcodeCompact === q.compact) return 0;
+    if (skuCompact && skuCompact === q.compact) return 10;
+  }
+
+  // Tier 1: Prefix barcode / SKU (only for single-token code queries like "TL-02" or "893500")
+  if (q.compact && isCodeLikeQuery) {
+    if (barcodeCompact && barcodeCompact.startsWith(q.compact)) return 20;
+    if (skuCompact && skuCompact.startsWith(q.compact)) return 30;
+  }
+
+  const nameRaw = normalizeVietnameseWithDiacritics(product.name);
+  const nameNorm = normalizeVietnameseText(product.name);
+  const nameTokensRaw = tokenizeSearchText(nameRaw);
+  const nameTokensNorm = nameTokensRaw.map((t) => normalizeVietnameseText(t));
+
+  const extraSource = includeExtraFields
+    ? `${product.sku} ${product.barcode ?? ''} ${product.brand ?? ''} ${product.category} ${product.categoryLabel} ${product.notes ?? ''} ${product.description}`
+    : `${product.sku} ${product.barcode ?? ''} ${product.brand ?? ''} ${product.categoryLabel || product.category}`;
+  const extraRaw = normalizeVietnameseWithDiacritics(extraSource);
+  const extraNorm = normalizeVietnameseText(extraSource);
+  const extraTokensRaw = tokenizeSearchText(extraRaw);
+  const extraTokensNorm = extraTokensRaw.map((t) => normalizeVietnameseText(t));
+
+  const allTokensRaw = [...nameTokensRaw, ...extraTokensRaw];
+  const allTokensNorm = [...nameTokensNorm, ...extraTokensNorm];
+
+  // Tier 2: Contiguous name match WITH exact Vietnamese diacritics
+  if (q.rawDiacritic) {
+    if (nameRaw === q.rawDiacritic) return 40;
+    if (nameRaw.startsWith(q.rawDiacritic)) return 50;
+    if (nameRaw.includes(q.rawDiacritic)) {
+      return 60 + Math.min(39, nameRaw.indexOf(q.rawDiacritic));
+    }
+  }
+
+  // Tier 3: All query tokens match WITH exact Vietnamese diacritics (e.g. "gọt lợn" -> "Gọt bút chì hình lợn con")
+  const diacriticTokenMatch = matchTokensInPool(
+    q.tokensRaw,
+    q.tokensNorm,
+    allTokensRaw,
+    allTokensNorm,
+    nameTokensNorm.length,
+    true,
+  );
+  if (diacriticTokenMatch.matched) {
+    return (
+      100 +
+      (diacriticTokenMatch.allInName ? 0 : 80) +
+      diacriticTokenMatch.prefixCount * 10 +
+      diacriticTokenMatch.outOfOrderPenalty * 15 +
+      Math.min(20, diacriticTokenMatch.firstPos)
+    );
+  }
+
+  // Tier 4: Contiguous name match without diacritics
+  if (q.norm) {
+    if (nameNorm === q.norm) return 250;
+    if (nameNorm.startsWith(q.norm)) return 260;
+    if (nameNorm.includes(q.norm)) {
+      return 270 + Math.min(39, nameNorm.indexOf(q.norm));
+    }
+  }
+
+  // Tier 5: All query tokens match without diacritics (preferring partial diacritic hits)
+  const normTokenMatch = matchTokensInPool(
+    q.tokensRaw,
+    q.tokensNorm,
+    allTokensRaw,
+    allTokensNorm,
+    nameTokensNorm.length,
+    false,
+  );
+  if (normTokenMatch.matched) {
+    const missingDiacriticPenalty = q.hasDiacritics
+      ? Math.max(0, q.tokensNorm.length - normTokenMatch.diacriticExactCount) * 20
+      : 0;
+    return (
+      320 +
+      missingDiacriticPenalty +
+      (normTokenMatch.allInName ? 0 : 80) +
+      normTokenMatch.prefixCount * 10 +
+      normTokenMatch.outOfOrderPenalty * 15 +
+      Math.min(20, normTokenMatch.firstPos)
+    );
+  }
+
+  // Tier 6: Substring fallback in SKU/barcode/extra fields or collapsed SKU code
+  if (q.rawDiacritic && extraRaw.includes(q.rawDiacritic)) return 520;
+  if (q.norm && extraNorm.includes(q.norm)) return 550;
+  if (
+    q.compact &&
+    q.compact.length >= 3 &&
+    (skuCompact.includes(q.compact) || barcodeCompact.includes(q.compact))
+  ) {
+    return 570;
+  }
+
+  return null;
+}
+
+function evaluateFuzzyProductMatch(
+  product: Product,
+  q: PreparedProductQuery,
+  includeExtraFields: boolean,
+): number | null {
+  if (!q.norm || q.norm.length < 2) return null;
+
+  const nameRaw = normalizeVietnameseWithDiacritics(product.name);
+  const nameNorm = normalizeVietnameseText(product.name);
+  const nameTokensRaw = tokenizeSearchText(nameRaw);
+  const nameTokensNorm = nameTokensRaw.map((t) => normalizeVietnameseText(t));
+
+  const extraSource = includeExtraFields
+    ? `${product.sku} ${product.barcode ?? ''} ${product.brand ?? ''} ${product.category} ${product.categoryLabel}`
+    : `${product.sku} ${product.barcode ?? ''} ${product.categoryLabel || product.category}`;
+  const extraRaw = normalizeVietnameseWithDiacritics(extraSource);
+  const extraTokensRaw = tokenizeSearchText(extraRaw);
+  const extraTokensNorm = extraTokensRaw.map((t) => normalizeVietnameseText(t));
+
+  const allTokensRaw = [...nameTokensRaw, ...extraTokensRaw];
+  const allTokensNorm = [...nameTokensNorm, ...extraTokensNorm];
+
+  if (q.tokensNorm.length === 0 || allTokensNorm.length === 0) return null;
+
+  // Handle single collapsed multi-word query like "gotbutchi" against "gotbutchihinhloncon"
+  if (q.tokensNorm.length === 1 && q.norm.length >= 5) {
+    const collapsedName = nameNorm.replace(/\s+/g, '');
+    if (collapsedName.includes(q.norm)) {
+      return 700;
+    }
+    const maxCollapsedDist = q.norm.length >= 8 ? 2 : 1;
+    const prefixSlice = collapsedName.slice(0, q.norm.length);
+    const prefixDist = damerauDistanceBounded(
+      q.norm,
+      prefixSlice,
+      maxCollapsedDist,
+    );
+    if (prefixDist <= maxCollapsedDist) {
+      return 720 + prefixDist * 40;
+    }
+  }
+
+  let totalNormDist = 0;
+  let totalRawDist = 0;
+  let allInName = true;
+
+  for (let qi = 0; qi < q.tokensNorm.length; qi++) {
+    const qNorm = q.tokensNorm[qi];
+    const qRaw = q.tokensRaw[qi] ?? qNorm;
+    const maxDist = qNorm.length <= 2 ? 0 : qNorm.length <= 4 ? 1 : 2;
+
+    let bestScore = Number.POSITIVE_INFINITY;
+    let bestNormDist = maxDist + 1;
+    let bestRawDist = maxDist + 1;
+    let bestInName = false;
+
+    for (let pi = 0; pi < allTokensNorm.length; pi++) {
+      const pNorm = allTokensNorm[pi] ?? '';
+      const pRaw = allTokensRaw[pi] ?? pNorm;
+      const inName = pi < nameTokensNorm.length;
+
+      let normDist: number;
+      if (pNorm === qNorm || pNorm.startsWith(qNorm)) {
+        normDist = 0;
+      } else if (maxDist === 0) {
+        continue;
+      } else {
+        normDist = damerauDistanceBounded(qNorm, pNorm, maxDist);
+        if (normDist > maxDist && pNorm.length > qNorm.length + 1) {
+          normDist = Math.min(
+            normDist,
+            damerauDistanceBounded(
+              qNorm,
+              pNorm.slice(0, qNorm.length),
+              Math.min(1, maxDist),
+            ),
+          );
+        }
+      }
+
+      if (normDist > maxDist) continue;
+
+      const rawDist =
+        pRaw === qRaw || pRaw.startsWith(qRaw)
+          ? 0
+          : damerauDistanceBounded(qRaw, pRaw, maxDist + 1);
+      const tokenScore =
+        normDist * 100 + rawDist * 10 + (inName ? 0 : 40);
+
+      if (tokenScore < bestScore) {
+        bestScore = tokenScore;
+        bestNormDist = normDist;
+        bestRawDist = rawDist;
+        bestInName = inName;
+      }
+    }
+
+    if (!Number.isFinite(bestScore)) {
+      return null;
+    }
+    if (!bestInName) allInName = false;
+    totalNormDist += bestNormDist;
+    totalRawDist += bestRawDist;
+  }
+
+  return (
+    800 +
+    totalNormDist * 100 +
+    totalRawDist * 10 +
+    (allInName ? 0 : 60)
+  );
+}
+
+export interface SearchProductsOptions<T extends Product> {
+  secondaryComparator?: (a: T, b: T) => number;
+  includeExtraFields?: boolean;
+}
+
+export function searchAndRankProducts<T extends Product>(
+  products: T[],
+  rawQuery: string,
+  options: SearchProductsOptions<T> = {},
+): T[] {
+  const prepared = prepareProductQuery(rawQuery);
+  if (!prepared.norm && !prepared.compact) {
+    return options.secondaryComparator
+      ? [...products].sort(options.secondaryComparator)
+      : [...products];
+  }
+
+  const includeExtraFields = options.includeExtraFields ?? true;
+  const directMatches: Array<{ product: T; score: number }> = [];
+
+  for (const product of products) {
+    const score = evaluateDirectProductMatch(
+      product,
+      prepared,
+      includeExtraFields,
+    );
+    if (score !== null) {
+      directMatches.push({ product, score });
+    }
+  }
+
+  const matches =
+    directMatches.length > 0
+      ? directMatches
+      : products.reduce<Array<{ product: T; score: number }>>((acc, product) => {
+          const fuzzyScore = evaluateFuzzyProductMatch(
+            product,
+            prepared,
+            includeExtraFields,
+          );
+          if (fuzzyScore !== null) {
+            acc.push({ product, score: fuzzyScore });
+          }
+          return acc;
+        }, []);
+
+  matches.sort((a, b) => {
+    if (a.score !== b.score) return a.score - b.score;
+    if (options.secondaryComparator) {
+      const tie = options.secondaryComparator(a.product, b.product);
+      if (tie !== 0) return tie;
+    }
+    return a.product.name.localeCompare(b.product.name, 'vi');
+  });
+
+  return matches.map((entry) => entry.product);
 }
 
 export function formatVnd(amount: number): string {
@@ -207,9 +765,10 @@ export function filterAndSortProducts(
   products: Product[],
   options: FilterProductsOptions,
 ): Product[] {
-  const normalizedQuery = normalizeVietnameseText(options.query);
   const normalizedSelectedCat = normalizeCategoryKey(options.category);
+  const isFeaturedFilter = options.category === FEATURED_CATEGORY_FILTER;
   const descendants =
+    !isFeaturedFilter &&
     options.category !== 'all' &&
     normalizedSelectedCat !== 'all' &&
     options.categoryTree &&
@@ -217,8 +776,12 @@ export function filterAndSortProducts(
       ? buildCategoryDescendantSet(options.categoryTree, options.category)
       : null;
 
-  const filtered = products.filter((product) => {
-    if (options.category !== 'all' && normalizedSelectedCat !== 'all') {
+  const baseFiltered = products.filter((product) => {
+    if (isFeaturedFilter) {
+      if (!isProductFeatured(product, options.categoryTree ?? [])) {
+        return false;
+      }
+    } else if (options.category !== 'all' && normalizedSelectedCat !== 'all') {
       const normProdCat = normalizeCategoryKey(
         product.category || product.categoryLabel || '',
       );
@@ -238,16 +801,39 @@ export function filterAndSortProducts(
     if (options.inStockOnly && product.stock <= 0) {
       return false;
     }
-    if (!normalizedQuery) {
-      return true;
-    }
-    const haystack = normalizeVietnameseText(
-      `${product.name} ${product.sku} ${product.barcode ?? ''} ${product.brand ?? ''} ${product.category} ${product.categoryLabel} ${product.notes ?? ''} ${product.description}`,
-    );
-    return haystack.includes(normalizedQuery);
+    return true;
   });
 
-  return [...filtered].sort((a, b) => {
+  const hasQuery = Boolean(options.query.trim());
+  const popularTieBreaker = (a: Product, b: Product) =>
+    compareProductsByPopularCombined(a, b, options.categoryTree ?? []);
+
+  if (hasQuery) {
+    const matched = searchAndRankProducts(baseFiltered, options.query, {
+      secondaryComparator: popularTieBreaker,
+      includeExtraFields: true,
+    });
+    if (options.sortBy === 'popular') {
+      return matched;
+    }
+    return [...matched].sort((a, b) => {
+      if (options.sortBy === 'newest') {
+        return getProductActivityTimestamp(b) - getProductActivityTimestamp(a);
+      }
+      if (options.sortBy === 'name-asc') {
+        return a.name.localeCompare(b.name, 'vi');
+      }
+      if (options.sortBy === 'price-asc') {
+        return a.price - b.price;
+      }
+      if (options.sortBy === 'price-desc') {
+        return b.price - a.price;
+      }
+      return 0;
+    });
+  }
+
+  return [...baseFiltered].sort((a, b) => {
     if (options.sortBy === 'newest') {
       return getProductActivityTimestamp(b) - getProductActivityTimestamp(a);
     }
@@ -260,7 +846,7 @@ export function filterAndSortProducts(
     if (options.sortBy === 'price-desc') {
       return b.price - a.price;
     }
-    return a.popularRank - b.popularRank;
+    return popularTieBreaker(a, b);
   });
 }
 
@@ -295,6 +881,7 @@ export function calculateCartSummary(
 
 export interface ValidateCheckoutOptions {
   allowEmptyPhone?: boolean;
+  minAddressLength?: number;
 }
 
 export function validateCheckoutForm(
@@ -304,6 +891,7 @@ export function validateCheckoutForm(
   const errors: CheckoutErrors = {};
   const cleanPhone = form.phone.replace(/[\s.-]/g, '');
   const trimmedAddress = form.address.trim();
+  const minAddressLength = options.minAddressLength ?? 4;
 
   if (cleanPhone.length === 0) {
     if (!options.allowEmptyPhone) {
@@ -313,7 +901,11 @@ export function validateCheckoutForm(
     errors.phone = 'Số điện thoại cần bắt đầu bằng 0 và gồm 10–11 chữ số.';
   }
 
-  if (form.deliveryMethod === 'delivery' && trimmedAddress.length < 4) {
+  if (
+    form.deliveryMethod === 'delivery' &&
+    minAddressLength > 0 &&
+    trimmedAddress.length < minAddressLength
+  ) {
     errors.address = 'Vui lòng nhập địa chỉ giao hàng (tòa nhà, số căn hộ hoặc tên đường).';
   }
 

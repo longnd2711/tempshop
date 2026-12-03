@@ -1504,7 +1504,6 @@ export function calculateCustomerDebtMap(
       totalPaidAmount: 0,
       debtAmount: 0,
       unpaidOrderCount: 0,
-      overCreditLimit: false,
     };
     map.set(customerId, created);
     return created;
@@ -1526,17 +1525,6 @@ export function calculateCustomerDebtMap(
     if (debt > 0) {
       entry.unpaidOrderCount += 1;
     }
-  }
-
-  for (const entry of map.values()) {
-    const customer = customerById.get(entry.customerId);
-    const limit = customer?.creditLimit;
-    entry.overCreditLimit =
-      limit !== null &&
-      limit !== undefined &&
-      Number.isFinite(Number(limit)) &&
-      Number(limit) >= 0 &&
-      entry.debtAmount > Number(limit);
   }
 
   return map;
@@ -1641,7 +1629,6 @@ export interface MergedCustomerPreview {
   bankAccount: string;
   bankName: string;
   email: string;
-  creditLimit: number | null;
   notes: string;
   combinedOrdersCount: number;
   combinedTotalSpent: number;
@@ -1673,10 +1660,6 @@ export function buildMergedCustomerPreview(
     ),
   );
 
-  const creditLimits = allOrdered
-    .map((c) => c.creditLimit)
-    .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(Number(v)));
-
   return {
     primaryId: primary.id,
     duplicateIds: others.map((c) => c.id),
@@ -1689,7 +1672,6 @@ export function buildMergedCustomerPreview(
     bankAccount: pickFirstNonEmpty((c) => c.bankAccount),
     bankName: pickFirstNonEmpty((c) => c.bankName),
     email: pickFirstNonEmpty((c) => c.email),
-    creditLimit: creditLimits.length > 0 ? Math.max(...creditLimits) : null,
     notes: mergedNotesParts.join(' | '),
     combinedOrdersCount: allOrdered.reduce((s, c) => s + (c.totalOrders || 0), 0),
     combinedTotalSpent: allOrdered.reduce((s, c) => s + (c.totalSpent || 0), 0),
@@ -1866,7 +1848,7 @@ export function filterOrdersForBulk(
   opts: {
     query?: string;
     status?: string;
-    paymentState?: 'all' | 'paid' | 'unpaid';
+    paymentState?: 'all' | 'paid' | 'paid_cash' | 'paid_transfer' | 'unpaid';
     fromDate?: string;
     toDate?: string;
   },
@@ -1880,7 +1862,14 @@ export function filterOrdersForBulk(
       const st = order.status ?? (order.isConfirmed ? 'confirmed' : 'pending');
       if (st !== opts.status) return false;
     }
+    const isCash = order.paymentMethod === 'cash' || order.paymentMethod === 'cod';
     if (opts.paymentState === 'paid' && !order.isPaid) return false;
+    if (opts.paymentState === 'paid_cash' && (!order.isPaid || !isCash)) {
+      return false;
+    }
+    if (opts.paymentState === 'paid_transfer' && (!order.isPaid || isCash)) {
+      return false;
+    }
     if (opts.paymentState === 'unpaid' && order.isPaid) return false;
 
     if (fromTs !== null || toTs !== null) {
@@ -2025,6 +2014,7 @@ export function resolveProductVatPercent(
 }
 
 export type BulkProductActiveMode = 'keep' | 'show' | 'hide';
+export type BulkProductFeaturedMode = 'keep' | 'featured' | 'unfeatured';
 export type BulkProductStockBoundMode = 'keep' | 'set' | 'clear';
 export type BulkProductCategoryMode = 'keep' | 'set' | 'clear';
 export type BulkProductVatMode = 'keep' | 'set' | 'clear';
@@ -2033,6 +2023,7 @@ export type BulkProductBaseUnitMode = 'keep' | 'set';
 export interface BulkProductUpdateInput {
   productIds: string[];
   activeMode: BulkProductActiveMode;
+  featuredMode?: BulkProductFeaturedMode;
   minStockMode: BulkProductStockBoundMode;
   minStockValue: string;
   maxStockMode: BulkProductStockBoundMode;
@@ -2051,6 +2042,7 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
   vatPercent?: number | null;
   baseUnit?: string;
   isActive?: boolean;
+  isFeatured?: boolean;
   minStock?: number | null;
   maxStock?: number | null;
   errorMessage?: string;
@@ -2071,6 +2063,7 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
     vatPercent?: number | null;
     baseUnit?: string;
     isActive?: boolean;
+    isFeatured?: boolean;
     minStock?: number | null;
     maxStock?: number | null;
   } = {
@@ -2127,6 +2120,9 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
   if (input.activeMode === 'show') result.isActive = true;
   else if (input.activeMode === 'hide') result.isActive = false;
 
+  if (input.featuredMode === 'featured') result.isFeatured = true;
+  else if (input.featuredMode === 'unfeatured') result.isFeatured = false;
+
   if (input.minStockMode === 'clear') {
     result.minStock = null;
   } else if (input.minStockMode === 'set') {
@@ -2158,13 +2154,14 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
     result.vatPercent === undefined &&
     result.baseUnit === undefined &&
     result.isActive === undefined &&
+    result.isFeatured === undefined &&
     result.minStock === undefined &&
     result.maxStock === undefined
   ) {
     return {
       productIds: cleanIds,
       errorMessage:
-        'Vui lòng chọn ít nhất 1 thay đổi (Nhóm hàng, % VAT, Hiển thị trang chủ, ĐVT cơ bản, Tồn nhỏ nhất hoặc Tồn lớn nhất).',
+        'Vui lòng chọn ít nhất 1 thay đổi (Nhóm hàng, % VAT, Hiển thị trang chủ, Thường bán / Nổi bật, ĐVT cơ bản, Tồn nhỏ nhất hoặc Tồn lớn nhất).',
     };
   }
 
@@ -2173,12 +2170,14 @@ export function buildBulkProductUpdatePayload(input: BulkProductUpdateInput): {
 
 export type BulkCategoryVatMode = 'keep' | 'set' | 'clear';
 export type BulkCategoryActiveMode = 'keep' | 'show' | 'hide';
+export type BulkCategoryFeaturedMode = 'keep' | 'featured' | 'unfeatured';
 
 export interface BulkCategoryUpdateInput {
   categoryIds: string[];
   vatMode?: BulkCategoryVatMode;
   vatValue?: string;
   activeMode: BulkCategoryActiveMode;
+  featuredMode?: BulkCategoryFeaturedMode;
 }
 
 export function buildBulkCategoryUpdatePayload(
@@ -2187,6 +2186,7 @@ export function buildBulkCategoryUpdatePayload(
   categoryIds: string[];
   vatPercent?: number | null;
   isActive?: boolean;
+  isFeatured?: boolean;
   errorMessage?: string;
 } {
   const cleanIds = Array.from(
@@ -2203,6 +2203,7 @@ export function buildBulkCategoryUpdatePayload(
     categoryIds: string[];
     vatPercent?: number | null;
     isActive?: boolean;
+    isFeatured?: boolean;
   } = {
     categoryIds: cleanIds,
   };
@@ -2231,11 +2232,18 @@ export function buildBulkCategoryUpdatePayload(
   if (input.activeMode === 'show') result.isActive = true;
   else if (input.activeMode === 'hide') result.isActive = false;
 
-  if (result.vatPercent === undefined && result.isActive === undefined) {
+  if (input.featuredMode === 'featured') result.isFeatured = true;
+  else if (input.featuredMode === 'unfeatured') result.isFeatured = false;
+
+  if (
+    result.vatPercent === undefined &&
+    result.isActive === undefined &&
+    result.isFeatured === undefined
+  ) {
     return {
       categoryIds: cleanIds,
       errorMessage:
-        'Vui lòng chọn ít nhất 1 thay đổi (% thuế GTGT hoặc Trạng thái hiển thị).',
+        'Vui lòng chọn ít nhất 1 thay đổi (% thuế GTGT, Nhóm nổi bật hoặc Trạng thái hiển thị).',
     };
   }
 

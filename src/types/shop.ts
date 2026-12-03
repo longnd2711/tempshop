@@ -4,7 +4,7 @@ export type SortOption = 'newest' | 'name-asc' | 'price-asc' | 'price-desc' | 'p
 
 export type DeliveryMethod = 'delivery' | 'pickup';
 
-export type PaymentMethod = 'cod' | 'transfer';
+export type PaymentMethod = 'cash' | 'cod' | 'transfer';
 
 export type OrderLifecycleStatus =
   | 'pending'
@@ -21,6 +21,7 @@ export interface CategoryNode {
   sortOrder: number;
   isActive: boolean;
   vatPercent?: number | null;
+  isFeatured?: boolean;
 }
 
 export interface PurchasePackOption {
@@ -57,6 +58,9 @@ export interface Product {
   notes?: string;
   featuredTag?: string;
   isActive?: boolean;
+  isFeatured?: boolean;
+  categoryIsFeatured?: boolean;
+  salesCount90d?: number;
   vatPercent?: number | null;
   categoryVatPercent?: number | null;
   createdAtIso?: string;
@@ -125,6 +129,9 @@ export interface OrderRecord {
   confirmedAt?: string | null;
   deliveredAt?: string | null;
   paidAt?: string | null;
+  confirmedByEmail?: string;
+  deliveredByEmail?: string;
+  paidByEmail?: string;
   syncedToSupabase?: boolean;
   orderType?: 'retail' | 'wholesale';
   priceTierId?: string | null;
@@ -223,6 +230,7 @@ export interface ShopSettings {
   footerNote: string;
   orderTemplate: PrintTemplateConfig;
   invoiceTemplate: PrintTemplateConfig;
+  defaultCatalogSort?: SortOption;
 }
 
 export interface AdminUser {
@@ -302,7 +310,6 @@ export interface CustomerRecord {
   bankAccount?: string | null;
   bankName?: string | null;
   email?: string | null;
-  creditLimit?: number | null;
   defaultPriceTierId?: string | null;
   notes: string;
   totalOrders: number;
@@ -483,7 +490,32 @@ export interface CustomerDebtSummary {
   totalPaidAmount: number;
   debtAmount: number;
   unpaidOrderCount: number;
-  overCreditLimit: boolean;
+}
+
+export type StockMovementType =
+  | 'purchase_in'
+  | 'sale_out'
+  | 'sale_cancel_in'
+  | 'order_edit_adjust'
+  | 'manual_adjust'
+  | 'initial_stock';
+
+export interface StockMovementRecord {
+  id: string;
+  productId: string;
+  sku: string;
+  productName: string;
+  movementType: StockMovementType;
+  quantityDelta: number;
+  stockBefore: number;
+  stockAfter: number;
+  referenceCode: string;
+  referenceType: string;
+  referenceId?: string | null;
+  note: string;
+  actorEmail: string;
+  createdAt: string;
+  createdAtIso?: string;
 }
 
 export interface SupplierDebtSummary {

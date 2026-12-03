@@ -7,10 +7,13 @@ import {
   clampCartQuantity,
   clampOrderQuantity,
   clearSavedGuestCheckout,
+  compareProductsByPopularCombined,
   decodeRfc4648Base32,
+  DEFAULT_SORT_OPTION,
   encodeRfc4648Base32,
   extractCategories,
   extractTopCategories,
+  FEATURED_CATEGORY_FILTER,
   filterAndSortProducts,
   formatStockAndOrderedDisplay,
   formatStockDisplay,
@@ -19,11 +22,13 @@ import {
   generateOrderCode,
   getNextDailyOrderSequence,
   getProductActivityTimestamp,
+  isProductFeatured,
   loadSavedGuestCheckout,
   MAX_ORDER_QUANTITY,
   normalizeVietnameseText,
   resolveMatchingCategory,
   saveGuestCheckout,
+  searchAndRankProducts,
   sortProductsByNewest,
   validateCheckoutForm,
 } from './shopLogic';
@@ -50,6 +55,7 @@ import {
   saveStoredOrders,
 } from '../lib/supabaseOrders';
 import {
+  mapStockMovementRow,
   mapSupabaseCashVoucherRow,
   mapSupabaseCustomerRow,
   mapSupabasePurchaseOrderRow,
@@ -152,14 +158,21 @@ import {
   createNewPosTab,
   findExactProductByCode,
   formatPosTabDisplayTitle,
+  getPaymentMethodLabel,
+  isCashPaymentMethod,
   isPosTabBlank,
   loadPosTabsState,
+  mergeCustomerAddresses,
+  normalizePaymentMethod,
+  normalizePosDraftTab,
   openOrderInPosTabs,
   POS_TABS_STORAGE_KEY,
+  rankCustomerMatchesForQuery,
   resolvePosQtyInputCommit,
   savePosTabsState,
   searchPosProducts,
   setPosItemQuantity,
+  splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
 } from './posLogic';
@@ -189,6 +202,7 @@ import {
   formatVndInWords,
   formatZaloHref,
   normalizeShopSettings,
+  normalizeSortOption,
 } from './shopSettings';
 import type {
   CartItem,
@@ -2627,7 +2641,6 @@ test('customer merge preview, debt maps, cashbook summary, voucher codes, and ro
     bankAccount: '',
     bankName: '',
     email: '',
-    creditLimit: 500000,
     notes: 'Xuất hóa đơn cuối tháng',
     totalOrders: 5,
     totalSpent: 800000,
@@ -2644,7 +2657,6 @@ test('customer merge preview, debt maps, cashbook summary, voucher codes, and ro
     bankAccount: '190300001111',
     bankName: 'Techcombank',
     email: 'ketoan@tieuhoca.edu.vn',
-    creditLimit: 1000000,
     notes: 'Giao giờ hành chính',
     totalOrders: 2,
     totalSpent: 200000,
@@ -2658,7 +2670,6 @@ test('customer merge preview, debt maps, cashbook summary, voucher codes, and ro
   assert.equal(merged.defaultAddress, 'Phòng Kế toán');
   assert.equal(merged.bankAccount, '190300001111');
   assert.equal(merged.email, 'ketoan@tieuhoca.edu.vn');
-  assert.equal(merged.creditLimit, 1000000);
   assert.equal(merged.combinedOrdersCount, 7);
   assert.equal(merged.combinedTotalSpent, 1000000);
   assert.equal(
@@ -2712,7 +2723,6 @@ test('customer merge preview, debt maps, cashbook summary, voucher codes, and ro
   ];
   const custDebtMap = calculateCustomerDebtMap(ordersForDebt, [c1, c2]);
   assert.equal(custDebtMap.get('c1')?.debtAmount, 600000);
-  assert.equal(custDebtMap.get('c1')?.overCreditLimit, true);
   assert.equal(custDebtMap.get('c2')?.debtAmount, 0);
 
   const suppliersForDebt: SupplierRecord[] = [
@@ -3502,12 +3512,19 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
   assert.ok(orderHtml.includes(DEFAULT_SHOP_SETTINGS.bankAccountNumber));
 
   const invoiceDefaultHtml = buildOrderPrintHtml(
-    sampleOrder,
+    { ...sampleOrder, paidAmount: 20000 },
     DEFAULT_SHOP_SETTINGS,
     'invoice',
   );
   assert.ok(invoiceDefaultHtml.includes('HÓA ĐƠN BÁN HÀNG'));
   assert.ok(invoiceDefaultHtml.includes('80mm'));
+  assert.equal(invoiceDefaultHtml.includes('Đã thanh toán:'), false);
+  assert.equal(invoiceDefaultHtml.includes('Còn lại:'), false);
+  assert.equal(orderHtml.includes('Đã thanh toán:'), false);
+  assert.equal(orderHtml.includes('Còn lại:'), false);
+  assert.equal(DEFAULT_SHOP_SETTINGS.defaultCatalogSort, 'popular');
+  assert.equal(normalizeSortOption('unknown'), 'popular');
+  assert.equal(normalizeSortOption('price-asc'), 'price-asc');
 
   // K80 paper width clamping & proportional scaling (55..90mm)
   assert.equal(clampK80PaperWidthMm(40), 55);
@@ -4007,5 +4024,657 @@ test('buildBulkCategoryUpdatePayload validates and builds VAT % and storefront v
       activeMode: 'keep',
     }).errorMessage,
   );
+});
+
+test('combined popular sorting, featured products/categories, 90d sales, and bulk featured payloads work properly', () => {
+  assert.equal(DEFAULT_SORT_OPTION, 'popular');
+
+  const categories: CategoryNode[] = [
+    {
+      id: 'cat-featured',
+      name: 'Bút viết',
+      slug: 'but-viet',
+      parentId: null,
+      sortOrder: 1,
+      isActive: true,
+      isFeatured: true,
+    },
+    {
+      id: 'cat-regular',
+      name: 'Tạp hóa',
+      slug: 'tap-hoa',
+      parentId: null,
+      sortOrder: 2,
+      isActive: true,
+      isFeatured: false,
+    },
+  ];
+
+  const mappedCat = mapSupabaseRowToCategory(
+    {
+      id: 'cat-featured',
+      name: 'Bút viết',
+      slug: 'but-viet',
+      is_active: true,
+      is_featured: true,
+    },
+    0,
+  );
+  assert.equal(mappedCat.isFeatured, true);
+
+  const mappedProd = mapSupabaseRowToProduct(
+    {
+      id: 'prod-1',
+      category_id: 'cat-featured',
+      sku: 'BUT-01',
+      name: 'Bút bi Thiên Long',
+      selling_price: 5000,
+      stock_quantity: 20,
+      is_featured: true,
+      category_is_featured: true,
+      sales_count_90d: 45,
+    },
+    0,
+  );
+  assert.equal(mappedProd.isFeatured, true);
+  assert.equal(mappedProd.categoryIsFeatured, true);
+  assert.equal(mappedProd.salesCount90d, 45);
+
+  const baseProd: Product = {
+    id: 'b',
+    sku: 'S',
+    name: 'Item',
+    category: 'Tạp hóa',
+    categoryId: 'cat-regular',
+    categoryLabel: 'Tạp hóa',
+    price: 10000,
+    unit: 'Cái',
+    stock: 10,
+    image: 'https://example.com/a.jpg',
+    description: '',
+    variants: ['Tiêu chuẩn'],
+    popularRank: 10,
+    isFeatured: false,
+    salesCount90d: 0,
+  };
+
+  const outOfStockFeatured: Product = {
+    ...baseProd,
+    id: 'oos-featured',
+    name: 'Hết hàng nhưng nổi bật',
+    stock: 0,
+    isFeatured: true,
+    salesCount90d: 500,
+  };
+  const regularHighSales: Product = {
+    ...baseProd,
+    id: 'reg-high',
+    name: 'Thường bán chạy 90 ngày',
+    salesCount90d: 120,
+  };
+  const regularLowSales: Product = {
+    ...baseProd,
+    id: 'reg-low',
+    name: 'Thường bán ít',
+    salesCount90d: 3,
+  };
+  const catFeaturedProd: Product = {
+    ...baseProd,
+    id: 'cat-feat',
+    name: 'Thuộc nhóm nổi bật',
+    category: 'Bút viết',
+    categoryId: 'cat-featured',
+    categoryLabel: 'Bút viết',
+    salesCount90d: 10,
+  };
+  const prodFeaturedLowSales: Product = {
+    ...baseProd,
+    id: 'prod-feat',
+    name: 'Sản phẩm nổi bật',
+    isFeatured: true,
+    salesCount90d: 5,
+  };
+
+  const sorted = filterAndSortProducts(
+    [
+      outOfStockFeatured,
+      regularLowSales,
+      regularHighSales,
+      catFeaturedProd,
+      prodFeaturedLowSales,
+    ],
+    {
+      category: 'all',
+      query: '',
+      sortBy: 'popular',
+      inStockOnly: false,
+      categoryTree: categories,
+    },
+  );
+
+  // In-stock featured product > in-stock featured category > high 90d sales > low 90d sales > out-of-stock featured
+  assert.deepEqual(
+    sorted.map((p) => p.id),
+    ['prod-feat', 'cat-feat', 'reg-high', 'reg-low', 'oos-featured'],
+  );
+  assert.ok(
+    compareProductsByPopularCombined(prodFeaturedLowSales, outOfStockFeatured, categories) < 0,
+  );
+  assert.equal(isProductFeatured(catFeaturedProd, categories), true);
+  assert.equal(isProductFeatured(regularHighSales, categories), false);
+
+  const featuredOnly = filterAndSortProducts(
+    [outOfStockFeatured, regularHighSales, catFeaturedProd, prodFeaturedLowSales],
+    {
+      category: FEATURED_CATEGORY_FILTER,
+      query: '',
+      sortBy: 'popular',
+      inStockOnly: false,
+      categoryTree: categories,
+    },
+  );
+  assert.deepEqual(
+    featuredOnly.map((p) => p.id),
+    ['prod-feat', 'cat-feat', 'oos-featured'],
+  );
+
+  const prodBulk = buildBulkProductUpdatePayload({
+    productIds: ['p-1'],
+    activeMode: 'keep',
+    featuredMode: 'featured',
+    minStockMode: 'keep',
+    minStockValue: '',
+    maxStockMode: 'keep',
+    maxStockValue: '',
+  });
+  assert.equal(prodBulk.errorMessage, undefined);
+  assert.equal(prodBulk.isFeatured, true);
+
+  const catBulk = buildBulkCategoryUpdatePayload({
+    categoryIds: ['cat-1'],
+    vatMode: 'keep',
+    activeMode: 'keep',
+    featuredMode: 'unfeatured',
+  });
+  assert.equal(catBulk.errorMessage, undefined);
+  assert.equal(catBulk.isFeatured, false);
+});
+
+test('POS customer combobox matching, address history merging, transfer QR defaults, and print confirmed-unpaid order', () => {
+  const freshTab = createNewPosTab(1);
+  assert.equal(freshTab.customerName, '');
+  assert.equal(freshTab.address, '');
+  assert.equal(freshTab.deliveryMethod, 'delivery');
+  assert.equal(freshTab.paymentMethod, 'transfer');
+
+  // Legacy walk-in draft normalizes cleanly
+  const upgraded = normalizePosDraftTab(
+    {
+      customerName: 'Khách lẻ',
+      address: 'Tại quầy',
+      deliveryMethod: 'pickup',
+      paymentMethod: 'cod',
+    },
+    0,
+  );
+  assert.equal(upgraded.customerName, '');
+  assert.equal(upgraded.address, '');
+  assert.equal(upgraded.deliveryMethod, 'delivery');
+  assert.equal(upgraded.paymentMethod, 'cod');
+
+  // Multi-address splitting and merging deduplicates & appends `[old]; [new]`
+  assert.deepEqual(
+    splitCustomerAddresses('CT2.1111; Tại quầy; P902 CT1; ct2.1111'),
+    ['CT2.1111', 'P902 CT1'],
+  );
+  assert.equal(
+    mergeCustomerAddresses('CT2.1111', 'P902 CT1'),
+    'CT2.1111; P902 CT1',
+  );
+  assert.equal(
+    mergeCustomerAddresses('CT2.1111; P902 CT1', 'ct2.1111'),
+    'CT2.1111; P902 CT1',
+  );
+
+  // Customer ranking prioritizes exact/prefix/totalOrders
+  const customerList: CustomerRecord[] = [
+    {
+      id: 'c1',
+      fullName: 'Nguyễn Minh An',
+      phone: '0901111222',
+      defaultAddress: 'CT1',
+      notes: '',
+      totalOrders: 1,
+      totalSpent: 50000,
+      lastOrderAt: '',
+    },
+    {
+      id: 'c2',
+      fullName: 'An',
+      phone: '0903333444',
+      defaultAddress: 'CT2; CT3',
+      notes: '',
+      totalOrders: 2,
+      totalSpent: 100000,
+      lastOrderAt: '',
+    },
+    {
+      id: 'c3',
+      fullName: 'An Bình',
+      phone: '0905555666',
+      defaultAddress: 'An Bình City',
+      notes: '',
+      totalOrders: 8,
+      totalSpent: 500000,
+      lastOrderAt: '',
+    },
+  ];
+  const rankedAn = rankCustomerMatchesForQuery(customerList, 'An', 8);
+  assert.deepEqual(
+    rankedAn.map((c) => c.id),
+    ['c2', 'c3', 'c1'],
+  );
+
+  // Build confirmed-unpaid order on print vs completed on finalize
+  const populatedTab = {
+    ...freshTab,
+    customerId: 'c2',
+    customerName: 'An',
+    phone: '',
+    address: 'An',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'SKU-1',
+        name: 'Vở ô ly',
+        categoryLabel: 'Sách vở',
+        unit: 'Quyển',
+        variant: 'Tiêu chuẩn',
+        unitPrice: 10000,
+        quantity: 2,
+        image: '',
+      },
+    ],
+  };
+
+  assert.deepEqual(
+    validateCheckoutForm(
+      {
+        customerName: populatedTab.customerName,
+        phone: populatedTab.phone,
+        address: populatedTab.address,
+        note: populatedTab.note,
+        deliveryMethod: populatedTab.deliveryMethod,
+        paymentMethod: populatedTab.paymentMethod,
+      },
+      { allowEmptyPhone: true, minAddressLength: 0 },
+    ),
+    {},
+  );
+
+  const printedDebtOrder = buildOrderRecordFromPosTab(populatedTab, {
+    markConfirmedAndPaid: false,
+    markConfirmedUnpaid: true,
+  });
+  assert.equal(printedDebtOrder.status, 'confirmed');
+  assert.equal(printedDebtOrder.isConfirmed, true);
+  assert.equal(printedDebtOrder.isDelivered, false);
+  assert.equal(printedDebtOrder.isPaid, false);
+  assert.equal(printedDebtOrder.paidAmount, 0);
+  assert.equal(printedDebtOrder.customerId, 'c2');
+  assert.equal(printedDebtOrder.deliveryMethod, 'delivery');
+
+  const completedOrder = buildOrderRecordFromPosTab(populatedTab, {
+    markConfirmedAndPaid: true,
+  });
+  assert.equal(completedOrder.status, 'completed');
+  assert.equal(completedOrder.isConfirmed, true);
+  assert.equal(completedOrder.isDelivered, true);
+  assert.equal(completedOrder.isPaid, true);
+  assert.equal(completedOrder.paidAmount, 20000);
+});
+
+test('searchAndRankProducts, filterAndSortProducts, and searchPosProducts support Phương án 2 Vietnamese multi-word, diacritic priority, and typo fallback', () => {
+  const baseProd: Product = {
+    id: 'sp-1',
+    sku: 'GOT-LON-01',
+    name: 'Gọt bút chì hình lợn con',
+    category: 'Đồ dùng học sinh',
+    categoryLabel: 'Đồ dùng học sinh',
+    unit: 'Cái',
+    price: 15000,
+    stock: 20,
+    orderedQuantity: 0,
+    description: '',
+    variants: ['Tiêu chuẩn'],
+    image: '',
+    popularRank: 10,
+    salesCount90d: 1,
+  };
+
+  const catalog: Product[] = [
+    {
+      ...baseProd,
+      id: 'got-lon-to',
+      sku: 'GOT-LON-02',
+      name: 'Gọt bút chì lớn',
+      salesCount90d: 99,
+      popularRank: 1,
+    },
+    baseProd,
+    {
+      ...baseProd,
+      id: 'but-chi',
+      sku: 'BC-2B',
+      name: 'Bút chì gỗ 2B Thiên Long',
+      salesCount90d: 50,
+    },
+  ];
+
+  // 1. Non-contiguous query with Vietnamese diacritics: "gọt lợn" matches "Gọt bút chì hình lợn con" first
+  const exactDiacriticHits = searchAndRankProducts(catalog, 'gọt lợn');
+  assert.equal(exactDiacriticHits[0]?.id, 'sp-1');
+
+  // Homepage filterAndSortProducts also prioritizes exact-diacritic match over higher-sales unaccented match
+  const homepageHits = filterAndSortProducts(catalog, {
+    category: 'all',
+    query: 'gọt lợn',
+    sortBy: 'popular',
+    inStockOnly: false,
+  });
+  assert.equal(homepageHits[0]?.id, 'sp-1');
+
+  // POS searchPosProducts finds "Gọt bút chì hình lợn con" first
+  const posHits = searchPosProducts(catalog, 'gọt lợn');
+  assert.equal(posHits[0]?.id, 'sp-1');
+
+  // 2. Unaccented multi-word query still finds it
+  const unaccentedHits = searchAndRankProducts(catalog, 'got lon');
+  assert.equal(
+    unaccentedHits.some((p) => p.id === 'sp-1'),
+    true,
+  );
+
+  // 3. Fuzzy typo fallback (1-2 chars mistyped/transposed) kicks in when direct match is empty
+  const typoToneHits = searchAndRankProducts(catalog, 'gọt lựn');
+  assert.equal(typoToneHits[0]?.id, 'sp-1');
+
+  const transposeHits = searchAndRankProducts(catalog, 'gto lợn');
+  assert.equal(transposeHits[0]?.id, 'sp-1');
+
+  const typoPencilHits = searchPosProducts(catalog, 'bút chf');
+  assert.equal(
+    typoPencilHits.some((p) => p.id === 'but-chi'),
+    true,
+  );
+
+  // 4. Unrelated gibberish returns empty
+  assert.deepEqual(searchAndRankProducts(catalog, 'zzzzqqqq'), []);
+});
+
+test('1A/2A/3B/4A: payment method normalization, paid_cash/paid_transfer filters, POS status toggles, actor emails, and stock movements', () => {
+  // 1. Payment method helpers (1A)
+  assert.equal(normalizePaymentMethod('cash'), 'cash');
+  assert.equal(normalizePaymentMethod('cod'), 'cod');
+  assert.equal(normalizePaymentMethod('transfer'), 'transfer');
+  assert.equal(normalizePaymentMethod(''), 'transfer');
+  assert.equal(normalizePaymentMethod(undefined), 'transfer');
+
+  assert.equal(isCashPaymentMethod('cash'), true);
+  assert.equal(isCashPaymentMethod('cod'), true);
+  assert.equal(isCashPaymentMethod('transfer'), false);
+
+  assert.equal(getPaymentMethodLabel('cash'), 'Tiền mặt');
+  assert.equal(getPaymentMethodLabel('cod'), 'Tiền mặt (COD)');
+  assert.equal(getPaymentMethodLabel('transfer'), 'Chuyển khoản QR');
+
+  // 2. Order filtering by paid_cash vs paid_transfer vs unpaid (2A)
+  const sampleOrders: OrderRecord[] = [
+    {
+      id: 'ord-cash',
+      orderCode: 'DH-CASH',
+      createdAt: '2026-12-03T08:00:00Z',
+      customerName: 'Khách Tiền Mặt',
+      phone: '0901',
+      address: 'CT1',
+      note: '',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 100000,
+      shippingFee: 0,
+      paidAmount: 100000,
+      total: 100000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: true,
+    },
+    {
+      id: 'ord-cod',
+      orderCode: 'DH-COD',
+      createdAt: '2026-12-03T08:10:00Z',
+      customerName: 'Khách COD cũ',
+      phone: '0902',
+      address: 'CT1',
+      note: '',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'cod',
+      items: [],
+      subtotal: 150000,
+      shippingFee: 0,
+      paidAmount: 150000,
+      total: 150000,
+      status: 'completed',
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: true,
+    },
+    {
+      id: 'ord-transfer',
+      orderCode: 'DH-CK',
+      createdAt: '2026-12-03T08:20:00Z',
+      customerName: 'Khách Chuyển Khoản',
+      phone: '0903',
+      address: 'CT2',
+      note: '',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'transfer',
+      items: [],
+      subtotal: 200000,
+      shippingFee: 0,
+      paidAmount: 200000,
+      total: 200000,
+      status: 'completed',
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: true,
+    },
+    {
+      id: 'ord-unpaid-cash',
+      orderCode: 'DH-NO',
+      createdAt: '2026-12-03T08:30:00Z',
+      customerName: 'Khách Chưa Trả',
+      phone: '0904',
+      address: 'CT3',
+      note: '',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 50000,
+      shippingFee: 0,
+      paidAmount: 0,
+      total: 50000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+  ];
+
+  const paidCash = filterOrders(sampleOrders, {
+    query: '',
+    confirmFilter: 'all',
+    payFilter: 'paid_cash',
+  });
+  assert.deepEqual(
+    paidCash.map((o) => o.id),
+    ['ord-cod', 'ord-cash'],
+  );
+
+  const paidTransfer = filterOrders(sampleOrders, {
+    query: '',
+    confirmFilter: 'all',
+    payFilter: 'paid_transfer',
+  });
+  assert.deepEqual(
+    paidTransfer.map((o) => o.id),
+    ['ord-transfer'],
+  );
+
+  const unpaid = filterOrders(sampleOrders, {
+    query: '',
+    confirmFilter: 'all',
+    payFilter: 'unpaid',
+  });
+  assert.deepEqual(
+    unpaid.map((o) => o.id),
+    ['ord-unpaid-cash'],
+  );
+
+  const bulkCash = filterOrdersForBulk(sampleOrders, {
+    query: '',
+    status: 'all',
+    paymentState: 'paid_cash',
+    fromDate: '',
+    toDate: '',
+  });
+  assert.deepEqual(
+    bulkCash.map((o) => o.id),
+    ['ord-cash', 'ord-cod'],
+  );
+
+  const bulkTransfer = filterOrdersForBulk(sampleOrders, {
+    query: '',
+    status: 'all',
+    paymentState: 'paid_transfer',
+    fromDate: '',
+    toDate: '',
+  });
+  assert.deepEqual(
+    bulkTransfer.map((o) => o.id),
+    ['ord-transfer'],
+  );
+
+  // 3. buildOrderRecordFromPosTab preserves toggled isPaid & isDelivered (2A)
+  const baseTab = createNewPosTab(1);
+  const toggledCashTab = {
+    ...baseTab,
+    customerId: 'c1',
+    customerName: 'Chị Mai',
+    phone: '0988777666',
+    address: 'CT1',
+    paymentMethod: 'cash' as const,
+    isPaid: true,
+    isDelivered: true,
+    items: [
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        name: 'Vở ô ly',
+        categoryLabel: 'Vở',
+        unit: 'Quyển',
+        variant: 'Tiêu chuẩn',
+        unitPrice: 12000,
+        quantity: 3,
+        image: '',
+      },
+    ],
+  };
+
+  const printedPreserved = buildOrderRecordFromPosTab(toggledCashTab, {
+    markConfirmedAndPaid: false,
+    markConfirmedUnpaid: true,
+  });
+  assert.equal(printedPreserved.paymentMethod, 'cash');
+  assert.equal(printedPreserved.isConfirmed, true);
+  assert.equal(printedPreserved.isPaid, true);
+  assert.equal(printedPreserved.isDelivered, true);
+  assert.equal(printedPreserved.paidAmount, 36000);
+  assert.equal(printedPreserved.status, 'completed');
+
+  const draftPreserved = buildOrderRecordFromPosTab(
+    { ...toggledCashTab, paymentMethod: 'transfer', isPaid: true, isDelivered: false },
+    { markConfirmedAndPaid: false },
+  );
+  assert.equal(draftPreserved.paymentMethod, 'transfer');
+  assert.equal(draftPreserved.isPaid, true);
+  assert.equal(draftPreserved.isDelivered, false);
+  assert.equal(draftPreserved.paidAmount, 36000);
+
+  // 4. mapSupabaseOrderRow maps actor emails & normalizes paymentMethod (1A)
+  const mappedOrder = mapSupabaseOrderRow({
+    id: 'row-1',
+    order_code: 'DH-1203-01',
+    created_at: '2026-12-03T09:00:00Z',
+    customer_name: 'Anh Hùng',
+    phone: '0912345678',
+    address: 'CT2',
+    delivery_method: 'delivery',
+    payment_method: 'cash',
+    items: [],
+    subtotal: 50000,
+    shipping_fee: 0,
+    total_amount: 50000,
+    paid_amount: 50000,
+    status: 'completed',
+    is_confirmed: true,
+    is_delivered: true,
+    is_paid: true,
+    confirmed_by_email: 'confirm@shop.vn',
+    delivered_by_email: 'ship@shop.vn',
+    paid_by_email: 'cashier@shop.vn',
+  });
+  assert.equal(mappedOrder.paymentMethod, 'cash');
+  assert.equal(mappedOrder.confirmedByEmail, 'confirm@shop.vn');
+  assert.equal(mappedOrder.deliveredByEmail, 'ship@shop.vn');
+  assert.equal(mappedOrder.paidByEmail, 'cashier@shop.vn');
+
+  // 5. mapStockMovementRow maps ledger rows and handles unknown type fallback (4A)
+  const purchaseIn = mapStockMovementRow({
+    id: 'mv-1',
+    product_id: 'p1',
+    movement_type: 'purchase_in',
+    quantity_delta: 24,
+    stock_before: 10,
+    stock_after: 34,
+    reference_type: 'purchase_order',
+    reference_id: 'po-1',
+    reference_code: 'NH-1203-01',
+    actor_email: 'admin@shop.vn',
+    note: 'Nhập lô mới',
+    created_at: '2026-12-03T07:30:00Z',
+  });
+  assert.equal(purchaseIn.movementType, 'purchase_in');
+  assert.equal(purchaseIn.quantityDelta, 24);
+  assert.equal(purchaseIn.stockBefore, 10);
+  assert.equal(purchaseIn.stockAfter, 34);
+  assert.equal(purchaseIn.referenceCode, 'NH-1203-01');
+  assert.equal(purchaseIn.actorEmail, 'admin@shop.vn');
+  assert.equal(purchaseIn.note, 'Nhập lô mới');
+
+  const unknownFallback = mapStockMovementRow({
+    id: 'mv-2',
+    product_id: 'p1',
+    movement_type: 'unexpected_type',
+    quantity_delta: '-2',
+    stock_before: '34',
+    stock_after: '32',
+    created_at: '2026-12-03T08:00:00Z',
+  });
+  assert.equal(unknownFallback.movementType, 'manual_adjust');
+  assert.equal(unknownFallback.quantityDelta, -2);
+  assert.equal(unknownFallback.stockBefore, 34);
+  assert.equal(unknownFallback.stockAfter, 32);
 });
 

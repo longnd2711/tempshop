@@ -33,6 +33,7 @@ import {
   filterOrdersForBulk,
   filterPurchaseOrdersForBulk,
 } from '../utils/adminLogic';
+import { isCashPaymentMethod } from '../utils/posLogic';
 import { formatVnd } from '../utils/shopLogic';
 
 interface ShopBulkAdminPanelProps {
@@ -77,7 +78,9 @@ export function ShopBulkAdminPanel({
   // Order filters & selection
   const [orderQuery, setOrderQuery] = useState('');
   const [orderStatusFilter, setOrderStatusFilter] = useState('all');
-  const [orderPaymentFilter, setOrderPaymentFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
+  const [orderPaymentFilter, setOrderPaymentFilter] = useState<
+    'all' | 'paid' | 'paid_cash' | 'paid_transfer' | 'unpaid'
+  >('all');
   const [orderFromDate, setOrderFromDate] = useState('');
   const [orderToDate, setOrderToDate] = useState('');
   const [selectedOrderKeys, setSelectedOrderKeys] = useState<string[]>([]);
@@ -525,14 +528,23 @@ export function ShopBulkAdminPanel({
             <select
               value={orderPaymentFilter}
               onChange={(e) =>
-                setOrderPaymentFilter(e.target.value as 'all' | 'paid' | 'unpaid')
+                setOrderPaymentFilter(
+                  e.target.value as
+                    | 'all'
+                    | 'paid'
+                    | 'paid_cash'
+                    | 'paid_transfer'
+                    | 'unpaid',
+                )
               }
               aria-label="Lọc thanh toán đơn hàng"
               className="min-h-[38px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 cursor-pointer"
             >
               <option value="all">Tất cả thanh toán</option>
-              <option value="paid">Đã thanh toán</option>
               <option value="unpaid">Chưa thanh toán / Còn nợ</option>
+              <option value="paid_cash">Đã thu tiền mặt</option>
+              <option value="paid_transfer">Đã chuyển khoản</option>
+              <option value="paid">Tất cả đã thanh toán</option>
             </select>
 
             <input
@@ -824,11 +836,17 @@ export function ShopBulkAdminPanel({
                           <span
                             className={`ml-1.5 inline-block px-2 py-0.5 text-[11px] font-semibold rounded ${
                               order.isPaid
-                                ? 'bg-emerald-50 text-emerald-700'
+                                ? isCashPaymentMethod(order.paymentMethod)
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-blue-50 text-blue-700'
                                 : 'bg-amber-50 text-amber-800'
                             }`}
                           >
-                            {order.isPaid ? 'Đã thu' : 'Chưa thu'}
+                            {order.isPaid
+                              ? isCashPaymentMethod(order.paymentMethod)
+                                ? 'Đã thu tiền mặt'
+                                : 'Đã chuyển khoản'
+                              : 'Chưa thanh toán'}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">

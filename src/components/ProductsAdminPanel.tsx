@@ -3,6 +3,7 @@ import {
   Check,
   FolderSearch,
   FolderTree,
+  History,
   Package,
   Plus,
   RefreshCw,
@@ -19,6 +20,7 @@ import {
   bulkUpdateAdminProducts,
   deleteAdminCategory,
   deleteAdminProduct,
+  fetchProductStockMovements,
   upsertAdminCategory,
   upsertAdminProduct,
   type UpsertProductInput,
@@ -29,6 +31,8 @@ import type {
   Product,
   ProductStockFilter,
   PurchasePackOption,
+  StockMovementRecord,
+  StockMovementType,
   UserRole,
 } from '../types/shop';
 import {
@@ -48,10 +52,12 @@ import {
   resolveProductVatPercent,
   slugifyVietnamese,
   type BulkCategoryActiveMode,
+  type BulkCategoryFeaturedMode,
   type BulkCategoryVatMode,
   type BulkProductActiveMode,
   type BulkProductBaseUnitMode,
   type BulkProductCategoryMode,
+  type BulkProductFeaturedMode,
   type BulkProductStockBoundMode,
   type BulkProductVatMode,
 } from '../utils/adminLogic';
@@ -62,6 +68,7 @@ import {
 import {
   formatVnd,
   normalizeVietnameseText,
+  searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
@@ -105,6 +112,7 @@ interface ProductFormState {
   imageUrlsText: string;
   notes: string;
   isActive: boolean;
+  isFeatured: boolean;
 }
 
 interface CategoryFormState {
@@ -116,6 +124,7 @@ interface CategoryFormState {
   sortOrder: string;
   vatPercent: string;
   isActive: boolean;
+  isFeatured: boolean;
 }
 
 const EMPTY_PRODUCT_FORM: ProductFormState = {
@@ -140,6 +149,7 @@ const EMPTY_PRODUCT_FORM: ProductFormState = {
   imageUrlsText: '',
   notes: '',
   isActive: true,
+  isFeatured: false,
 };
 
 const EMPTY_CATEGORY_FORM: CategoryFormState = {
@@ -150,6 +160,16 @@ const EMPTY_CATEGORY_FORM: CategoryFormState = {
   sortOrder: '0',
   vatPercent: '',
   isActive: true,
+  isFeatured: false,
+};
+
+const STOCK_MOVEMENT_LABELS: Record<StockMovementType, string> = {
+  purchase_in: 'Nhập hàng',
+  sale_out: 'Xuất bán hàng',
+  sale_cancel_in: 'Hủy đơn / Hoàn kho',
+  order_edit_adjust: 'Điều chỉnh sửa đơn',
+  manual_adjust: 'Sửa tồn kho thủ công',
+  initial_stock: 'Tồn kho ban đầu',
 };
 
 export function ProductsAdminPanel({
@@ -177,6 +197,8 @@ export function ProductsAdminPanel({
   const [bulkVatMode, setBulkVatMode] = useState<BulkProductVatMode>('keep');
   const [bulkVatVal, setBulkVatVal] = useState('');
   const [bulkActiveMode, setBulkActiveMode] = useState<BulkProductActiveMode>('keep');
+  const [bulkFeaturedMode, setBulkFeaturedMode] =
+    useState<BulkProductFeaturedMode>('keep');
   const [bulkBaseUnitMode, setBulkBaseUnitMode] =
     useState<BulkProductBaseUnitMode>('keep');
   const [bulkBaseUnitVal, setBulkBaseUnitVal] = useState('');
@@ -210,12 +232,80 @@ export function ProductsAdminPanel({
   const [bulkCatVatVal, setBulkCatVatVal] = useState('');
   const [bulkCatActiveMode, setBulkCatActiveMode] =
     useState<BulkCategoryActiveMode>('keep');
+  const [bulkCatFeaturedMode, setBulkCatFeaturedMode] =
+    useState<BulkCategoryFeaturedMode>('keep');
   const [isBulkCategoryApplying, setIsBulkCategoryApplying] = useState(false);
   const [confirmBulkCategoryDelete, setConfirmBulkCategoryDelete] =
     useState(false);
 
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
+
+  const [isStockCardOpen, setIsStockCardOpen] = useState(false);
+  const [stockMovements, setStockMovements] = useState<StockMovementRecord[]>([]);
+  const [isLoadingStockCard, setIsLoadingStockCard] = useState(false);
+  const [stockCardError, setStockCardError] = useState<string | null>(null);
+  const [stockCardTypeFilter, setStockCardTypeFilter] = useState<
+    'all' | StockMovementType
+  >('all');
+  const [stockCardFromDate, setStockCardFromDate] = useState('');
+  const [stockCardToDate, setStockCardToDate] = useState('');
+
+  const loadStockCardForProduct = useCallback(async (productId: string) => {
+    setIsLoadingStockCard(true);
+    setStockCardError(null);
+    const res = await fetchProductStockMovements(productId);
+    setStockMovements(res.movements);
+    if (res.errorMessage) {
+      setStockCardError(res.errorMessage);
+    }
+    setIsLoadingStockCard(false);
+  }, []);
+
+  const handleOpenStockCard = () => {
+    if (!productForm.id) return;
+    setStockCardTypeFilter('all');
+    setStockCardFromDate('');
+    setStockCardToDate('');
+    setStockMovements([]);
+    setIsStockCardOpen(true);
+    void loadStockCardForProduct(productForm.id);
+  };
+
+  const filteredStockMovements = useMemo(() => {
+    const fromMs = stockCardFromDate
+      ? new Date(`${stockCardFromDate}T00:00:00`).getTime()
+      : NaN;
+    const toMs = stockCardToDate
+      ? new Date(`${stockCardToDate}T23:59:59.999`).getTime()
+      : NaN;
+    return stockMovements.filter((m) => {
+      if (stockCardTypeFilter !== 'all' && m.movementType !== stockCardTypeFilter) {
+        return false;
+      }
+      if (Number.isFinite(fromMs) || Number.isFinite(toMs)) {
+        const ts = m.createdAtIso ? Date.parse(m.createdAtIso) : NaN;
+        if (!Number.isFinite(ts)) return false;
+        if (Number.isFinite(fromMs) && ts < fromMs) return false;
+        if (Number.isFinite(toMs) && ts > toMs) return false;
+      }
+      return true;
+    });
+  }, [stockMovements, stockCardTypeFilter, stockCardFromDate, stockCardToDate]);
+
+  const stockCardSummary = useMemo(() => {
+    let totalIn = 0;
+    let totalOut = 0;
+    for (const m of filteredStockMovements) {
+      if (m.quantityDelta > 0) totalIn += m.quantityDelta;
+      else if (m.quantityDelta < 0) totalOut += Math.abs(m.quantityDelta);
+    }
+    return {
+      totalIn: Number(totalIn.toFixed(2)),
+      totalOut: Number(totalOut.toFixed(2)),
+      count: filteredStockMovements.length,
+    };
+  }, [filteredStockMovements]);
 
   const categoryById = useMemo(
     () => new Map(categories.map((c) => [c.id, c])),
@@ -296,25 +386,35 @@ export function ProductsAdminPanel({
   };
 
   const filteredProducts = useMemo(() => {
-    const norm = normalizeVietnameseText(searchQuery);
-    const filtered = products.filter((p) => {
+    const baseFiltered = products.filter((p) => {
       if (filterCategoryId !== 'all' && p.categoryId !== filterCategoryId) {
         return false;
       }
       if (filterActive === 'active' && p.isActive === false) return false;
       if (filterActive === 'inactive' && p.isActive !== false) return false;
       if (!matchesProductStockFilter(p, filterStock)) return false;
-      if (!norm) return true;
-      const hay = normalizeVietnameseText(
-        `${p.sku} ${p.barcode ?? ''} ${p.name} ${p.brand ?? ''} ${p.category}`,
-      );
-      return hay.includes(norm);
+      return true;
     });
 
-    if (sortBy === 'newest') {
-      return sortProductsByNewest(filtered);
+    const trimmedQuery = searchQuery.trim();
+    if (trimmedQuery) {
+      return searchAndRankProducts(baseFiltered, trimmedQuery, {
+        includeExtraFields: true,
+        secondaryComparator: (a, b) => {
+          if (sortBy === 'newest') {
+            return sortProductsByNewest([a, b])[0].id === a.id ? -1 : 1;
+          }
+          if (sortBy === 'price-asc') return a.price - b.price;
+          if (sortBy === 'price-desc') return b.price - a.price;
+          return a.name.localeCompare(b.name, 'vi');
+        },
+      });
     }
-    return [...filtered].sort((a, b) => {
+
+    if (sortBy === 'newest') {
+      return sortProductsByNewest(baseFiltered);
+    }
+    return [...baseFiltered].sort((a, b) => {
       if (sortBy === 'price-asc') return a.price - b.price;
       if (sortBy === 'price-desc') return b.price - a.price;
       return a.name.localeCompare(b.name, 'vi');
@@ -365,6 +465,7 @@ export function ProductsAdminPanel({
       baseUnitMode: bulkBaseUnitMode,
       baseUnitValue: bulkBaseUnitVal,
       activeMode: bulkActiveMode,
+      featuredMode: bulkFeaturedMode,
       minStockMode: bulkMinMode,
       minStockValue: bulkMinVal,
       maxStockMode: bulkMaxMode,
@@ -391,6 +492,7 @@ export function ProductsAdminPanel({
       setBulkVatMode('keep');
       setBulkVatVal('');
       setBulkActiveMode('keep');
+      setBulkFeaturedMode('keep');
       setBulkBaseUnitMode('keep');
       setBulkBaseUnitVal('');
       setBulkMinMode('keep');
@@ -507,6 +609,7 @@ export function ProductsAdminPanel({
       imageUrlsText: imageList.join('\n'),
       notes: product.notes ?? '',
       isActive: product.isActive !== false,
+      isFeatured: Boolean(product.isFeatured),
     });
     setConfirmDeleteProductId(null);
     setProductError(null);
@@ -645,6 +748,7 @@ export function ProductsAdminPanel({
         imageUrls: finalImageUrls,
         notes: productForm.notes,
         isActive: productForm.isActive,
+        isFeatured: productForm.isFeatured,
       });
 
       if (res.errorMessage) {
@@ -702,6 +806,7 @@ export function ProductsAdminPanel({
           ? String(cat.vatPercent)
           : '',
       isActive: cat.isActive,
+      isFeatured: Boolean(cat.isFeatured),
     });
     setConfirmDeleteCategoryId(null);
     setCategoryError(null);
@@ -737,6 +842,7 @@ export function ProductsAdminPanel({
         sortOrder: Number(categoryForm.sortOrder) || 0,
         vatPercent: parsedCatVat.value,
         isActive: categoryForm.isActive,
+        isFeatured: categoryForm.isFeatured,
       });
       if (res.errorMessage) {
         setCategoryError(res.errorMessage);
@@ -777,6 +883,7 @@ export function ProductsAdminPanel({
       vatMode: bulkCatVatMode,
       vatValue: bulkCatVatVal,
       activeMode: bulkCatActiveMode,
+      featuredMode: bulkCatFeaturedMode,
     });
     if (built.errorMessage) {
       setStatusFeedback(built.errorMessage);
@@ -799,6 +906,7 @@ export function ProductsAdminPanel({
       setBulkCatVatMode('keep');
       setBulkCatVatVal('');
       setBulkCatActiveMode('keep');
+      setBulkCatFeaturedMode('keep');
       await onRefresh();
     } finally {
       setIsBulkCategoryApplying(false);
@@ -1340,6 +1448,24 @@ export function ProductsAdminPanel({
                     )}
                   </div>
                 </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Hàng thường bán / Nổi bật
+                  </label>
+                  <select
+                    aria-label="Sửa trạng thái hàng thường bán hàng loạt"
+                    value={bulkFeaturedMode}
+                    onChange={(e) =>
+                      setBulkFeaturedMode(e.target.value as BulkProductFeaturedMode)
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="keep">Giữ nguyên</option>
+                    <option value="featured">Đánh dấu thường bán</option>
+                    <option value="unfeatured">Bỏ đánh dấu thường bán</option>
+                  </select>
+                </div>
               </div>
             </div>
           )}
@@ -1437,6 +1563,11 @@ export function ProductsAdminPanel({
                                   }`}
                                 >
                                   {product.name}
+                                  {product.isFeatured && (
+                                    <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 rounded">
+                                      Thường bán
+                                    </span>
+                                  )}
                                 </p>
                                 <p className="text-xs text-slate-500">
                                   ĐVT cơ bản: {baseUnitLabel}
@@ -1587,7 +1718,7 @@ export function ProductsAdminPanel({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
                   <label className="block text-[11px] font-semibold text-slate-600">
                     Cài đặt % thuế GTGT (VAT)
@@ -1638,6 +1769,26 @@ export function ProductsAdminPanel({
                     <option value="keep">Giữ nguyên</option>
                     <option value="show">Hiển thị trên cửa hàng</option>
                     <option value="hide">Ẩn khỏi cửa hàng</option>
+                  </select>
+                </div>
+
+                <div className="p-2.5 bg-white border border-blue-100 rounded-lg space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Nhóm hàng nổi bật
+                  </label>
+                  <select
+                    aria-label="Sửa trạng thái nổi bật nhóm hàng loạt"
+                    value={bulkCatFeaturedMode}
+                    onChange={(e) =>
+                      setBulkCatFeaturedMode(
+                        e.target.value as BulkCategoryFeaturedMode,
+                      )
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                  >
+                    <option value="keep">Giữ nguyên</option>
+                    <option value="featured">Đánh dấu nổi bật</option>
+                    <option value="unfeatured">Bỏ nổi bật</option>
                   </select>
                 </div>
               </div>
@@ -1714,6 +1865,11 @@ export function ProductsAdminPanel({
                               {depth > 0 ? '└ ' : ''}
                               {category.name}
                             </span>
+                            {category.isFeatured && (
+                              <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 rounded">
+                                Nổi bật
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-xs text-slate-600">
                             {parentName}
@@ -1764,21 +1920,33 @@ export function ProductsAdminPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
         >
           <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-2xl border border-slate-200 shadow-xl">
-            <div className="sticky top-0 bg-white px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="sticky top-0 bg-white px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
               <h3
                 id="product-form-title"
                 className="font-display text-lg font-bold text-slate-900"
               >
                 {productForm.id ? 'Chỉnh sửa hàng hóa' : 'Thêm hàng hóa mới'}
               </h3>
-              <button
-                type="button"
-                onClick={() => setIsProductFormOpen(false)}
-                aria-label="Đóng biểu mẫu hàng hóa"
-                className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {productForm.id && (
+                  <button
+                    type="button"
+                    onClick={handleOpenStockCard}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                  >
+                    <History className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Thẻ kho</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsProductFormOpen(false)}
+                  aria-label="Đóng biểu mẫu hàng hóa"
+                  className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <form
@@ -2210,20 +2378,37 @@ export function ProductsAdminPanel({
                 />
               </div>
 
-              <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={productForm.isActive}
-                  onChange={(e) =>
-                    setProductForm((prev) => ({
-                      ...prev,
-                      isActive: e.target.checked,
-                    }))
-                  }
-                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
-                />
-                <span>Hiển thị trên trang bán hàng công khai</span>
-              </label>
+              <div className="flex flex-col gap-2">
+                <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={productForm.isActive}
+                    onChange={(e) =>
+                      setProductForm((prev) => ({
+                        ...prev,
+                        isActive: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>Hiển thị trên trang bán hàng công khai</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={productForm.isFeatured}
+                    onChange={(e) =>
+                      setProductForm((prev) => ({
+                        ...prev,
+                        isFeatured: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>Hàng thường bán / Nổi bật (ưu tiên trang chủ)</span>
+                </label>
+              </div>
 
               {productError && (
                 <div
@@ -2290,6 +2475,258 @@ export function ProductsAdminPanel({
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {isStockCardOpen && productForm.id && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="stock-card-modal-title"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/60 p-4"
+        >
+          <div className="w-full max-w-4xl max-h-[90vh] bg-white rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3
+                  id="stock-card-modal-title"
+                  className="font-display text-lg font-bold text-slate-900 truncate"
+                >
+                  Thẻ kho: {productForm.name || productForm.sku}
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Mã SKU:{' '}
+                  <strong className="font-mono text-slate-900">
+                    {productForm.sku || '—'}
+                  </strong>{' '}
+                  · Tồn hiện tại:{' '}
+                  <strong className="text-blue-700 tabular-nums">
+                    {productForm.stockQuantity || '0'}{' '}
+                    {productForm.baseUnit.trim() || 'cái'}
+                  </strong>
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isLoadingStockCard}
+                  onClick={() =>
+                    productForm.id && void loadStockCardForProduct(productForm.id)
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isLoadingStockCard ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Làm mới</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsStockCardOpen(false)}
+                  aria-label="Đóng thẻ kho"
+                  className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl">
+                  <p className="text-[11px] font-medium text-emerald-800">
+                    Tổng nhập trong kỳ
+                  </p>
+                  <p className="mt-0.5 font-display text-lg font-bold text-emerald-700 tabular-nums">
+                    +{stockCardSummary.totalIn}
+                  </p>
+                </div>
+                <div className="p-3 bg-rose-50/70 border border-rose-200 rounded-xl">
+                  <p className="text-[11px] font-medium text-rose-800">
+                    Tổng xuất trong kỳ
+                  </p>
+                  <p className="mt-0.5 font-display text-lg font-bold text-rose-700 tabular-nums">
+                    -{stockCardSummary.totalOut}
+                  </p>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Số lần biến động
+                  </p>
+                  <p className="mt-0.5 font-display text-lg font-bold text-slate-900 tabular-nums">
+                    {stockCardSummary.count}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Loại biến động
+                  </label>
+                  <select
+                    value={stockCardTypeFilter}
+                    onChange={(e) =>
+                      setStockCardTypeFilter(
+                        e.target.value as 'all' | StockMovementType,
+                      )
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg cursor-pointer"
+                  >
+                    <option value="all">Tất cả biến động</option>
+                    <option value="purchase_in">Nhập hàng</option>
+                    <option value="sale_out">Xuất bán hàng</option>
+                    <option value="sale_cancel_in">Hủy đơn / Hoàn kho</option>
+                    <option value="order_edit_adjust">Điều chỉnh sửa đơn</option>
+                    <option value="manual_adjust">Sửa tồn kho thủ công</option>
+                    <option value="initial_stock">Tồn kho ban đầu</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Từ ngày
+                  </label>
+                  <input
+                    type="date"
+                    value={stockCardFromDate}
+                    onChange={(e) => setStockCardFromDate(e.target.value)}
+                    className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Đến ngày
+                  </label>
+                  <input
+                    type="date"
+                    value={stockCardToDate}
+                    onChange={(e) => setStockCardToDate(e.target.value)}
+                    className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStockCardTypeFilter('all');
+                    setStockCardFromDate('');
+                    setStockCardToDate('');
+                  }}
+                  className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer"
+                >
+                  Xóa bộ lọc
+                </button>
+              </div>
+
+              {stockCardError && (
+                <div
+                  role="alert"
+                  className="px-3.5 py-2.5 text-xs font-medium text-amber-950 bg-amber-50 border border-amber-200 rounded-lg"
+                >
+                  {stockCardError}
+                </div>
+              )}
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                {isLoadingStockCard ? (
+                  <div className="py-12 px-6 text-center text-sm text-slate-600">
+                    Đang tải lịch sử thẻ kho...
+                  </div>
+                ) : filteredStockMovements.length === 0 ? (
+                  <div className="py-12 px-6 text-center text-sm text-slate-600">
+                    {stockMovements.length === 0
+                      ? 'Chưa ghi nhận biến động tồn kho nào cho sản phẩm này.'
+                      : 'Không có biến động nào khớp bộ lọc đang chọn.'}
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[45vh]">
+                    <table className="w-full min-w-[760px] text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <tr>
+                          <th className="py-2.5 px-3">Thời gian</th>
+                          <th className="py-2.5 px-3">Loại biến động</th>
+                          <th className="py-2.5 px-3">Chứng từ</th>
+                          <th className="py-2.5 px-3 text-right">Biến động</th>
+                          <th className="py-2.5 px-3 text-right">
+                            Tồn trước → sau
+                          </th>
+                          <th className="py-2.5 px-3">Người thực hiện</th>
+                          <th className="py-2.5 px-3">Ghi chú</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredStockMovements.map((mov) => {
+                          const isPositive = mov.quantityDelta > 0;
+                          const isNegative = mov.quantityDelta < 0;
+                          return (
+                            <tr key={mov.id} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap tabular-nums">
+                                {mov.createdAt || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <span
+                                  className={`inline-block px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                                    isPositive
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : isNegative
+                                        ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {STOCK_MOVEMENT_LABELS[mov.movementType] ??
+                                    mov.movementType}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                                {mov.referenceCode || '—'}
+                              </td>
+                              <td
+                                className={`py-2.5 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
+                                  isPositive
+                                    ? 'text-emerald-700'
+                                    : isNegative
+                                      ? 'text-rose-700'
+                                      : 'text-slate-600'
+                                }`}
+                              >
+                                {isPositive ? '+' : ''}
+                                {mov.quantityDelta}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                {mov.stockBefore} →{' '}
+                                <strong className="text-slate-900">
+                                  {mov.stockAfter}
+                                </strong>
+                              </td>
+                              <td
+                                className="py-2.5 px-3 text-slate-600 max-w-[160px] truncate"
+                                title={mov.actorEmail || 'Hệ thống'}
+                              >
+                                {mov.actorEmail || 'Hệ thống'}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-600 max-w-[220px]">
+                                {mov.note || '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-6 py-3 border-t border-slate-200 flex justify-end bg-slate-50">
+              <button
+                type="button"
+                onClick={() => setIsStockCardOpen(false)}
+                className="min-h-[38px] px-4 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer"
+              >
+                Đóng thẻ kho
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2436,20 +2873,37 @@ export function ProductsAdminPanel({
                 </div>
               </div>
 
-              <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={categoryForm.isActive}
-                  onChange={(e) =>
-                    setCategoryForm((prev) => ({
-                      ...prev,
-                      isActive: e.target.checked,
-                    }))
-                  }
-                  className="w-4 h-4 rounded border-slate-300 text-blue-700"
-                />
-                <span>Hiển thị nhóm hàng trên cửa hàng</span>
-              </label>
+              <div className="flex flex-col gap-2">
+                <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={categoryForm.isActive}
+                    onChange={(e) =>
+                      setCategoryForm((prev) => ({
+                        ...prev,
+                        isActive: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>Hiển thị nhóm hàng trên cửa hàng</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={categoryForm.isFeatured}
+                    onChange={(e) =>
+                      setCategoryForm((prev) => ({
+                        ...prev,
+                        isFeatured: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>Nhóm hàng nổi bật (hiện nút lọc nhanh trên trang chủ)</span>
+                </label>
+              </div>
 
               {categoryError && (
                 <div

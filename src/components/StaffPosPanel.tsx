@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
+  Banknote,
   Barcode,
   CheckCircle2,
   CornerDownLeft,
@@ -14,16 +15,17 @@ import {
   Percent,
   Plus,
   Printer,
+  QrCode,
   Search,
   ShoppingBag,
   Trash2,
+  Truck,
   UserCheck,
   X,
 } from 'lucide-react';
 import type {
   CheckoutErrors,
   CustomerRecord,
-  DeliveryMethod,
   ExtraFeeItem,
   OrderRecord,
   PaymentMethod,
@@ -31,6 +33,7 @@ import type {
   Product,
   ShopSettings,
 } from '../types/shop';
+import { upsertPosCustomerInSupabase } from '../lib/supabaseAdmin';
 import {
   EXTRA_FEE_PRESETS,
   normalizeExtraFees,
@@ -44,20 +47,22 @@ import {
   createNewPosTab,
   findExactProductByCode,
   formatPosTabDisplayTitle,
+  getPaymentMethodLabel,
+  isCashPaymentMethod,
   loadPosTabsState,
   openOrderInPosTabs,
+  rankCustomerMatchesForQuery,
   resolvePosQtyInputCommit,
   savePosTabsState,
   searchPosProducts,
   setPosItemQuantity,
+  splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
 } from '../utils/posLogic';
 import {
   formatVnd,
-  generateOrderCode,
   getNextDailyOrderSequence,
-  normalizeVietnameseText,
   validateCheckoutForm,
 } from '../utils/shopLogic';
 import {
@@ -78,12 +83,15 @@ interface StaffPosPanelProps {
   } | null;
   onCreateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
+    order?: OrderRecord;
     errorMessage?: string;
   }>;
   onUpdateOrder?: (order: OrderRecord) => Promise<{
     synced: boolean;
+    order?: OrderRecord;
     errorMessage?: string;
   }>;
+  onRefreshCustomers?: () => Promise<void> | void;
   onDraftTabCountChange?: (count: number) => void;
 }
 
@@ -95,6 +103,7 @@ export function StaffPosPanel({
   pendingOrderToLoad = null,
   onCreateOrder,
   onUpdateOrder,
+  onRefreshCustomers,
   onDraftTabCountChange,
 }: StaffPosPanelProps) {
   const initialState = useMemo(() => loadPosTabsState(), []);
@@ -116,8 +125,10 @@ export function StaffPosPanel({
   const [pendingQtyInput, setPendingQtyInput] = useState<string>('');
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
 
-  const [customerSearch, setCustomerSearch] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
+  const [addressManuallyEditedByTab, setAddressManuallyEditedByTab] = useState<
+    Record<string, boolean>
+  >({});
   const [customFeeLabel, setCustomFeeLabel] = useState('');
   const [customFeeAmount, setCustomFeeAmount] = useState('');
   const [errors, setErrors] = useState<CheckoutErrors>({});
@@ -129,6 +140,7 @@ export function StaffPosPanel({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRef = useRef<HTMLInputElement>(null);
+  const customerComboboxRef = useRef<HTMLDivElement>(null);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
@@ -142,7 +154,24 @@ export function StaffPosPanel({
 
   useEffect(() => {
     setErrors({});
+    setShowCustomerDropdown(false);
   }, [activeTab.id]);
+
+  useEffect(() => {
+    if (!showCustomerDropdown) return;
+    const handlePointerDownOutside = (event: MouseEvent) => {
+      if (
+        customerComboboxRef.current &&
+        !customerComboboxRef.current.contains(event.target as Node)
+      ) {
+        setShowCustomerDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDownOutside);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDownOutside);
+    };
+  }, [showCustomerDropdown]);
 
   useEffect(() => {
     if (
@@ -160,6 +189,12 @@ export function StaffPosPanel({
     );
     setTabs(next.tabs);
     setActiveTabId(next.activeTabId);
+    if (pendingOrderToLoad.order.address.trim()) {
+      setAddressManuallyEditedByTab((prev) => ({
+        ...prev,
+        [next.activeTabId]: true,
+      }));
+    }
     setPendingProduct(null);
     setPendingQtyInput('');
     setProductQuery('');
@@ -193,19 +228,20 @@ export function StaffPosPanel({
   }, [products, categoryFilter, productQuery]);
 
   const matchingCustomers = useMemo(() => {
-    const clean = normalizeVietnameseText(customerSearch);
-    if (!clean) {
-      return customers.slice(0, 6);
-    }
-    return customers
-      .filter((c) => {
-        const hay = normalizeVietnameseText(
-          `${c.fullName} ${c.phone} ${c.defaultAddress} ${c.notes}`,
-        );
-        return hay.includes(clean);
-      })
-      .slice(0, 6);
-  }, [customers, customerSearch]);
+    const query = activeTab.customerName.trim() || activeTab.phone.trim();
+    return rankCustomerMatchesForQuery(customers, query, 8);
+  }, [customers, activeTab.customerName, activeTab.phone]);
+
+  const activeSourceOrder = useMemo(() => {
+    if (!activeTab.sourceOrderId && !activeTab.sourceOrderCode) return null;
+    return (
+      orders.find(
+        (o) =>
+          (activeTab.sourceOrderId && o.id === activeTab.sourceOrderId) ||
+          (activeTab.sourceOrderCode && o.orderCode === activeTab.sourceOrderCode),
+      ) ?? null
+    );
+  }, [orders, activeTab.sourceOrderId, activeTab.sourceOrderCode]);
 
   const selectedCustomerRecord = useMemo(() => {
     const cleanPhone = activeTab.phone.replace(/[\s.-]/g, '').trim();
@@ -218,6 +254,11 @@ export function StaffPosPanel({
     }
     return null;
   }, [customers, activeTab.customerId, activeTab.phone]);
+
+  const savedCustomerAddresses = useMemo(
+    () => splitCustomerAddresses(selectedCustomerRecord?.defaultAddress),
+    [selectedCustomerRecord],
+  );
 
   const totals = useMemo(
     () =>
@@ -532,40 +573,66 @@ export function StaffPosPanel({
   };
 
   const handleSelectCustomer = (customer: CustomerRecord) => {
+    const addresses = splitCustomerAddresses(customer.defaultAddress);
+    const primaryAddress = addresses[0] ?? '';
     updateActiveTab((tab) => ({
       ...tab,
       customerId: customer.id,
-      customerName: customer.fullName || tab.customerName || 'Khách lẻ',
+      customerName: customer.fullName || tab.customerName,
       phone: customer.phone,
-      address:
-        tab.deliveryMethod === 'delivery'
-          ? customer.defaultAddress || tab.address
-          : customer.defaultAddress || tab.address || 'Tại quầy',
+      deliveryMethod: 'delivery',
+      address: primaryAddress,
     }));
-    setCustomerSearch('');
+    setAddressManuallyEditedByTab((prev) => ({
+      ...prev,
+      [activeTab.id]: false,
+    }));
     setShowCustomerDropdown(false);
     setErrors({});
   };
 
-  const handleDeliveryMethodChange = (method: DeliveryMethod) => {
-    updateActiveTab((tab) => ({
-      ...tab,
-      deliveryMethod: method,
-      address:
-        method === 'pickup'
-          ? tab.address.trim() || 'Tại quầy'
-          : tab.address.trim() === 'Tại quầy'
-            ? selectedCustomerRecord?.defaultAddress ?? ''
-            : tab.address,
-    }));
-    setErrors((prev) => ({ ...prev, address: undefined }));
+  const persistPosCustomerForTab = async (
+    tab: PosDraftTab,
+  ): Promise<{ tabWithCustomer: PosDraftTab; customerError?: string }> => {
+    const cleanName = tab.customerName.trim();
+    const cleanPhone = tab.phone.replace(/[\s.-]/g, '').trim();
+    const cleanAddress = tab.address.trim();
+
+    if (!cleanName && !cleanPhone) {
+      return { tabWithCustomer: tab };
+    }
+
+    const res = await upsertPosCustomerInSupabase({
+      customerId: tab.customerId ?? selectedCustomerRecord?.id ?? null,
+      fullName: cleanName || cleanPhone,
+      phone: cleanPhone,
+      address: cleanAddress,
+    });
+
+    if (res.customer) {
+      const persistedId = res.customer.id;
+      setTabs((prevTabs) =>
+        prevTabs.map((t) =>
+          t.id === tab.id ? { ...t, customerId: persistedId } : t,
+        ),
+      );
+      await onRefreshCustomers?.();
+      return {
+        tabWithCustomer: {
+          ...tab,
+          customerId: persistedId,
+        },
+      };
+    }
+
+    return {
+      tabWithCustomer: tab,
+      customerError: res.errorMessage,
+    };
   };
 
-  const handleSubmitTabOrder = async (
-    markConfirmedAndPaid: boolean,
-    e?: FormEvent,
-  ) => {
-    e?.preventDefault();
+  const handlePrintPosOrder = async (mode: 'order' | 'invoice') => {
+    if (isSubmitting) return;
     if (activeTab.items.length === 0) {
       setSubmitMessage({
         type: 'error',
@@ -580,10 +647,10 @@ export function StaffPosPanel({
         phone: activeTab.phone,
         address: activeTab.address,
         note: activeTab.note,
-        deliveryMethod: activeTab.deliveryMethod,
+        deliveryMethod: 'delivery',
         paymentMethod: activeTab.paymentMethod,
       },
-      { allowEmptyPhone: true },
+      { allowEmptyPhone: true, minAddressLength: 0 },
     );
 
     if (Object.keys(validationErrors).length > 0) {
@@ -594,15 +661,120 @@ export function StaffPosPanel({
     setIsSubmitting(true);
     setSubmitMessage(null);
     try {
-      const orderRecord = buildOrderRecordFromPosTab(activeTab, {
-        markConfirmedAndPaid,
+      const { tabWithCustomer, customerError } =
+        await persistPosCustomerForTab(activeTab);
+
+      const orderRecord = buildOrderRecordFromPosTab(tabWithCustomer, {
+        markConfirmedAndPaid: false,
+        markConfirmedUnpaid: true,
       });
+
       const isEditingExistingOrder = Boolean(
-        activeTab.sourceOrderCode && onUpdateOrder,
+        tabWithCustomer.sourceOrderCode && onUpdateOrder,
       );
       const result = isEditingExistingOrder
         ? await onUpdateOrder!(orderRecord)
         : await onCreateOrder(orderRecord);
+
+      const savedOrder = result.order ?? orderRecord;
+      const finalOrderCode = savedOrder.orderCode || orderRecord.orderCode;
+
+      setTabs((prevTabs) =>
+        prevTabs.map((t) =>
+          t.id === tabWithCustomer.id
+            ? {
+                ...t,
+                label: finalOrderCode,
+                orderCode: finalOrderCode,
+                sourceOrderId: savedOrder.id ?? t.sourceOrderId ?? null,
+                sourceOrderCode: finalOrderCode,
+                customerId:
+                  savedOrder.customerId ??
+                  tabWithCustomer.customerId ??
+                  t.customerId ??
+                  null,
+                isConfirmed: true,
+                isDelivered: Boolean(savedOrder.isDelivered),
+                isPaid: Boolean(savedOrder.isPaid),
+              }
+            : t,
+        ),
+      );
+
+      if (result.synced) {
+        await onRefreshCustomers?.();
+      }
+
+      printOrderDocument(savedOrder, shopSettings, mode);
+
+      setSubmitMessage({
+        type: result.synced ? 'success' : 'warning',
+        text: result.synced
+          ? savedOrder.isPaid
+            ? `Đã lưu khách & lưu đơn ${finalOrderCode} (Đã xác nhận · ${getPaymentMethodLabel(savedOrder.paymentMethod)}) và mở lệnh in.`
+            : `Đã lưu khách & lưu đơn ${finalOrderCode} ở trạng thái Đã xác nhận · Chưa thanh toán (${formatVnd(savedOrder.total)} — tính vào công nợ) và mở lệnh in.`
+          : `Đã lưu tạm đơn ${finalOrderCode} trên máy và mở lệnh in nhưng chưa đồng bộ Supabase${
+              result.errorMessage || customerError
+                ? ` (${result.errorMessage || customerError})`
+                : ''
+            }.`,
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSubmitTabOrder = async (
+    markConfirmedAndPaid: boolean,
+    e?: FormEvent,
+  ) => {
+    e?.preventDefault();
+    if (isSubmitting) return;
+    if (activeTab.items.length === 0) {
+      setSubmitMessage({
+        type: 'error',
+        text: 'Đơn hàng đang trống. Vui lòng chọn ít nhất 1 sản phẩm.',
+      });
+      return;
+    }
+
+    const validationErrors = validateCheckoutForm(
+      {
+        customerName: activeTab.customerName,
+        phone: activeTab.phone,
+        address: activeTab.address,
+        note: activeTab.note,
+        deliveryMethod: 'delivery',
+        paymentMethod: activeTab.paymentMethod,
+      },
+      { allowEmptyPhone: true, minAddressLength: 0 },
+    );
+
+    if (Object.keys(validationErrors).length > 0) {
+      setErrors(validationErrors);
+      return;
+    }
+
+    setIsSubmitting(true);
+    setSubmitMessage(null);
+    try {
+      const { tabWithCustomer, customerError } =
+        await persistPosCustomerForTab(activeTab);
+
+      const orderRecord = buildOrderRecordFromPosTab(tabWithCustomer, {
+        markConfirmedAndPaid,
+      });
+      const isEditingExistingOrder = Boolean(
+        tabWithCustomer.sourceOrderCode && onUpdateOrder,
+      );
+      const result = isEditingExistingOrder
+        ? await onUpdateOrder!(orderRecord)
+        : await onCreateOrder(orderRecord);
+
+      if (result.synced) {
+        await onRefreshCustomers?.();
+      }
+
       const closedTabCode = orderRecord.orderCode;
       const now = new Date();
       const nextSeq = getNextDailyOrderSequence(orders, now, [
@@ -620,16 +792,18 @@ export function StaffPosPanel({
         setSubmitMessage({
           type: 'success',
           text: isEditingExistingOrder
-            ? `Đã cập nhật đơn ${closedTabCode} (${formatVnd(orderRecord.total)}).`
+            ? `Đã cập nhật & ${markConfirmedAndPaid ? 'hoàn tất' : 'lưu'} đơn ${closedTabCode} (${formatVnd(orderRecord.total)}).`
             : markConfirmedAndPaid
-              ? `Đã lưu & hoàn tất thanh toán đơn ${closedTabCode} (${formatVnd(orderRecord.total)}).`
-              : `Đã tạo đơn ${closedTabCode} (${formatVnd(orderRecord.total)}) ở trạng thái Chờ xử lý.`,
+              ? `Đã lưu khách & hoàn tất thanh toán đơn ${closedTabCode} (${formatVnd(orderRecord.total)}).`
+              : `Đã lưu khách & tạo đơn ${closedTabCode} (${formatVnd(orderRecord.total)}) ở trạng thái Chờ xử lý.`,
         });
       } else {
         setSubmitMessage({
           type: 'warning',
           text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã tạo'} đơn ${closedTabCode} trên máy nhưng chưa đồng bộ Supabase${
-            result.errorMessage ? ` (${result.errorMessage})` : ''
+            result.errorMessage || customerError
+              ? ` (${result.errorMessage || customerError})`
+              : ''
           }.`,
         });
       }
@@ -1320,75 +1494,8 @@ export function StaffPosPanel({
             </div>
           </div>
 
-          {/* Customer Quick Lookup + Fields */}
+          {/* Merged Customer Name Combobox + Phone + Delivery Address + Payment */}
           <div className="space-y-3">
-            <div className="relative">
-              <label
-                htmlFor="pos-customer-lookup"
-                className="block text-xs font-medium text-slate-700 mb-1"
-              >
-                Chọn nhanh khách hàng quen (nếu có)
-              </label>
-              <div className="relative">
-                <Search
-                  className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  id="pos-customer-lookup"
-                  type="search"
-                  value={customerSearch}
-                  onFocus={() => setShowCustomerDropdown(true)}
-                  onChange={(e) => {
-                    setCustomerSearch(e.target.value);
-                    setShowCustomerDropdown(true);
-                  }}
-                  placeholder="Tìm SĐT hoặc tên khách quen..."
-                  className="w-full min-h-[40px] pl-9 pr-8 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
-                />
-                {showCustomerDropdown && (
-                  <button
-                    type="button"
-                    onClick={() => setShowCustomerDropdown(false)}
-                    aria-label="Đóng danh sách gợi ý khách hàng"
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-
-              {showCustomerDropdown && matchingCustomers.length > 0 && (
-                <div className="absolute z-20 mt-1 w-full bg-white border border-slate-200 rounded-xl shadow-lg max-h-48 overflow-y-auto divide-y divide-slate-100">
-                  {matchingCustomers.map((customer) => (
-                    <button
-                      key={customer.id}
-                      type="button"
-                      onClick={() => handleSelectCustomer(customer)}
-                      className="w-full px-3 py-2 text-left hover:bg-blue-50 transition-colors cursor-pointer"
-                    >
-                      <p className="text-xs font-semibold text-slate-900">
-                        {customer.fullName || 'Khách hàng'} ·{' '}
-                        <span className="font-mono text-blue-700">
-                          {customer.phone}
-                        </span>
-                      </p>
-                      {customer.defaultAddress && (
-                        <p className="text-[11px] text-slate-500 truncate">
-                          {customer.defaultAddress}
-                        </p>
-                      )}
-                      {customer.notes && (
-                        <p className="text-[11px] text-amber-700 truncate">
-                          Lưu ý: {customer.notes}
-                        </p>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
             {selectedCustomerRecord && selectedCustomerRecord.notes && (
               <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start gap-2">
                 <UserCheck className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
@@ -1400,26 +1507,122 @@ export function StaffPosPanel({
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
+              <div ref={customerComboboxRef} className="relative">
                 <label
                   htmlFor="pos-customer-name"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  Tên người nhận
+                  Tên khách hàng
                 </label>
-                <input
-                  id="pos-customer-name"
-                  type="text"
-                  value={activeTab.customerName}
-                  onChange={(e) =>
-                    updateActiveTab((tab) => ({
-                      ...tab,
-                      customerName: e.target.value,
-                    }))
-                  }
-                  placeholder="Khách lẻ"
-                  className="w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
-                />
+                <div className="relative">
+                  <input
+                    id="pos-customer-name"
+                    type="text"
+                    autoComplete="off"
+                    role="combobox"
+                    aria-expanded={showCustomerDropdown}
+                    aria-autocomplete="list"
+                    value={activeTab.customerName}
+                    onFocus={() => setShowCustomerDropdown(true)}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      const tabId = activeTab.id;
+                      const isAddrEdited = Boolean(
+                        addressManuallyEditedByTab[tabId],
+                      );
+                      updateActiveTab((tab) => ({
+                        ...tab,
+                        customerId: null,
+                        customerName: nextName,
+                        address:
+                          !isAddrEdited && !tab.sourceOrderCode
+                            ? nextName
+                            : tab.address,
+                      }));
+                      setShowCustomerDropdown(true);
+                      setErrors((prev) => ({
+                        ...prev,
+                        customerName: undefined,
+                        address: undefined,
+                      }));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setShowCustomerDropdown(false);
+                      }
+                    }}
+                    placeholder="Gõ tên khách cũ hoặc khách mới..."
+                    className={`w-full min-h-[40px] px-3 pr-8 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 ${
+                      errors.customerName ? 'border-rose-500' : 'border-slate-300'
+                    }`}
+                  />
+                  {showCustomerDropdown && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomerDropdown(false)}
+                      aria-label="Đóng danh sách gợi ý khách hàng"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {showCustomerDropdown && (
+                  <div
+                    data-testid="pos-customer-suggestions"
+                    className="absolute z-20 mt-1 w-full bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100"
+                  >
+                    {matchingCustomers.length > 0 ? (
+                      matchingCustomers.map((customer) => (
+                        <button
+                          key={customer.id}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            handleSelectCustomer(customer);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-blue-50 transition-colors cursor-pointer"
+                        >
+                          <p className="text-xs font-semibold text-slate-900">
+                            {customer.fullName || 'Khách hàng'}
+                            {customer.phone ? (
+                              <>
+                                {' · '}
+                                <span className="font-mono text-blue-700">
+                                  {customer.phone}
+                                </span>
+                              </>
+                            ) : null}
+                          </p>
+                          {customer.defaultAddress && (
+                            <p className="text-[11px] text-slate-500 truncate">
+                              {customer.defaultAddress}
+                            </p>
+                          )}
+                          {customer.notes && (
+                            <p className="text-[11px] text-amber-700 truncate">
+                              Lưu ý: {customer.notes}
+                            </p>
+                          )}
+                        </button>
+                      ))
+                    ) : activeTab.customerName.trim() ? (
+                      <div className="px-3 py-2 text-xs text-slate-600">
+                        Chưa có trong danh sách — sẽ tạo khách mới:{' '}
+                        <strong className="text-slate-900">
+                          {activeTab.customerName.trim()}
+                        </strong>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {errors.customerName && (
+                  <p className="mt-1 text-xs text-rose-600">
+                    {errors.customerName}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1427,7 +1630,7 @@ export function StaffPosPanel({
                   htmlFor="pos-customer-phone"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  Số điện thoại (không bắt buộc)
+                  Số điện thoại
                 </label>
                 <input
                   id="pos-customer-phone"
@@ -1441,7 +1644,7 @@ export function StaffPosPanel({
                     }));
                     setErrors((prev) => ({ ...prev, phone: undefined }));
                   }}
-                  placeholder="Để trống nếu khách lẻ"
+                  placeholder="Nhập số điện thoại..."
                   className={`w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 ${
                     errors.phone ? 'border-rose-500' : 'border-slate-300'
                   }`}
@@ -1452,58 +1655,72 @@ export function StaffPosPanel({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleDeliveryMethodChange('pickup')}
-                className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                  activeTab.deliveryMethod === 'pickup'
-                    ? 'bg-blue-700 text-white border-blue-700'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Mua tại quầy
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDeliveryMethodChange('delivery')}
-                className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                  activeTab.deliveryMethod === 'delivery'
-                    ? 'bg-blue-700 text-white border-blue-700'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Giao tận nơi
-              </button>
-            </div>
-
             <div>
               <label
                 htmlFor="pos-customer-address"
                 className="block text-xs font-medium text-slate-700 mb-1"
               >
-                Địa chỉ nhận / giao hàng
+                Địa chỉ giao hàng
               </label>
               <input
                 id="pos-customer-address"
                 type="text"
                 value={activeTab.address}
                 onChange={(e) => {
+                  const nextAddress = e.target.value;
+                  setAddressManuallyEditedByTab((prev) => ({
+                    ...prev,
+                    [activeTab.id]: Boolean(nextAddress.trim()),
+                  }));
                   updateActiveTab((tab) => ({
                     ...tab,
-                    address: e.target.value,
+                    deliveryMethod: 'delivery',
+                    address: nextAddress,
                   }));
                   setErrors((prev) => ({ ...prev, address: undefined }));
                 }}
-                placeholder={
-                  activeTab.deliveryMethod === 'pickup'
-                    ? 'Tại quầy'
-                    : 'Ví dụ: CT2.1111 Green Star'
-                }
+                placeholder="Ví dụ: CT2.1111 Green Star"
                 className={`w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 ${
                   errors.address ? 'border-rose-500' : 'border-slate-300'
                 }`}
               />
+              {savedCustomerAddresses.length > 1 && (
+                <div
+                  data-testid="pos-customer-address-choices"
+                  className="mt-1.5 flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="text-[11px] font-medium text-slate-500">
+                    Địa chỉ đã lưu:
+                  </span>
+                  {savedCustomerAddresses.map((addr) => {
+                    const isSelectedAddr = activeTab.address.trim() === addr;
+                    return (
+                      <button
+                        key={addr}
+                        type="button"
+                        onClick={() => {
+                          setAddressManuallyEditedByTab((prev) => ({
+                            ...prev,
+                            [activeTab.id]: true,
+                          }));
+                          updateActiveTab((tab) => ({
+                            ...tab,
+                            address: addr,
+                          }));
+                          setErrors((prev) => ({ ...prev, address: undefined }));
+                        }}
+                        className={`px-2 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                          isSelectedAddr
+                            ? 'bg-blue-700 text-white border-blue-700'
+                            : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-blue-50 hover:text-blue-700'
+                        }`}
+                      >
+                        {addr}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {errors.address && (
                 <p className="mt-1 text-xs text-rose-600">{errors.address}</p>
               )}
@@ -1538,59 +1755,167 @@ export function StaffPosPanel({
               <div className="grid grid-cols-2 gap-2">
                 {(
                   [
-                    { id: 'cod', label: 'Tiền mặt / COD' },
-                    { id: 'transfer', label: 'Chuyển khoản VietQR' },
+                    { id: 'transfer', label: 'Chuyển khoản QR Code' },
+                    { id: 'cash', label: 'Tiền mặt' },
                   ] as Array<{ id: PaymentMethod; label: string }>
-                ).map((option) => (
-                  <button
-                    key={option.id}
-                    type="button"
-                    onClick={() =>
-                      updateActiveTab((tab) => ({
-                        ...tab,
-                        paymentMethod: option.id,
-                      }))
-                    }
-                    className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                      activeTab.paymentMethod === option.id
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    {option.label}
-                  </button>
-                ))}
+                ).map((option) => {
+                  const isMethodActive =
+                    option.id === 'cash'
+                      ? isCashPaymentMethod(activeTab.paymentMethod)
+                      : !isCashPaymentMethod(activeTab.paymentMethod);
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() =>
+                        updateActiveTab((tab) => ({
+                          ...tab,
+                          paymentMethod: option.id,
+                        }))
+                      }
+                      className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        isMethodActive
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            {activeTab.paymentMethod === 'transfer' && totals.total > 0 && (
-              <div className="pt-1">
-                <BankTransferQR
-                  amount={totals.total}
-                  orderId={activeTab.orderCode}
-                  bankName={shopSettings.bankName}
-                  bankBin={shopSettings.bankBin}
-                  accountNumber={shopSettings.bankAccountNumber}
-                  accountName={shopSettings.bankAccountName}
-                />
-              </div>
-            )}
+            <div className="pt-1">
+              <BankTransferQR
+                amount={totals.total}
+                orderId={activeTab.orderCode}
+                bankName={shopSettings.bankName}
+                bankBin={shopSettings.bankBin}
+                accountNumber={shopSettings.bankAccountNumber}
+                accountName={shopSettings.bankAccountName}
+              />
+            </div>
+
+            {/* Quick payment collection & delivery toggles */}
+            {(() => {
+              const isCashCollected =
+                Boolean(activeTab.isPaid) &&
+                isCashPaymentMethod(activeTab.paymentMethod);
+              const isTransferCollected =
+                Boolean(activeTab.isPaid) &&
+                !isCashPaymentMethod(activeTab.paymentMethod);
+              const isDeliveredNow = Boolean(activeTab.isDelivered);
+
+              return (
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <span className="block text-xs font-medium text-slate-700">
+                    Tình trạng thanh toán &amp; giao hàng
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={isCashCollected}
+                      onClick={() =>
+                        updateActiveTab((tab) =>
+                          isCashCollected
+                            ? { ...tab, isPaid: false }
+                            : { ...tab, isPaid: true, paymentMethod: 'cash' },
+                        )
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        isCashCollected
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300'
+                      }`}
+                    >
+                      <Banknote className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {isCashCollected ? 'Đã thu tiền mặt' : 'Chưa thu tiền mặt'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={isTransferCollected}
+                      onClick={() =>
+                        updateActiveTab((tab) =>
+                          isTransferCollected
+                            ? { ...tab, isPaid: false }
+                            : { ...tab, isPaid: true, paymentMethod: 'transfer' },
+                        )
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        isTransferCollected
+                          ? 'bg-blue-700 text-white border-blue-700'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-blue-50 hover:text-blue-800 hover:border-blue-300'
+                      }`}
+                    >
+                      <QrCode className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {isTransferCollected
+                          ? 'Đã chuyển khoản'
+                          : 'Chưa chuyển khoản'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-pressed={isDeliveredNow}
+                    onClick={() =>
+                      updateActiveTab((tab) => ({
+                        ...tab,
+                        isDelivered: !isDeliveredNow,
+                      }))
+                    }
+                    className={`w-full inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                      isDeliveredNow
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                    }`}
+                  >
+                    <Truck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      {isDeliveredNow
+                        ? 'Đã nhận hàng'
+                        : 'Cần giao hàng (Chưa giao)'}
+                    </span>
+                  </button>
+
+                  {activeSourceOrder &&
+                    (activeSourceOrder.confirmedByEmail ||
+                      activeSourceOrder.deliveredByEmail ||
+                      activeSourceOrder.paidByEmail) && (
+                      <div className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 space-y-0.5">
+                        {activeSourceOrder.confirmedByEmail && (
+                          <p className="truncate">
+                            Xác nhận: <strong>{activeSourceOrder.confirmedByEmail}</strong>
+                          </p>
+                        )}
+                        {activeSourceOrder.deliveredByEmail && (
+                          <p className="truncate">
+                            Giao hàng: <strong>{activeSourceOrder.deliveredByEmail}</strong>
+                          </p>
+                        )}
+                        {activeSourceOrder.paidByEmail && (
+                          <p className="truncate">
+                            Thu tiền: <strong>{activeSourceOrder.paidByEmail}</strong>
+                          </p>
+                        )}
+                      </div>
+                    )}
+                </div>
+              );
+            })()}
           </div>
 
-          {/* Print draft buttons */}
+          {/* Print & auto-save confirmed unpaid debt buttons */}
           <div className="pt-2 border-t border-slate-200 grid grid-cols-2 gap-2">
             <button
               type="button"
-              disabled={activeTab.items.length === 0}
-              onClick={() =>
-                printOrderDocument(
-                  buildOrderRecordFromPosTab(activeTab, {
-                    markConfirmedAndPaid: false,
-                  }),
-                  shopSettings,
-                  'order',
-                )
-              }
+              disabled={isSubmitting || activeTab.items.length === 0}
+              onClick={() => void handlePrintPosOrder('order')}
               className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
             >
               <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -1598,16 +1923,8 @@ export function StaffPosPanel({
             </button>
             <button
               type="button"
-              disabled={activeTab.items.length === 0}
-              onClick={() =>
-                printOrderDocument(
-                  buildOrderRecordFromPosTab(activeTab, {
-                    markConfirmedAndPaid: true,
-                  }),
-                  shopSettings,
-                  'invoice',
-                )
-              }
+              disabled={isSubmitting || activeTab.items.length === 0}
+              onClick={() => void handlePrintPosOrder('invoice')}
               className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
             >
               <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -1623,7 +1940,9 @@ export function StaffPosPanel({
               onClick={() => void handleSubmitTabOrder(false)}
               className="min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
-              Lưu đơn (Chờ xử lý)
+              {activeTab.sourceOrderCode || activeTab.isPaid || activeTab.isDelivered
+                ? 'Lưu theo trạng thái'
+                : 'Lưu đơn (Chờ xử lý)'}
             </button>
             <button
               type="submit"

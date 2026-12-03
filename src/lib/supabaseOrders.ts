@@ -14,6 +14,10 @@ import {
   parseOrderTimestamp,
   sumExtraFees,
 } from '../utils/adminLogic';
+import {
+  isCashPaymentMethod,
+  normalizePaymentMethod,
+} from '../utils/posLogic';
 import { normalizeVietnameseText } from '../utils/shopLogic';
 
 export const ORDERS_STORAGE_KEY = 'vpp_huong_long_orders_v1';
@@ -91,7 +95,7 @@ export function normalizeOrderRecord(raw: Partial<OrderRecord>): OrderRecord {
     address: raw.address ?? '',
     note: raw.note ?? '',
     deliveryMethod: raw.deliveryMethod === 'pickup' ? 'pickup' : 'delivery',
-    paymentMethod: raw.paymentMethod === 'cod' ? 'cod' : 'transfer',
+    paymentMethod: normalizePaymentMethod(raw.paymentMethod),
     items: Array.isArray(raw.items)
       ? raw.items.map((item) => ({
           ...item,
@@ -123,6 +127,11 @@ export function normalizeOrderRecord(raw: Partial<OrderRecord>): OrderRecord {
     confirmedAt: raw.confirmedAt ?? null,
     deliveredAt: raw.deliveredAt ?? null,
     paidAt: raw.paidAt ?? null,
+    confirmedByEmail:
+      typeof raw.confirmedByEmail === 'string' ? raw.confirmedByEmail : '',
+    deliveredByEmail:
+      typeof raw.deliveredByEmail === 'string' ? raw.deliveredByEmail : '',
+    paidByEmail: typeof raw.paidByEmail === 'string' ? raw.paidByEmail : '',
     syncedToSupabase: raw.syncedToSupabase,
     orderType: raw.orderType === 'wholesale' ? 'wholesale' : 'retail',
     priceTierId:
@@ -287,7 +296,7 @@ export function mapSupabaseOrderRow(
     address: String(row.address ?? ''),
     note: String(row.note ?? ''),
     deliveryMethod: row.delivery_method === 'pickup' ? 'pickup' : 'delivery',
-    paymentMethod: row.payment_method === 'cod' ? 'cod' : 'transfer',
+    paymentMethod: normalizePaymentMethod(row.payment_method),
     items: matchingItems,
     subtotal: Number(row.subtotal ?? row.total_amount ?? 0),
     discountAmount: Number(row.discount_amount ?? 0),
@@ -305,6 +314,12 @@ export function mapSupabaseOrderRow(
     deliveredAt:
       typeof row.delivered_at === 'string' ? row.delivered_at : null,
     paidAt: typeof row.paid_at === 'string' ? row.paid_at : null,
+    confirmedByEmail:
+      typeof row.confirmed_by_email === 'string' ? row.confirmed_by_email : '',
+    deliveredByEmail:
+      typeof row.delivered_by_email === 'string' ? row.delivered_by_email : '',
+    paidByEmail:
+      typeof row.paid_by_email === 'string' ? row.paid_by_email : '',
     syncedToSupabase: true,
     orderType: row.order_type === 'wholesale' ? 'wholesale' : 'retail',
     priceTierId:
@@ -320,7 +335,12 @@ export function mapSupabaseOrderRow(
 
 export type ConfirmFilter = 'all' | 'confirmed' | 'unconfirmed';
 export type DeliveryFilter = 'all' | 'delivered' | 'undelivered';
-export type PayFilter = 'all' | 'paid' | 'unpaid';
+export type PayFilter =
+  | 'all'
+  | 'paid'
+  | 'paid_cash'
+  | 'paid_transfer'
+  | 'unpaid';
 export type LifecycleFilter = 'all' | OrderLifecycleStatus;
 
 export interface FilterOrdersOptions {
@@ -377,6 +397,18 @@ export function filterOrders(
         return false;
       }
       if (options.payFilter === 'paid' && !order.isPaid) {
+        return false;
+      }
+      if (
+        options.payFilter === 'paid_cash' &&
+        (!order.isPaid || !isCashPaymentMethod(order.paymentMethod))
+      ) {
+        return false;
+      }
+      if (
+        options.payFilter === 'paid_transfer' &&
+        (!order.isPaid || isCashPaymentMethod(order.paymentMethod))
+      ) {
         return false;
       }
       if (options.payFilter === 'unpaid' && order.isPaid) {
@@ -553,6 +585,10 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
     const normalizedExtraFees = normalizeExtraFees(order.extraFees);
 
     // Gọi RPC SECURITY DEFINER để tạo cả orders + order_items + khách hàng
+    const customerIdParam = isValidUuid(order.customerId)
+      ? order.customerId
+      : null;
+
     let rpcRes = await supabase.rpc('create_public_order', {
       ...baseRpcParams,
       p_discount_amount: Math.max(0, Number(order.discountAmount ?? 0)),
@@ -561,9 +597,25 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
       p_status: order.status ?? 'pending',
       p_mark_delivered: Boolean(order.isDelivered),
       p_extra_fees: normalizedExtraFees,
+      p_customer_id: customerIdParam,
     });
 
-    // Tương thích ngược với DB 13, 12 hoặc 8 tham số
+    // Tương thích ngược với DB 14, 13, 12 hoặc 8 tham số
+    if (
+      rpcRes.error &&
+      /function|parameter|create_public_order|p_customer_id/i.test(rpcRes.error.message)
+    ) {
+      rpcRes = await supabase.rpc('create_public_order', {
+        ...baseRpcParams,
+        p_discount_amount: Math.max(0, Number(order.discountAmount ?? 0)),
+        p_mark_confirmed: Boolean(order.isConfirmed),
+        p_mark_paid: Boolean(order.isPaid),
+        p_status: order.status ?? 'pending',
+        p_mark_delivered: Boolean(order.isDelivered),
+        p_extra_fees: normalizedExtraFees,
+      });
+    }
+
     if (
       rpcRes.error &&
       /function|parameter|create_public_order|p_extra_fees/i.test(rpcRes.error.message)
@@ -611,13 +663,36 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
       }
     }
 
+    if (
+      rpcRes.error &&
+      normalizePaymentMethod(order.paymentMethod) === 'cash' &&
+      /orders_payment_method_check|check constraint/i.test(rpcRes.error.message)
+    ) {
+      rpcRes = await supabase.rpc('create_public_order', {
+        ...baseRpcParams,
+        p_payment_method: 'cod',
+        p_discount_amount: Math.max(0, Number(order.discountAmount ?? 0)),
+        p_mark_confirmed: Boolean(order.isConfirmed),
+        p_mark_paid: Boolean(order.isPaid),
+        p_status: order.status ?? 'pending',
+        p_mark_delivered: Boolean(order.isDelivered),
+        p_extra_fees: normalizedExtraFees,
+        p_customer_id: customerIdParam,
+      });
+    }
+
     if (!rpcRes.error && rpcRes.data) {
       const rpcData = rpcRes.data as Record<string, unknown>;
       const orderUuid = String(rpcData.id ?? '');
+      const returnedCustomerId =
+        typeof rpcData.customer_id === 'string' && rpcData.customer_id
+          ? rpcData.customer_id
+          : order.customerId ?? null;
       return {
         order: {
           ...order,
           id: orderUuid || order.id,
+          customerId: returnedCustomerId,
           status: order.status ?? 'pending',
           syncedToSupabase: true,
         },
@@ -626,7 +701,7 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
     }
 
     // Fallback: nếu DB chưa chạy hàm RPC mới thì thử insert trực tiếp bảng orders
-    const { error: insertErr } = await supabase.from(ordersTable).insert({
+    const insertPayload = {
       order_code: order.orderCode,
       customer_name: order.customerName,
       phone: order.phone,
@@ -645,7 +720,20 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
       confirmed_at: order.confirmedAt ?? null,
       delivered_at: order.deliveredAt ?? null,
       paid_at: order.paidAt ?? null,
-    });
+    };
+
+    let { error: insertErr } = await supabase.from(ordersTable).insert(insertPayload);
+
+    if (
+      insertErr &&
+      normalizePaymentMethod(order.paymentMethod) === 'cash' &&
+      /orders_payment_method_check|check constraint/i.test(insertErr.message)
+    ) {
+      const retryInsert = await supabase
+        .from(ordersTable)
+        .insert({ ...insertPayload, payment_method: 'cod' });
+      insertErr = retryInsert.error;
+    }
 
     if (insertErr) {
       return {
@@ -738,6 +826,7 @@ export async function updateOrderStatusInSupabase(
     isConfirmed?: boolean;
     isDelivered?: boolean;
     isPaid?: boolean;
+    paymentMethod?: PaymentMethod;
     status?: OrderLifecycleStatus;
   },
 ): Promise<{ synced: boolean; errorMessage?: string }> {
@@ -774,6 +863,9 @@ export async function updateOrderStatusInSupabase(
       updateBody.paid_at = patch.isPaid ? nowIso : null;
       updateBody.paid_amount = patch.isPaid ? Math.max(0, Number(order.total) || 0) : 0;
     }
+    if (typeof patch.paymentMethod === 'string') {
+      updateBody.payment_method = normalizePaymentMethod(patch.paymentMethod);
+    }
     if (patch.status) {
       updateBody.status = patch.status;
     }
@@ -800,6 +892,15 @@ export async function updateOrderStatusInSupabase(
         delete fallbackBody.paid_amount;
       }
       const retry = await runUpdate(fallbackBody);
+      error = retry.error;
+    }
+
+    if (
+      error &&
+      updateBody.payment_method === 'cash' &&
+      /orders_payment_method_check|check constraint/i.test(error.message)
+    ) {
+      const retry = await runUpdate({ ...updateBody, payment_method: 'cod' });
       error = retry.error;
     }
 
@@ -854,6 +955,9 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
     }));
 
     const normalizedExtraFees = normalizeExtraFees(order.extraFees);
+    const customerIdParam = isValidUuid(order.customerId)
+      ? order.customerId
+      : null;
     const baseUpdateParams = {
       p_order_id: isValidUuid(order.id) ? order.id : null,
       p_order_code: order.orderCode,
@@ -874,7 +978,20 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
     let { data, error } = await supabase.rpc('update_public_order', {
       ...baseUpdateParams,
       p_extra_fees: normalizedExtraFees,
+      p_customer_id: customerIdParam,
     });
+
+    if (
+      error &&
+      /function|parameter|update_public_order|p_customer_id/i.test(error.message)
+    ) {
+      const retry = await supabase.rpc('update_public_order', {
+        ...baseUpdateParams,
+        p_extra_fees: normalizedExtraFees,
+      });
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (
       error &&
@@ -885,13 +1002,33 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
       error = retry.error;
     }
 
+    if (
+      error &&
+      normalizePaymentMethod(order.paymentMethod) === 'cash' &&
+      /orders_payment_method_check|check constraint/i.test(error.message)
+    ) {
+      const retry = await supabase.rpc('update_public_order', {
+        ...baseUpdateParams,
+        p_payment_method: 'cod',
+        p_extra_fees: normalizedExtraFees,
+        p_customer_id: customerIdParam,
+      });
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (!error && data) {
       const rpcData = data as Record<string, unknown>;
       const orderUuid = String(rpcData.id ?? order.id ?? '');
+      const returnedCustomerId =
+        typeof rpcData.customer_id === 'string' && rpcData.customer_id
+          ? rpcData.customer_id
+          : order.customerId ?? null;
       return {
         order: {
           ...order,
           id: orderUuid || order.id,
+          customerId: returnedCustomerId,
           syncedToSupabase: true,
         },
         synced: true,
@@ -900,7 +1037,7 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
 
     // Fallback if DB hasn't run upgrade_schema_03.sql yet: update header fields on orders
     if (error && /function|update_public_order/i.test(error.message)) {
-      const query = supabase.from(ordersTable).update({
+      const fallbackUpdateBody = {
         customer_name: order.customerName,
         phone: order.phone,
         delivery_method: order.deliveryMethod,
@@ -913,10 +1050,24 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
         status: order.status ?? 'pending',
         is_confirmed: Boolean(order.isConfirmed),
         is_paid: Boolean(order.isPaid),
-      });
-      const fallbackRes = order.id
-        ? await query.eq('id', order.id)
-        : await query.eq('order_code', order.orderCode);
+      };
+      const runFallbackUpdate = async (body: Record<string, unknown>) => {
+        const query = supabase.from(ordersTable).update(body);
+        return order.id
+          ? await query.eq('id', order.id)
+          : await query.eq('order_code', order.orderCode);
+      };
+      let fallbackRes = await runFallbackUpdate(fallbackUpdateBody);
+      if (
+        fallbackRes.error &&
+        normalizePaymentMethod(order.paymentMethod) === 'cash' &&
+        /orders_payment_method_check|check constraint/i.test(fallbackRes.error.message)
+      ) {
+        fallbackRes = await runFallbackUpdate({
+          ...fallbackUpdateBody,
+          payment_method: 'cod',
+        });
+      }
 
       if (!fallbackRes.error) {
         return {
@@ -949,6 +1100,8 @@ export type BulkOrderAction =
   | 'deliver'
   | 'undeliver'
   | 'pay'
+  | 'pay_cash'
+  | 'pay_transfer'
   | 'unpay'
   | 'cancel'
   | 'reopen'
@@ -1007,7 +1160,11 @@ export async function bulkUpdateOrdersInSupabase(
       };
     }
 
-    if (/bulk_update_orders_status|function|schema cache/i.test(error.message)) {
+    if (
+      /bulk_update_orders_status|function|schema cache|không hợp lệ/i.test(
+        error.message,
+      )
+    ) {
       if (action === 'edit_meta') {
         const updateBody: Record<string, unknown> = {};
         if (meta?.note !== undefined) updateBody.note = meta.note;
@@ -1044,6 +1201,12 @@ export async function bulkUpdateOrdersInSupabase(
           };
         }
         if (action === 'pay') return { isPaid: true };
+        if (action === 'pay_cash') {
+          return { isPaid: true, paymentMethod: 'cash' as PaymentMethod };
+        }
+        if (action === 'pay_transfer') {
+          return { isPaid: true, paymentMethod: 'transfer' as PaymentMethod };
+        }
         if (action === 'unpay') return { isPaid: false };
         if (action === 'cancel') return { status: 'cancelled' as OrderLifecycleStatus };
         return {

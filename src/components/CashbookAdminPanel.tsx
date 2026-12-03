@@ -265,7 +265,6 @@ export function CashbookAdminPanel({
           totalPaidAmount: 0,
           debtAmount: 0,
           unpaidOrderCount: 0,
-          overCreditLimit: false,
         },
       }))
       .filter((row) => row.debt.debtAmount > 0 || row.debt.unpaidOrderCount > 0)
@@ -970,11 +969,6 @@ export function CashbookAdminPanel({
                       </td>
                       <td className="py-3.5 px-4 text-right tabular-nums font-bold text-rose-700">
                         {formatVnd(debt.debtAmount)}
-                        {debt.overCreditLimit && (
-                          <p className="text-[11px] font-semibold text-rose-600">
-                            Vượt hạn mức ({formatVnd(customer.creditLimit ?? 0)})
-                          </p>
-                        )}
                       </td>
                       <td className="py-3.5 px-4 text-right">
                         <button

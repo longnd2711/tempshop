@@ -1,18 +1,134 @@
 import type {
   CartItem,
+  CustomerRecord,
   ExtraFeeItem,
   OrderRecord,
+  PaymentMethod,
   PosDraftTab,
   Product,
 } from '../types/shop';
 import {
   generateOrderCode,
   normalizeVietnameseText,
+  searchAndRankProducts,
   sortProductsByNewest,
 } from './shopLogic';
 import { normalizeExtraFees, sumExtraFees } from './adminLogic';
 
+export function normalizePaymentMethod(raw: unknown): PaymentMethod {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === 'cash') return 'cash';
+  if (val === 'cod') return 'cod';
+  return 'transfer';
+}
+
+export function isCashPaymentMethod(raw: unknown): boolean {
+  const method = normalizePaymentMethod(raw);
+  return method === 'cash' || method === 'cod';
+}
+
+export function getPaymentMethodLabel(raw: unknown): string {
+  const method = normalizePaymentMethod(raw);
+  if (method === 'cash') return 'Tiền mặt';
+  if (method === 'cod') return 'Tiền mặt (COD)';
+  return 'Chuyển khoản QR';
+}
+
 export const POS_TABS_STORAGE_KEY = 'vpp_huong_long_pos_tabs_v1';
+
+const IGNORED_POS_ADDRESSES = new Set([
+  'tại quầy',
+  'tai quay',
+  'nhận tại ct2.1111',
+]);
+
+export function splitCustomerAddresses(raw: string | null | undefined): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const segment of raw.split(';')) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (IGNORED_POS_ADDRESSES.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    parts.push(trimmed);
+  }
+  return parts;
+}
+
+export function mergeCustomerAddresses(
+  existing: string | null | undefined,
+  incoming: string | null | undefined,
+): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const addr of [
+    ...splitCustomerAddresses(existing),
+    ...splitCustomerAddresses(incoming),
+  ]) {
+    const key = addr.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      parts.push(addr);
+    }
+  }
+  return parts.join('; ');
+}
+
+export function rankCustomerMatchesForQuery(
+  customers: CustomerRecord[],
+  rawQuery: string,
+  limit: number = 8,
+): CustomerRecord[] {
+  const normQuery = normalizeVietnameseText(rawQuery);
+  if (!normQuery) {
+    return customers.slice(0, limit);
+  }
+
+  const scored: Array<{ customer: CustomerRecord; score: number }> = [];
+  for (const customer of customers) {
+    const normName = normalizeVietnameseText(customer.fullName || '');
+    const normPhone = normalizeVietnameseText(customer.phone || '');
+    const normAddress = normalizeVietnameseText(customer.defaultAddress || '');
+    const normNotes = normalizeVietnameseText(customer.notes || '');
+
+    let score = -1;
+    if (
+      (normName && normName === normQuery) ||
+      (normPhone && normPhone === normQuery)
+    ) {
+      score = 0;
+    } else if (
+      (normName && normName.startsWith(normQuery)) ||
+      (normPhone && normPhone.startsWith(normQuery))
+    ) {
+      score = 1;
+    } else if (
+      (normName && normName.includes(normQuery)) ||
+      (normPhone && normPhone.includes(normQuery))
+    ) {
+      score = 2;
+    } else if (
+      normAddress.includes(normQuery) ||
+      normNotes.includes(normQuery)
+    ) {
+      score = 3;
+    }
+
+    if (score >= 0) {
+      scored.push({ customer, score });
+    }
+  }
+
+  scored.sort(
+    (a, b) =>
+      a.score - b.score ||
+      (b.customer.totalOrders ?? 0) - (a.customer.totalOrders ?? 0) ||
+      (a.customer.fullName || '').localeCompare(b.customer.fullName || '', 'vi'),
+  );
+  return scored.slice(0, limit).map((entry) => entry.customer);
+}
 
 export interface PosStorageLike {
   getItem: (key: string) => string | null;
@@ -45,12 +161,12 @@ export function createNewPosTab(
     sourceOrderCode: null,
     items: [],
     customerId: null,
-    customerName: 'Khách lẻ',
+    customerName: '',
     phone: '',
-    address: 'Tại quầy',
+    address: '',
     note: '',
-    deliveryMethod: 'pickup',
-    paymentMethod: 'cod',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'transfer',
     discountPercent: 0,
     discountAmount: 0,
     extraFees: [],
@@ -118,15 +234,13 @@ export function openOrderInPosTabs(
     sourceOrderCode: order.orderCode,
     items: order.items.map((item) => ({ ...item })),
     customerId: order.customerId ?? null,
-    customerName: order.customerName || 'Khách lẻ',
+    customerName:
+      order.customerName === 'Khách lẻ' ? '' : order.customerName || '',
     phone: order.phone || '',
-    address:
-      order.deliveryMethod === 'pickup'
-        ? order.address || 'Tại quầy'
-        : order.address || '',
+    address: order.address === 'Tại quầy' ? '' : order.address || '',
     note: order.note || '',
-    deliveryMethod: order.deliveryMethod,
-    paymentMethod: order.paymentMethod,
+    deliveryMethod: 'delivery',
+    paymentMethod: normalizePaymentMethod(order.paymentMethod),
     discountPercent: discountState.discountPercent,
     discountAmount: discountState.discountAmount,
     extraFees: normalizeExtraFees(order.extraFees),
@@ -326,42 +440,13 @@ export function searchPosProducts(
   rawQuery: string,
 ): Product[] {
   const trimmed = rawQuery.trim();
-  const cleanLower = trimmed.toLowerCase();
-  const normQuery = normalizeVietnameseText(trimmed);
-  if (!normQuery) {
+  if (!trimmed) {
     return sortProductsByNewest(products);
   }
-
-  const scored: Array<{ product: Product; score: number }> = [];
-  for (const product of products) {
-    const skuLower = (product.sku ?? '').trim().toLowerCase();
-    const barcodeLower = (product.barcode ?? '').trim().toLowerCase();
-    const normName = normalizeVietnameseText(product.name);
-    const haystack = normalizeVietnameseText(
-      `${product.name} ${product.sku} ${product.barcode ?? ''} ${product.brand ?? ''} ${product.categoryLabel || product.category}`,
-    );
-
-    if (barcodeLower && barcodeLower === cleanLower) {
-      scored.push({ product, score: 0 });
-    } else if (skuLower && skuLower === cleanLower) {
-      scored.push({ product, score: 1 });
-    } else if (
-      (barcodeLower && barcodeLower.startsWith(cleanLower)) ||
-      (skuLower && skuLower.startsWith(cleanLower))
-    ) {
-      scored.push({ product, score: 2 });
-    } else if (normName.startsWith(normQuery)) {
-      scored.push({ product, score: 3 });
-    } else if (haystack.includes(normQuery)) {
-      scored.push({ product, score: 4 });
-    }
-  }
-
-  scored.sort(
-    (a, b) =>
-      a.score - b.score || a.product.name.localeCompare(b.product.name, 'vi'),
-  );
-  return scored.map((entry) => entry.product);
+  return searchAndRankProducts(products, trimmed, {
+    includeExtraFields: false,
+    secondaryComparator: (a, b) => a.name.localeCompare(b.name, 'vi'),
+  });
 }
 
 export function resolvePosQtyInputCommit(rawValue: string): {
@@ -420,6 +505,7 @@ export function buildOrderRecordFromPosTab(
   tab: PosDraftTab,
   options: {
     markConfirmedAndPaid: boolean;
+    markConfirmedUnpaid?: boolean;
     now?: Date;
   },
 ): OrderRecord {
@@ -431,27 +517,28 @@ export function buildOrderRecordFromPosTab(
     normalizedFees,
   );
   const nowIso = now.toISOString();
-  const isEditingExisting = Boolean(tab.sourceOrderCode);
-  const isDelivered = options.markConfirmedAndPaid
-    ? tab.deliveryMethod === 'pickup'
-      ? true
-      : Boolean(tab.isDelivered)
-    : Boolean(isEditingExisting ? tab.isDelivered : false);
   const isConfirmed = options.markConfirmedAndPaid
     ? true
-    : Boolean(isEditingExisting ? tab.isConfirmed : false);
+    : options.markConfirmedUnpaid
+      ? true
+      : Boolean(tab.isConfirmed);
+  const isDelivered = options.markConfirmedAndPaid
+    ? true
+    : Boolean(tab.isDelivered);
   const isPaid = options.markConfirmedAndPaid
     ? true
-    : Boolean(isEditingExisting ? tab.isPaid : false);
+    : Boolean(tab.isPaid);
   const status: OrderRecord['status'] = options.markConfirmedAndPaid
-    ? isDelivered
-      ? 'completed'
-      : 'confirmed'
-    : isDelivered
-      ? 'completed'
-      : isConfirmed
-        ? 'confirmed'
-        : 'pending';
+    ? 'completed'
+    : options.markConfirmedUnpaid
+      ? isDelivered
+        ? 'completed'
+        : 'confirmed'
+      : isDelivered
+        ? 'completed'
+        : isConfirmed
+          ? 'confirmed'
+          : 'pending';
 
   return {
     id: tab.sourceOrderId ?? undefined,
@@ -467,13 +554,10 @@ export function buildOrderRecordFromPosTab(
     createdAtIso: tab.sourceOrderCode ? tab.createdAtIso || nowIso : nowIso,
     customerName: tab.customerName.trim() || 'Khách lẻ',
     phone: tab.phone.replace(/[\s.-]/g, '').trim(),
-    address:
-      tab.deliveryMethod === 'pickup'
-        ? tab.address.trim() || 'Tại quầy'
-        : tab.address.trim(),
+    address: tab.address.trim(),
     note: tab.note.trim(),
-    deliveryMethod: tab.deliveryMethod,
-    paymentMethod: tab.paymentMethod,
+    deliveryMethod: 'delivery',
+    paymentMethod: normalizePaymentMethod(tab.paymentMethod),
     items: tab.items,
     subtotal: totals.subtotal,
     discountAmount: totals.discountAmount,
@@ -539,6 +623,15 @@ export function normalizePosDraftTab(
     Number(raw.discountAmount ?? 0),
   );
 
+  const rawCustomerName =
+    typeof raw.customerName === 'string'
+      ? raw.customerName
+      : fallback.customerName;
+  const isLegacyWalkInDraft =
+    rawCustomerName === 'Khách lẻ' && !raw.sourceOrderCode && !raw.phone;
+  const rawAddress =
+    typeof raw.address === 'string' ? raw.address : fallback.address;
+
   return {
     id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : fallback.id,
     label:
@@ -559,16 +652,12 @@ export function normalizePosDraftTab(
         : null,
     items,
     customerId: raw.customerId ?? null,
-    customerName:
-      typeof raw.customerName === 'string'
-        ? raw.customerName
-        : fallback.customerName,
+    customerName: isLegacyWalkInDraft ? '' : rawCustomerName,
     phone: typeof raw.phone === 'string' ? raw.phone : '',
-    address:
-      typeof raw.address === 'string' ? raw.address : fallback.address,
+    address: rawAddress === 'Tại quầy' ? '' : rawAddress,
     note: typeof raw.note === 'string' ? raw.note : '',
-    deliveryMethod: raw.deliveryMethod === 'delivery' ? 'delivery' : 'pickup',
-    paymentMethod: raw.paymentMethod === 'transfer' ? 'transfer' : 'cod',
+    deliveryMethod: 'delivery',
+    paymentMethod: normalizePaymentMethod(raw.paymentMethod),
     discountPercent: discountState.discountPercent,
     discountAmount: discountState.discountAmount,
     extraFees: normalizeExtraFees(raw.extraFees),

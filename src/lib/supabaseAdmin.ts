@@ -9,6 +9,7 @@ import {
   sumExtraFees,
 } from '../utils/adminLogic';
 import { sortProductsByNewest } from '../utils/shopLogic';
+import { mergeCustomerAddresses } from '../utils/posLogic';
 import { DEFAULT_PRICE_TIERS } from '../utils/wholesaleLogic';
 import type {
   AdminUser,
@@ -26,6 +27,8 @@ import type {
   PurchaseOrderItem,
   PurchaseOrderRecord,
   PurchasePackOption,
+  StockMovementRecord,
+  StockMovementType,
   SupplierRecord,
   UserProfileRecord,
   UserRole,
@@ -243,12 +246,6 @@ export function mapSupabaseCustomerRow(row: Record<string, unknown>): CustomerRe
     bankAccount: parseNullableText(row.bank_account),
     bankName: parseNullableText(row.bank_name),
     email: parseNullableText(row.email),
-    creditLimit:
-      row.credit_limit !== null &&
-      row.credit_limit !== undefined &&
-      Number.isFinite(Number(row.credit_limit))
-        ? Number(row.credit_limit)
-        : null,
     defaultPriceTierId: parseNullableText(row.default_price_tier_id),
     notes: String(row.notes ?? ''),
     totalOrders: Number(row.total_orders ?? 0),
@@ -304,7 +301,6 @@ export interface UpsertCustomerInput {
   bankAccount?: string | null;
   bankName?: string | null;
   email?: string | null;
-  creditLimit?: number | null;
   defaultPriceTierId?: string | null;
   notes: string;
 }
@@ -340,12 +336,6 @@ export async function upsertAdminCustomer(
       bank_account: cleanNullable(input.bankAccount),
       bank_name: cleanNullable(input.bankName),
       email: cleanNullable(input.email),
-      credit_limit:
-        input.creditLimit !== null &&
-        input.creditLimit !== undefined &&
-        Number.isFinite(Number(input.creditLimit))
-          ? Math.max(0, Number(input.creditLimit))
-          : null,
       default_price_tier_id: isValidUuid(input.defaultPriceTierId)
         ? input.defaultPriceTierId
         : null,
@@ -378,7 +368,7 @@ export async function upsertAdminCustomer(
 
     if (
       error &&
-      /area|customer_group|tax_code|bank_account|bank_name|email|credit_limit/i.test(
+      /area|customer_group|tax_code|bank_account|bank_name|email/i.test(
         error.message,
       )
     ) {
@@ -389,8 +379,7 @@ export async function upsertAdminCustomer(
         extendedPayload.tax_code !== null ||
         extendedPayload.bank_account !== null ||
         extendedPayload.bank_name !== null ||
-        extendedPayload.email !== null ||
-        extendedPayload.credit_limit !== null;
+        extendedPayload.email !== null;
       if (!hasExtendedValues) {
         const retry = await runSave(basePayload);
         data = retry.data;
@@ -398,7 +387,7 @@ export async function upsertAdminCustomer(
       } else {
         return {
           errorMessage:
-            'Bảng customers trên Supabase chưa có các cột mở rộng (khu vực, nhóm khách, MST, tài khoản NH, hạn mức nợ). Vui lòng chạy script db_creat/upgrade_schema_06.sql trong Supabase SQL Editor.',
+            'Bảng customers trên Supabase chưa có các cột mở rộng (khu vực, nhóm khách, MST, tài khoản NH). Vui lòng chạy script db_creat/upgrade_schema_06.sql trong Supabase SQL Editor.',
         };
       }
     }
@@ -413,6 +402,136 @@ export async function upsertAdminCustomer(
     return {
       errorMessage:
         err instanceof Error ? err.message : 'Lỗi lưu thông tin khách hàng',
+    };
+  }
+}
+
+export async function upsertPosCustomerInSupabase(input: {
+  customerId?: string | null;
+  fullName: string;
+  phone: string;
+  address: string;
+}): Promise<{ customer?: CustomerRecord; errorMessage?: string }> {
+  const cleanName = input.fullName.trim();
+  const cleanPhone = input.phone.replace(/[\s.-]/g, '').trim();
+  const cleanAddress = input.address.trim();
+
+  if (!cleanName && !cleanPhone) {
+    return {};
+  }
+
+  const { supabaseUrl, supabaseAnonKey, customersTable } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    let existingRow: Record<string, unknown> | null = null;
+
+    if (isValidUuid(input.customerId)) {
+      const { data } = await supabase
+        .from(customersTable)
+        .select('*')
+        .eq('id', input.customerId)
+        .maybeSingle();
+      if (data) {
+        existingRow = data as Record<string, unknown>;
+      }
+    }
+
+    if (!existingRow && cleanPhone) {
+      const { data } = await supabase
+        .from(customersTable)
+        .select('*')
+        .eq('phone', cleanPhone)
+        .maybeSingle();
+      if (data) {
+        existingRow = data as Record<string, unknown>;
+      }
+    }
+
+    if (!existingRow && !cleanPhone && cleanName) {
+      const { data } = await supabase
+        .from(customersTable)
+        .select('*')
+        .eq('phone', '')
+        .ilike('full_name', cleanName)
+        .limit(1)
+        .maybeSingle();
+      if (data) {
+        existingRow = data as Record<string, unknown>;
+      }
+    }
+
+    if (existingRow && typeof existingRow.id === 'string') {
+      const existingAddress =
+        typeof existingRow.default_address === 'string'
+          ? existingRow.default_address
+          : '';
+      const mergedAddress = cleanAddress
+        ? mergeCustomerAddresses(existingAddress, cleanAddress)
+        : existingAddress;
+
+      const updatePayload: Record<string, unknown> = {};
+      if (cleanName) updatePayload.full_name = cleanName;
+      if (cleanPhone && !existingRow.phone) updatePayload.phone = cleanPhone;
+      if (mergedAddress !== existingAddress) {
+        updatePayload.default_address = mergedAddress;
+      }
+
+      if (Object.keys(updatePayload).length === 0) {
+        return { customer: mapSupabaseCustomerRow(existingRow) };
+      }
+
+      const { data, error } = await supabase
+        .from(customersTable)
+        .update(updatePayload)
+        .eq('id', existingRow.id)
+        .select()
+        .single();
+
+      if (error || !data) {
+        return {
+          errorMessage: error?.message ?? 'Không thể cập nhật thông tin khách hàng.',
+        };
+      }
+      return {
+        customer: mapSupabaseCustomerRow(data as Record<string, unknown>),
+      };
+    }
+
+    const mergedAddress = mergeCustomerAddresses('', cleanAddress);
+    const { data, error } = await supabase
+      .from(customersTable)
+      .insert({
+        phone: cleanPhone,
+        full_name: cleanName || cleanPhone,
+        default_address: mergedAddress,
+        notes: '',
+      })
+      .select()
+      .single();
+
+    if (error || !data) {
+      if (error && /customers_phone_key/i.test(error.message)) {
+        return {
+          errorMessage:
+            'Cần chạy script db_creat/upgrade_schema_13.sql trong Supabase SQL Editor để cho phép tạo nhiều khách hàng POS mới chưa có SĐT.',
+        };
+      }
+      return {
+        errorMessage: error?.message ?? 'Không thể lưu khách hàng mới.',
+      };
+    }
+
+    return {
+      customer: mapSupabaseCustomerRow(data as Record<string, unknown>),
+    };
+  } catch (err) {
+    return {
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi lưu khách hàng POS',
     };
   }
 }
@@ -495,7 +614,6 @@ export async function mergeCustomersInSupabase(input: {
     bankAccount?: string | null;
     bankName?: string | null;
     email?: string | null;
-    creditLimit?: number | null;
     notes: string;
   };
 }): Promise<{ customer?: CustomerRecord; movedOrders?: number; errorMessage?: string }> {
@@ -519,12 +637,6 @@ export async function mergeCustomersInSupabase(input: {
         bank_account: input.merged.bankAccount?.trim() || null,
         bank_name: input.merged.bankName?.trim() || null,
         email: input.merged.email?.trim() || null,
-        credit_limit:
-          input.merged.creditLimit !== null &&
-          input.merged.creditLimit !== undefined &&
-          Number.isFinite(Number(input.merged.creditLimit))
-            ? Math.max(0, Number(input.merged.creditLimit))
-            : null,
         notes: input.merged.notes.trim(),
       },
     });
@@ -609,6 +721,7 @@ export interface UpsertCategoryInput {
   sortOrder: number;
   isActive: boolean;
   vatPercent?: number | null;
+  isFeatured?: boolean;
 }
 
 export async function upsertAdminCategory(
@@ -635,9 +748,10 @@ export async function upsertAdminCategory(
       sort_order: Number(input.sortOrder) || 0,
       is_active: Boolean(input.isActive),
     };
-    const extendedPayload = {
+    const extendedPayload: Record<string, unknown> = {
       ...basePayload,
       vat_percent: normalizedVat,
+      is_featured: Boolean(input.isFeatured),
     };
 
     const runSave = (payloadToSend: Record<string, unknown>) =>
@@ -652,17 +766,25 @@ export async function upsertAdminCategory(
 
     let { data, error } = await runSave(extendedPayload);
 
-    if (error && /vat_percent/i.test(error.message)) {
-      if (normalizedVat === null) {
-        const retry = await runSave(basePayload);
-        data = retry.data;
-        error = retry.error;
-      } else {
+    if (error && (/vat_percent/i.test(error.message) || /is_featured/i.test(error.message))) {
+      if (/is_featured/i.test(error.message) && input.isFeatured) {
+        return {
+          errorMessage:
+            'Bảng categories trên Supabase chưa có cột is_featured. Vui lòng chạy file db_creat/upgrade_schema_13.sql trong Supabase SQL Editor.',
+        };
+      }
+      if (/vat_percent/i.test(error.message) && normalizedVat !== null) {
         return {
           errorMessage:
             'Bảng categories trên Supabase chưa có cột vat_percent. Vui lòng chạy file db_creat/upgrade_schema_12.sql trong Supabase SQL Editor.',
         };
       }
+      const fallbackPayload: Record<string, unknown> = { ...extendedPayload };
+      if (/is_featured/i.test(error.message)) delete fallbackPayload.is_featured;
+      if (/vat_percent/i.test(error.message)) delete fallbackPayload.vat_percent;
+      const retry = await runSave(fallbackPayload);
+      data = retry.data;
+      error = retry.error;
     }
 
     if (error || !data) {
@@ -703,6 +825,7 @@ export async function bulkUpdateAdminCategories(input: {
   categoryIds: string[];
   vatPercent?: number | null;
   isActive?: boolean;
+  isFeatured?: boolean;
 }): Promise<{ updatedCount: number; errorMessage?: string }> {
   const remoteIds = Array.from(
     new Set(input.categoryIds.map((id) => id.trim()).filter((id) => isValidUuid(id))),
@@ -726,6 +849,9 @@ export async function bulkUpdateAdminCategories(input: {
   if (typeof input.isActive === 'boolean') {
     payload.is_active = input.isActive;
   }
+  if (typeof input.isFeatured === 'boolean') {
+    payload.is_featured = input.isFeatured;
+  }
 
   if (Object.keys(payload).length === 0) {
     return { updatedCount: 0, errorMessage: 'Chưa có trường nào được chọn để cập nhật.' };
@@ -737,6 +863,14 @@ export async function bulkUpdateAdminCategories(input: {
       .from(categoriesTable)
       .update(payload)
       .in('id', remoteIds);
+
+    if (error && /is_featured/i.test(error.message)) {
+      return {
+        updatedCount: 0,
+        errorMessage:
+          'Bảng categories trên Supabase chưa có cột is_featured. Vui lòng chạy file db_creat/upgrade_schema_13.sql trong Supabase SQL Editor.',
+      };
+    }
 
     if (error && /vat_percent/i.test(error.message)) {
       return {
@@ -834,6 +968,8 @@ export async function fetchAdminProducts(
             category_slug: matchedCat?.slug ?? rec.category_slug,
             category_vat_percent:
               matchedCat?.vatPercent ?? rec.category_vat_percent ?? null,
+            category_is_featured:
+              matchedCat?.isFeatured ?? rec.category_is_featured ?? false,
           },
           idx,
         );
@@ -873,6 +1009,7 @@ export interface UpsertProductInput {
   imageUrls: string[];
   notes?: string;
   isActive: boolean;
+  isFeatured?: boolean;
   vatPercent?: number | null;
 }
 
@@ -933,6 +1070,7 @@ export async function upsertAdminProduct(
       variants: cleanedVariants,
       purchase_pack_options: cleanedPacks,
       vat_percent: normalizedVat,
+      is_featured: Boolean(input.isFeatured),
     };
 
     const runSave = (payloadToSend: Record<string, unknown>) =>
@@ -951,11 +1089,22 @@ export async function upsertAdminProduct(
 
     let { data, error } = await runSave(extendedPayload);
 
-    // Fallback gracefully if DB hasn't run upgrade_schema_03/12 yet or image_urls/min_stock NOT NULL
+    // Fallback gracefully if DB hasn't run upgrade_schema_03/12/13 yet or image_urls/min_stock NOT NULL
     if (error) {
       const retryPayload = { ...extendedPayload };
       let shouldRetry = false;
 
+      if (/is_featured/i.test(error.message)) {
+        if (!input.isFeatured) {
+          delete retryPayload.is_featured;
+          shouldRetry = true;
+        } else {
+          return {
+            errorMessage:
+              'Bảng products trên Supabase chưa có cột is_featured. Vui lòng chạy file db_creat/upgrade_schema_13.sql trong Supabase SQL Editor.',
+          };
+        }
+      }
       if (/vat_percent/i.test(error.message)) {
         if (normalizedVat === null) {
           delete retryPayload.vat_percent;
@@ -2523,6 +2672,7 @@ export async function bulkUpdateAdminProducts(input: {
   vatPercent?: number | null;
   baseUnit?: string;
   isActive?: boolean;
+  isFeatured?: boolean;
   minStock?: number | null;
   maxStock?: number | null;
 }): Promise<{ updatedCount: number; errorMessage?: string }> {
@@ -2554,6 +2704,9 @@ export async function bulkUpdateAdminProducts(input: {
   if (typeof input.isActive === 'boolean') {
     payload.is_active = input.isActive;
   }
+  if (typeof input.isFeatured === 'boolean') {
+    payload.is_featured = input.isFeatured;
+  }
   if (input.minStock !== undefined) {
     payload.min_stock =
       input.minStock !== null && Number.isFinite(Number(input.minStock))
@@ -2584,6 +2737,14 @@ export async function bulkUpdateAdminProducts(input: {
         .update({ ...payload, min_stock: 0 })
         .in('id', remoteIds);
       error = retry.error;
+    }
+
+    if (error && /is_featured/i.test(error.message)) {
+      return {
+        updatedCount: 0,
+        errorMessage:
+          'Bảng products trên Supabase chưa có cột is_featured. Vui lòng chạy file db_creat/upgrade_schema_13.sql trong Supabase SQL Editor.',
+      };
     }
 
     if (error && /vat_percent/i.test(error.message)) {
@@ -2804,6 +2965,103 @@ export async function bulkDeleteCashVouchersInSupabase(
 
   return { deletedCount };
 }
+
+const VALID_STOCK_MOVEMENT_TYPES: ReadonlySet<StockMovementType> = new Set([
+  'purchase_in',
+  'sale_out',
+  'sale_cancel_in',
+  'order_edit_adjust',
+  'manual_adjust',
+  'initial_stock',
+]);
+
+export function mapStockMovementRow(
+  row: Record<string, unknown>,
+): StockMovementRecord {
+  const rawType = String(row.movement_type ?? 'manual_adjust');
+  const movementType: StockMovementType = VALID_STOCK_MOVEMENT_TYPES.has(
+    rawType as StockMovementType,
+  )
+    ? (rawType as StockMovementType)
+    : 'manual_adjust';
+  const createdAtIso =
+    typeof row.created_at === 'string' ? row.created_at : undefined;
+
+  return {
+    id: String(row.id ?? ''),
+    productId: String(row.product_id ?? ''),
+    sku: String(row.sku ?? ''),
+    productName: String(row.product_name ?? ''),
+    movementType,
+    quantityDelta: Number(row.quantity_delta ?? 0),
+    stockBefore: Number(row.stock_before ?? 0),
+    stockAfter: Number(row.stock_after ?? 0),
+    referenceCode: String(row.reference_code ?? ''),
+    referenceType: String(row.reference_type ?? 'manual'),
+    referenceId:
+      typeof row.reference_id === 'string' && row.reference_id
+        ? row.reference_id
+        : null,
+    note: String(row.note ?? ''),
+    actorEmail: String(row.actor_email ?? ''),
+    createdAt: createdAtIso ? formatDateTimeDisplay(createdAtIso) : '',
+    createdAtIso,
+  };
+}
+
+export async function fetchProductStockMovements(productId: string): Promise<{
+  movements: StockMovementRecord[];
+  errorMessage?: string;
+}> {
+  if (!isValidUuid(productId)) {
+    return {
+      movements: [],
+      errorMessage: 'Sản phẩm chưa được lưu trên Supabase nên chưa có thẻ kho.',
+    };
+  }
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { movements: [], errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data, error } = await supabase
+      .from('stock_movements')
+      .select('*')
+      .eq('product_id', productId)
+      .order('created_at', { ascending: false })
+      .limit(500);
+
+    if (error) {
+      if (
+        /stock_movements|relation|does not exist|schema cache/i.test(
+          error.message,
+        )
+      ) {
+        return {
+          movements: [],
+          errorMessage:
+            'Bảng thẻ kho (stock_movements) chưa được tạo trên Supabase. Vui lòng chạy file db_creat/upgrade_schema_14.sql trong Supabase SQL Editor.',
+        };
+      }
+      return { movements: [], errorMessage: error.message };
+    }
+
+    return {
+      movements: (data ?? []).map((row) =>
+        mapStockMovementRow(row as Record<string, unknown>),
+      ),
+    };
+  } catch (err) {
+    return {
+      movements: [],
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi tải thẻ kho sản phẩm',
+    };
+  }
+}
+
 
 
 

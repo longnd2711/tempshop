@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShoppingBag } from 'lucide-react';
 import { AdminPortal } from './components/AdminPortal';
 import { CartDrawer } from './components/CartDrawer';
@@ -186,9 +186,13 @@ export default function App() {
     undefined,
   );
 
+  const initialShopSettings = useMemo(() => loadCachedShopSettings(), []);
   const [selectedCategory, setSelectedCategory] = useState<CategoryId>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortBy, setSortBy] = useState<SortOption>('newest');
+  const [sortBy, setSortBy] = useState<SortOption>(
+    () => initialShopSettings.defaultCatalogSort ?? 'popular',
+  );
+  const hasUserChangedSortRef = useRef(false);
 
   const [cartItems, setCartItems] = useState<CartItem[]>(loadStoredCart);
   const [lastOrder, setLastOrder] = useState<OrderRecord | null>(loadLastOrder);
@@ -198,8 +202,8 @@ export default function App() {
     product: Product;
     nonce: number;
   } | null>(null);
-  const [shopSettings, setShopSettings] = useState<ShopSettings>(() =>
-    loadCachedShopSettings(),
+  const [shopSettings, setShopSettings] = useState<ShopSettings>(
+    initialShopSettings,
   );
 
   useEffect(() => {
@@ -207,6 +211,9 @@ export default function App() {
     void fetchShopSettingsFromSupabase().then((settings) => {
       if (mounted) {
         setShopSettings(settings);
+        if (!hasUserChangedSortRef.current && settings.defaultCatalogSort) {
+          setSortBy(settings.defaultCatalogSort);
+        }
       }
     });
     return () => {
@@ -623,7 +630,7 @@ export default function App() {
 
   const handleOrderConfirmed = async (
     order: OrderRecord,
-  ): Promise<{ synced: boolean; errorMessage?: string }> => {
+  ): Promise<{ synced: boolean; order?: OrderRecord; errorMessage?: string }> => {
     setLastOrder(order);
     setOrders((prev) => {
       const next = [order, ...prev.filter((o) => o.orderCode !== order.orderCode)];
@@ -640,22 +647,25 @@ export default function App() {
         saveStoredOrders(next);
         return next;
       });
-      if (adminUser && order.phone) {
-        void syncCustomers();
-      }
       if (adminUser) {
+        void syncOrders();
+        void syncCustomers();
         void syncCatalog(false);
         if (canManageInventory(adminUser.role)) {
           void syncAdminInventory();
         }
       }
     }
-    return { synced: result.synced, errorMessage: result.errorMessage };
+    return {
+      synced: result.synced,
+      order: result.order,
+      errorMessage: result.errorMessage,
+    };
   };
 
   const handleUpdateOrder = async (
     order: OrderRecord,
-  ): Promise<{ synced: boolean; errorMessage?: string }> => {
+  ): Promise<{ synced: boolean; order?: OrderRecord; errorMessage?: string }> => {
     setOrders((prev) => {
       const exists = prev.some(
         (o) =>
@@ -682,13 +692,19 @@ export default function App() {
         return next;
       });
       if (adminUser) {
+        void syncOrders();
+        void syncCustomers();
         void syncCatalog(false);
         if (canManageInventory(adminUser.role)) {
           void syncAdminInventory();
         }
       }
     }
-    return { synced: result.synced, errorMessage: result.errorMessage };
+    return {
+      synced: result.synced,
+      order: result.order,
+      errorMessage: result.errorMessage,
+    };
   };
 
   const handleCreateWholesaleOrder = async (
@@ -730,6 +746,7 @@ export default function App() {
         : order.status ?? 'pending';
 
     setOrders((prev) => {
+      const actorEmail = adminUser?.email ?? '';
       const next = prev.map((o) =>
         o.orderCode === order.orderCode
           ? {
@@ -737,6 +754,7 @@ export default function App() {
               isConfirmed: nextConfirmed,
               status: nextStatus,
               confirmedAt: nextConfirmed ? nowIso : null,
+              confirmedByEmail: nextConfirmed ? actorEmail : '',
             }
           : o,
       );
@@ -760,12 +778,14 @@ export default function App() {
     const nowIso = new Date().toISOString();
 
     setOrders((prev) => {
+      const actorEmail = adminUser?.email ?? '';
       const next = prev.map((o) =>
         o.orderCode === order.orderCode
           ? {
               ...o,
               isPaid: nextPaid,
               paidAt: nextPaid ? nowIso : null,
+              paidByEmail: nextPaid ? actorEmail : '',
             }
           : o,
       );
@@ -793,12 +813,14 @@ export default function App() {
         : 'pending';
 
     setOrders((prev) => {
+      const actorEmail = adminUser?.email ?? '';
       const next = prev.map((o) =>
         o.orderCode === order.orderCode
           ? {
               ...o,
               isDelivered: nextDelivered,
               deliveredAt: nextDelivered ? nowIso : null,
+              deliveredByEmail: nextDelivered ? actorEmail : '',
               status: nextStatus,
             }
           : o,
@@ -843,6 +865,7 @@ export default function App() {
 
     const keySet = new Set(targetOrders.map((o) => o.id || o.orderCode));
     const nowIso = new Date().toISOString();
+    const actorEmail = adminUser?.email ?? '';
     setOrders((prev) => {
       const next = prev.map((o) => {
         if (!keySet.has(o.id || o.orderCode)) return o;
@@ -851,6 +874,7 @@ export default function App() {
             ...o,
             isConfirmed: true,
             confirmedAt: o.confirmedAt ?? nowIso,
+            confirmedByEmail: o.confirmedByEmail || actorEmail,
             status: (!o.status || o.status === 'pending'
               ? 'confirmed'
               : o.status) as OrderLifecycleStatus,
@@ -861,6 +885,7 @@ export default function App() {
             ...o,
             isConfirmed: false,
             confirmedAt: null,
+            confirmedByEmail: '',
             status: 'pending' as OrderLifecycleStatus,
           };
         }
@@ -871,6 +896,8 @@ export default function App() {
             isDelivered: true,
             confirmedAt: o.confirmedAt ?? nowIso,
             deliveredAt: o.deliveredAt ?? nowIso,
+            confirmedByEmail: o.confirmedByEmail || actorEmail,
+            deliveredByEmail: o.deliveredByEmail || actorEmail,
             status: 'completed' as OrderLifecycleStatus,
           };
         }
@@ -879,6 +906,7 @@ export default function App() {
             ...o,
             isDelivered: false,
             deliveredAt: null,
+            deliveredByEmail: '',
             status: (o.isConfirmed
               ? 'confirmed'
               : 'pending') as OrderLifecycleStatus,
@@ -890,10 +918,37 @@ export default function App() {
             isPaid: true,
             paidAmount: o.total,
             paidAt: o.paidAt ?? nowIso,
+            paidByEmail: o.paidByEmail || actorEmail,
+          };
+        }
+        if (action === 'pay_cash') {
+          return {
+            ...o,
+            isPaid: true,
+            paymentMethod: 'cash' as PaymentMethod,
+            paidAmount: o.total,
+            paidAt: o.paidAt ?? nowIso,
+            paidByEmail: o.paidByEmail || actorEmail,
+          };
+        }
+        if (action === 'pay_transfer') {
+          return {
+            ...o,
+            isPaid: true,
+            paymentMethod: 'transfer' as PaymentMethod,
+            paidAmount: o.total,
+            paidAt: o.paidAt ?? nowIso,
+            paidByEmail: o.paidByEmail || actorEmail,
           };
         }
         if (action === 'unpay') {
-          return { ...o, isPaid: false, paidAmount: 0, paidAt: null };
+          return {
+            ...o,
+            isPaid: false,
+            paidAmount: 0,
+            paidAt: null,
+            paidByEmail: '',
+          };
         }
         if (action === 'cancel') {
           return { ...o, status: 'cancelled' as OrderLifecycleStatus };
@@ -1105,6 +1160,9 @@ export default function App() {
   }> => {
     const res = await saveShopSettingsToSupabase(nextSettings);
     setShopSettings(res.settings);
+    if (!hasUserChangedSortRef.current && res.settings.defaultCatalogSort) {
+      setSortBy(res.settings.defaultCatalogSort);
+    }
     return res;
   };
 
@@ -1118,7 +1176,8 @@ export default function App() {
   const handleResetFilters = () => {
     setSelectedCategory('all');
     setSearchQuery('');
-    setSortBy('newest');
+    hasUserChangedSortRef.current = false;
+    setSortBy(shopSettings.defaultCatalogSort ?? 'popular');
   };
 
   const handleSelectNavCategory = (category: CategoryId) => {
@@ -1253,7 +1312,10 @@ export default function App() {
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
               sortBy={sortBy}
-              onSortChange={setSortBy}
+              onSortChange={(nextSort) => {
+                hasUserChangedSortRef.current = true;
+                setSortBy(nextSort);
+              }}
               cartItems={cartItems}
               onQuickAdd={handleQuickAdd}
               onUpdateQuantity={handleUpdateQuantity}

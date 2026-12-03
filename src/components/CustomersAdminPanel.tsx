@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   GitMerge,
+  History,
   Plus,
   Receipt,
   RefreshCw,
@@ -48,6 +49,7 @@ interface CustomersAdminPanelProps {
   notice?: string;
   onRefresh: () => Promise<void>;
   onOpenCashVoucher?: (draft: QuickVoucherDraft) => void;
+  onViewCustomerOrderHistory?: (customer: CustomerRecord) => void;
 }
 
 interface CustomerFormState {
@@ -62,7 +64,6 @@ interface CustomerFormState {
   bankAccount: string;
   bankName: string;
   email: string;
-  creditLimit: string;
   notes: string;
 }
 
@@ -77,7 +78,6 @@ const EMPTY_CUSTOMER_FORM: CustomerFormState = {
   bankAccount: '',
   bankName: '',
   email: '',
-  creditLimit: '',
   notes: '',
 };
 
@@ -93,14 +93,10 @@ interface MergeFormState {
   bankAccount: string;
   bankName: string;
   email: string;
-  creditLimit: string;
   notes: string;
   combinedOrdersCount: number;
   combinedTotalSpent: number;
 }
-
-const NO_SPINNER_CLASS =
-  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
 
 export function CustomersAdminPanel({
   customers,
@@ -111,6 +107,7 @@ export function CustomersAdminPanel({
   notice,
   onRefresh,
   onOpenCashVoucher,
+  onViewCustomerOrderHistory,
 }: CustomersAdminPanelProps) {
   const canBulkModify = userRole === 'admin' || userRole === 'manager';
 
@@ -249,12 +246,6 @@ export function CustomersAdminPanel({
       bankAccount: customer.bankAccount ?? '',
       bankName: customer.bankName ?? '',
       email: customer.email ?? '',
-      creditLimit:
-        customer.creditLimit !== null &&
-        customer.creditLimit !== undefined &&
-        Number.isFinite(Number(customer.creditLimit))
-          ? String(customer.creditLimit)
-          : '',
       notes: customer.notes,
     });
     setFormError(null);
@@ -268,11 +259,6 @@ export function CustomersAdminPanel({
       setFormError('Số điện thoại cần bắt đầu bằng 0 và gồm 10–11 chữ số.');
       return;
     }
-
-    const parsedLimit =
-      form.creditLimit.trim() !== ''
-        ? Math.max(0, Math.round(Number(form.creditLimit) || 0))
-        : null;
 
     setFormError(null);
     setIsSaving(true);
@@ -289,7 +275,6 @@ export function CustomersAdminPanel({
         bankAccount: form.bankAccount.trim() || null,
         bankName: form.bankName.trim() || null,
         email: form.email.trim() || null,
-        creditLimit: parsedLimit,
         notes: form.notes,
       });
 
@@ -362,10 +347,6 @@ export function CustomersAdminPanel({
       bankAccount: preview.bankAccount,
       bankName: preview.bankName,
       email: preview.email,
-      creditLimit:
-        preview.creditLimit !== null && preview.creditLimit !== undefined
-          ? String(preview.creditLimit)
-          : '',
       notes: preview.notes,
       combinedOrdersCount: preview.combinedOrdersCount,
       combinedTotalSpent: preview.combinedTotalSpent,
@@ -391,11 +372,6 @@ export function CustomersAdminPanel({
       return;
     }
 
-    const parsedLimit =
-      mergeForm.creditLimit.trim() !== ''
-        ? Math.max(0, Math.round(Number(mergeForm.creditLimit) || 0))
-        : null;
-
     setMergeError(null);
     setIsMerging(true);
     try {
@@ -412,7 +388,6 @@ export function CustomersAdminPanel({
           bankAccount: mergeForm.bankAccount.trim() || null,
           bankName: mergeForm.bankName.trim() || null,
           email: mergeForm.email.trim() || null,
-          creditLimit: parsedLimit,
           notes: mergeForm.notes,
         },
       });
@@ -854,16 +829,9 @@ export function CustomersAdminPanel({
                       </td>
                       <td className="py-3.5 px-4 text-right tabular-nums whitespace-nowrap">
                         {debtAmount > 0 ? (
-                          <div className="space-y-1">
-                            <span className="font-bold text-rose-700">
-                              {formatVnd(debtAmount)}
-                            </span>
-                            {debt?.overCreditLimit && (
-                              <p className="text-[10px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5 inline-block">
-                                Vượt hạn mức
-                              </p>
-                            )}
-                          </div>
+                          <span className="font-bold text-rose-700">
+                            {formatVnd(debtAmount)}
+                          </span>
                         ) : (
                           <span className="text-xs text-slate-400">0đ</span>
                         )}
@@ -969,54 +937,93 @@ export function CustomersAdminPanel({
               onSubmit={(e) => void handleSave(e)}
               className="p-6 space-y-4 overflow-y-auto"
             >
-              {form.id && editingCustomerDebt && (
+              {form.id && (
                 <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-4 text-xs">
                     <div>
                       <span className="text-slate-500 block">Tổng mua</span>
                       <strong className="text-sm text-slate-900 tabular-nums">
-                        {formatVnd(editingCustomerDebt.totalOrderAmount)}
+                        {formatVnd(editingCustomerDebt?.totalOrderAmount ?? 0)}
                       </strong>
                     </div>
                     <div>
                       <span className="text-slate-500 block">Đã thanh toán</span>
                       <strong className="text-sm text-emerald-700 tabular-nums">
-                        {formatVnd(editingCustomerDebt.totalPaidAmount)}
+                        {formatVnd(editingCustomerDebt?.totalPaidAmount ?? 0)}
                       </strong>
                     </div>
                     <div>
                       <span className="text-slate-500 block">Còn nợ</span>
                       <strong
                         className={`text-sm tabular-nums ${
-                          editingCustomerDebt.debtAmount > 0
+                          (editingCustomerDebt?.debtAmount ?? 0) > 0
                             ? 'text-rose-700'
                             : 'text-slate-700'
                         }`}
                       >
-                        {formatVnd(editingCustomerDebt.debtAmount)}
+                        {formatVnd(editingCustomerDebt?.debtAmount ?? 0)}
                       </strong>
                     </div>
                   </div>
-                  {editingCustomerDebt.debtAmount > 0 && onOpenCashVoucher && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsFormOpen(false);
-                        onOpenCashVoucher({
-                          voucherType: 'receipt',
-                          category: 'customer_debt',
-                          customerId: form.id,
-                          counterpartyName: form.fullName || form.phone,
-                          amount: editingCustomerDebt.debtAmount,
-                          note: `Thu nợ khách ${form.fullName || form.phone}`,
-                        });
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
-                    >
-                      <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Lập phiếu thu nợ</span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onViewCustomerOrderHistory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const matched =
+                            customers.find((c) => c.id === form.id) ??
+                            ({
+                              id: form.id!,
+                              phone: form.phone,
+                              fullName: form.fullName,
+                              defaultAddress: form.defaultAddress,
+                              area: form.area || null,
+                              customerGroup: form.customerGroup || 'Khách lẻ',
+                              defaultPriceTierId: form.defaultPriceTierId || null,
+                              taxCode: form.taxCode || null,
+                              bankAccount: form.bankAccount || null,
+                              bankName: form.bankName || null,
+                              email: form.email || null,
+                              notes: form.notes,
+                              totalOrders: 0,
+                              totalSpent: 0,
+                              lastOrderAt: '',
+                            } satisfies CustomerRecord);
+                          setIsFormOpen(false);
+                          onViewCustomerOrderHistory(matched);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Lịch sử mua hàng</span>
+                      </button>
+                    )}
+                    {onOpenCashVoucher && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const currentDebt = editingCustomerDebt?.debtAmount ?? 0;
+                          setIsFormOpen(false);
+                          onOpenCashVoucher({
+                            voucherType: 'receipt',
+                            category:
+                              currentDebt > 0 ? 'customer_debt' : 'sales_income',
+                            customerId: form.id,
+                            counterpartyName: form.fullName || form.phone,
+                            amount: currentDebt > 0 ? currentDebt : undefined,
+                            note:
+                              currentDebt > 0
+                                ? `Thu nợ khách ${form.fullName || form.phone}`
+                                : `Thu tiền khách ${form.fullName || form.phone}`,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
+                      >
+                        <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Lập phiếu thu</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1052,7 +1059,7 @@ export function CustomersAdminPanel({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Nhóm khách hàng
@@ -1115,26 +1122,6 @@ export function CustomersAdminPanel({
                     }
                     placeholder="VD: Green Star, Cổ Nhuế..."
                     className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Hạn mức công nợ (đ)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="50000"
-                    value={form.creditLimit}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        creditLimit: e.target.value,
-                      }))
-                    }
-                    placeholder="Để trống nếu không giới hạn"
-                    className={`w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
                   />
                 </div>
               </div>

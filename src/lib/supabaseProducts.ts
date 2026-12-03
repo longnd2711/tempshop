@@ -119,6 +119,7 @@ export function mapSupabaseRowToCategory(
     isActive: row.is_active !== false,
     vatPercent:
       rawVat !== undefined ? Math.min(100, Math.max(0, Number(rawVat))) : null,
+    isFeatured: Boolean(row.is_featured),
   };
 }
 
@@ -194,6 +195,9 @@ export function mapSupabaseRowToProduct(
     description: descriptionText,
     notes,
     featuredTag: parseOptionalString(row.featured_tag),
+    isFeatured: Boolean(row.is_featured),
+    categoryIsFeatured: Boolean(row.category_is_featured),
+    salesCount90d: parseOptionalNumber(row.sales_count_90d) ?? 0,
     vatPercent: (() => {
       const parsed = parseOptionalNumber(row.vat_percent);
       return parsed !== undefined
