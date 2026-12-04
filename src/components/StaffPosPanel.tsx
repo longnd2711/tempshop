@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CategoryNode,
   CheckoutErrors,
   CustomerRecord,
   ExtraFeeItem,
@@ -36,17 +37,22 @@ import type {
 import { upsertPosCustomerInSupabase } from '../lib/supabaseAdmin';
 import {
   EXTRA_FEE_PRESETS,
+  getOrderPaidAmount,
+  getOrderRemainingDebt,
   normalizeExtraFees,
 } from '../utils/adminLogic';
 import {
   addPosItemToDraft,
   analyzePosQtyInputChange,
   buildOrderRecordFromPosTab,
+  buildPosMainCategoryGroups,
   calculatePosOrderTotals,
   closePosTab,
   createNewPosTab,
+  filterPosProductsByCategoryAndQuery,
   findExactProductByCode,
   formatPosTabDisplayTitle,
+  getIncompletePosOrders,
   getPaymentMethodLabel,
   isCashPaymentMethod,
   loadPosTabsState,
@@ -54,15 +60,16 @@ import {
   rankCustomerMatchesForQuery,
   resolvePosQtyInputCommit,
   savePosTabsState,
-  searchPosProducts,
   setPosItemQuantity,
   splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
+  type PosIncompleteOrderFilter,
 } from '../utils/posLogic';
 import {
   formatVnd,
   getNextDailyOrderSequence,
+  normalizeCategoryKey,
   validateCheckoutForm,
 } from '../utils/shopLogic';
 import {
@@ -74,6 +81,7 @@ import { SafeImage } from './SafeImage';
 
 interface StaffPosPanelProps {
   products: Product[];
+  categories?: CategoryNode[];
   customers: CustomerRecord[];
   orders?: OrderRecord[];
   shopSettings?: ShopSettings;
@@ -97,6 +105,7 @@ interface StaffPosPanelProps {
 
 export function StaffPosPanel({
   products,
+  categories = [],
   customers,
   orders = [],
   shopSettings = DEFAULT_SHOP_SETTINGS,
@@ -120,6 +129,9 @@ export function StaffPosPanel({
 
   const [productQuery, setProductQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [incompleteOrderFilter, setIncompleteOrderFilter] =
+    useState<PosIncompleteOrderFilter>('all');
+  const [incompleteOrderQuery, setIncompleteOrderQuery] = useState('');
   const [pendingProduct, setPendingProduct] = useState<Product | null>(null);
   const [pendingVariant, setPendingVariant] = useState<string>('Tiêu chuẩn');
   const [pendingQtyInput, setPendingQtyInput] = useState<string>('');
@@ -204,28 +216,49 @@ export function StaffPosPanel({
     });
   }, [pendingOrderToLoad]);
 
-  const productCategories = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    for (const p of products) {
-      const cat = (p.categoryLabel || p.category || '').trim();
-      if (cat && !seen.has(cat)) {
-        seen.add(cat);
-        list.push(cat);
-      }
-    }
-    return list.sort((a, b) => a.localeCompare(b, 'vi'));
-  }, [products]);
+  const categoryGroupsState = useMemo(
+    () => buildPosMainCategoryGroups(products, categories, 4),
+    [products, categories],
+  );
 
-  const filteredProducts = useMemo(() => {
-    const base =
-      categoryFilter === 'all'
-        ? products
-        : products.filter(
-            (p) => (p.categoryLabel || p.category || '').trim() === categoryFilter,
-          );
-    return searchPosProducts(base, productQuery);
-  }, [products, categoryFilter, productQuery]);
+  const selectedParentGroup = useMemo(() => {
+    if (categoryFilter === 'all') return null;
+    const normSelected = normalizeCategoryKey(categoryFilter);
+    return (
+      categoryGroupsState.allGroups.find(
+        (group) =>
+          normalizeCategoryKey(group.name) === normSelected ||
+          group.children.some(
+            (child) => normalizeCategoryKey(child.name) === normSelected,
+          ),
+      ) ?? null
+    );
+  }, [categoryFilter, categoryGroupsState.allGroups]);
+
+  const filteredProducts = useMemo(
+    () =>
+      filterPosProductsByCategoryAndQuery(
+        products,
+        categoryFilter,
+        categories,
+        productQuery,
+      ),
+    [products, categoryFilter, categories, productQuery],
+  );
+
+  const totalIncompleteOrderCount = useMemo(
+    () => getIncompletePosOrders(orders).length,
+    [orders],
+  );
+
+  const incompleteOrders = useMemo(
+    () =>
+      getIncompletePosOrders(orders, {
+        filter: incompleteOrderFilter,
+        query: incompleteOrderQuery,
+      }),
+    [orders, incompleteOrderFilter, incompleteOrderQuery],
+  );
 
   const matchingCustomers = useMemo(() => {
     const query = activeTab.customerName.trim() || activeTab.phone.trim();
@@ -910,8 +943,8 @@ export function StaffPosPanel({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left column: Search / Barcode scan + Quick Quantity + Product grid */}
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-            <div className="relative flex-1">
+          <div className="space-y-3">
+            <div className="relative">
               <label htmlFor="pos-product-search" className="sr-only">
                 Tìm theo tên, SKU hoặc quét mã vạch
               </label>
@@ -944,23 +977,145 @@ export function StaffPosPanel({
               )}
             </div>
 
-            <div className="sm:w-48 shrink-0">
-              <label htmlFor="pos-category-filter" className="sr-only">
-                Lọc theo nhóm hàng
-              </label>
-              <select
-                id="pos-category-filter"
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
-              >
-                <option value="all">Tất cả nhóm hàng</option>
-                {productCategories.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
+            {/* Visual 4 Main Groups + Subcategory Filter */}
+            <div
+              aria-label="Bộ lọc nhóm hàng trực quan"
+              className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-lg space-y-2"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('all')}
+                  aria-pressed={categoryFilter === 'all'}
+                  className={`inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                    categoryFilter === 'all'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  <span>Tất cả</span>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      categoryFilter === 'all' ? 'text-slate-300' : 'text-slate-500'
+                    }`}
+                  >
+                    {products.length}
+                  </span>
+                </button>
+
+                {categoryGroupsState.primaryGroups.map((group) => {
+                  const isGroupSelected =
+                    selectedParentGroup !== null &&
+                    normalizeCategoryKey(selectedParentGroup.name) ===
+                      normalizeCategoryKey(group.name);
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(group.name)}
+                      aria-pressed={isGroupSelected}
+                      className={`inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                        isGroupSelected
+                          ? 'bg-blue-700 text-white border-blue-700'
+                          : 'bg-white text-slate-800 border-slate-300 hover:border-blue-300 hover:bg-blue-50/60'
+                      }`}
+                    >
+                      <span>{group.name}</span>
+                      <span
+                        className={`font-mono text-[11px] tabular-nums ${
+                          isGroupSelected ? 'text-blue-100' : 'text-slate-500'
+                        }`}
+                      >
+                        {group.count}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {categoryGroupsState.overflowGroups.length > 0 && (
+                  <div className="shrink-0">
+                    <label htmlFor="pos-category-overflow" className="sr-only">
+                      Nhóm hàng khác
+                    </label>
+                    <select
+                      id="pos-category-overflow"
+                      value={
+                        selectedParentGroup &&
+                        categoryGroupsState.overflowGroups.some(
+                          (g) =>
+                            normalizeCategoryKey(g.name) ===
+                            normalizeCategoryKey(selectedParentGroup.name),
+                        )
+                          ? selectedParentGroup.name
+                          : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setCategoryFilter(e.target.value);
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-700 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+                    >
+                      <option value="">Nhóm khác ({categoryGroupsState.overflowGroups.length})...</option>
+                      {categoryGroupsState.overflowGroups.map((group) => (
+                        <option key={group.id} value={group.name}>
+                          {group.name} ({group.count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {selectedParentGroup && selectedParentGroup.children.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-500 mr-1">
+                    Nhóm con:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCategoryFilter(selectedParentGroup.name)}
+                    aria-pressed={
+                      normalizeCategoryKey(categoryFilter) ===
+                      normalizeCategoryKey(selectedParentGroup.name)
+                    }
+                    className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                      normalizeCategoryKey(categoryFilter) ===
+                      normalizeCategoryKey(selectedParentGroup.name)
+                        ? 'bg-slate-800 text-white border-slate-800'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>Tất cả {selectedParentGroup.name}</span>
+                    <span className="font-mono opacity-80 tabular-nums">
+                      {selectedParentGroup.count}
+                    </span>
+                  </button>
+                  {selectedParentGroup.children.map((child) => {
+                    const isChildActive =
+                      normalizeCategoryKey(categoryFilter) ===
+                      normalizeCategoryKey(child.name);
+                    return (
+                      <button
+                        key={child.id}
+                        type="button"
+                        onClick={() => setCategoryFilter(child.name)}
+                        aria-pressed={isChildActive}
+                        className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                          isChildActive
+                            ? 'bg-blue-700 text-white border-blue-700'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/50'
+                        }`}
+                      >
+                        <span>{child.name}</span>
+                        <span className="font-mono opacity-80 tabular-nums">
+                          {child.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1167,11 +1322,12 @@ export function StaffPosPanel({
           </div>
         </div>
 
-        {/* Right column: Active tab cart, order discount, customer info, payment */}
+        {/* Right column: Active tab draft form + Incomplete orders queue below */}
+        <div className="lg:col-span-5 space-y-5">
         <form
           onSubmit={(e) => void handleSubmitTabOrder(true, e)}
           noValidate
-          className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
+          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
         >
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
             <div>
@@ -1797,8 +1953,9 @@ export function StaffPosPanel({
               />
             </div>
 
-            {/* Quick payment collection & delivery toggles */}
+            {/* Quick confirmation, payment collection & delivery toggles */}
             {(() => {
+              const isConfirmedNow = Boolean(activeTab.isConfirmed);
               const isCashCollected =
                 Boolean(activeTab.isPaid) &&
                 isCashPaymentMethod(activeTab.paymentMethod);
@@ -1810,8 +1967,54 @@ export function StaffPosPanel({
               return (
                 <div className="pt-2 border-t border-slate-200 space-y-2">
                   <span className="block text-xs font-medium text-slate-700">
-                    Tình trạng thanh toán &amp; giao hàng
+                    Tình trạng xử lý đơn (Đủ 3 bước = Hoàn tất)
                   </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={isConfirmedNow}
+                      onClick={() =>
+                        updateActiveTab((tab) => ({
+                          ...tab,
+                          isConfirmed: !isConfirmedNow,
+                        }))
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        isConfirmedNow
+                          ? 'bg-indigo-700 text-white border-indigo-700'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-indigo-50 hover:text-indigo-800 hover:border-indigo-300'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {isConfirmedNow ? 'Đã xác nhận đơn' : 'Chưa xác nhận'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={isDeliveredNow}
+                      onClick={() =>
+                        updateActiveTab((tab) => ({
+                          ...tab,
+                          isDelivered: !isDeliveredNow,
+                        }))
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        isDeliveredNow
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                      }`}
+                    >
+                      <Truck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {isDeliveredNow
+                          ? 'Đã nhận hàng'
+                          : 'Cần giao hàng'}
+                      </span>
+                    </button>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
@@ -1859,29 +2062,6 @@ export function StaffPosPanel({
                       </span>
                     </button>
                   </div>
-
-                  <button
-                    type="button"
-                    aria-pressed={isDeliveredNow}
-                    onClick={() =>
-                      updateActiveTab((tab) => ({
-                        ...tab,
-                        isDelivered: !isDeliveredNow,
-                      }))
-                    }
-                    className={`w-full inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                      isDeliveredNow
-                        ? 'bg-teal-700 text-white border-teal-700'
-                        : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
-                    }`}
-                  >
-                    <Truck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>
-                      {isDeliveredNow
-                        ? 'Đã nhận hàng'
-                        : 'Cần giao hàng (Chưa giao)'}
-                    </span>
-                  </button>
 
                   {activeSourceOrder &&
                     (activeSourceOrder.confirmedByEmail ||
@@ -1940,7 +2120,10 @@ export function StaffPosPanel({
               onClick={() => void handleSubmitTabOrder(false)}
               className="min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
-              {activeTab.sourceOrderCode || activeTab.isPaid || activeTab.isDelivered
+              {activeTab.sourceOrderCode ||
+              activeTab.isConfirmed ||
+              activeTab.isPaid ||
+              activeTab.isDelivered
                 ? 'Lưu theo trạng thái'
                 : 'Lưu đơn (Chờ xử lý)'}
             </button>
@@ -1956,6 +2139,191 @@ export function StaffPosPanel({
             </button>
           </div>
         </form>
+
+        {/* Incomplete orders queue for quick tab switching */}
+        <section
+          aria-label="Danh sách đơn hàng chưa hoàn tất"
+          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+            <div>
+              <h3 className="font-display text-sm sm:text-base font-bold text-slate-900">
+                Đơn hàng chưa hoàn tất
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Chọn đơn để mở nhanh sang tab xử lý xác nhận, giao hàng hoặc thu tiền
+              </p>
+            </div>
+            <span className="font-mono text-xs font-bold text-slate-700 tabular-nums shrink-0">
+              {totalIncompleteOrderCount} đơn
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: 'Tất cả' },
+                { id: 'unconfirmed', label: 'Chờ xác nhận' },
+                { id: 'undelivered', label: 'Chờ giao' },
+                { id: 'unpaid', label: 'Chưa thu tiền' },
+              ] as Array<{ id: PosIncompleteOrderFilter; label: string }>
+            ).map((opt) => {
+              const isSelected = incompleteOrderFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setIncompleteOrderFilter(opt.id)}
+                  aria-pressed={isSelected}
+                  className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                    isSelected
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative">
+            <label htmlFor="pos-incomplete-order-search" className="sr-only">
+              Tìm đơn hàng chưa hoàn tất
+            </label>
+            <Search
+              className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              id="pos-incomplete-order-search"
+              type="search"
+              value={incompleteOrderQuery}
+              onChange={(e) => setIncompleteOrderQuery(e.target.value)}
+              placeholder="Tìm mã đơn, tên khách, SĐT..."
+              className="w-full min-h-[38px] pl-8 pr-8 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
+            />
+            {incompleteOrderQuery && (
+              <button
+                type="button"
+                onClick={() => setIncompleteOrderQuery('')}
+                aria-label="Xóa tìm kiếm đơn chưa hoàn tất"
+                className="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          <div
+            data-testid="pos-incomplete-orders-list"
+            className="border border-slate-200 rounded-lg divide-y divide-slate-200 max-h-[360px] overflow-y-auto"
+          >
+            {incompleteOrders.length === 0 ? (
+              <div className="py-6 px-3 text-center text-xs text-slate-500">
+                {totalIncompleteOrderCount === 0
+                  ? 'Tất cả đơn hàng hiện đã hoàn tất.'
+                  : 'Không có đơn chưa hoàn tất khớp bộ lọc.'}
+              </div>
+            ) : (
+              incompleteOrders.map((order) => {
+                const openedTabIndex = tabs.findIndex(
+                  (t) =>
+                    (t.sourceOrderCode &&
+                      t.sourceOrderCode === order.orderCode) ||
+                    t.orderCode === order.orderCode,
+                );
+                const isAlreadyOpen = openedTabIndex >= 0;
+                const isCurrentlyViewing =
+                  isAlreadyOpen && tabs[openedTabIndex]?.id === activeTab.id;
+                const remainingDebt = getOrderRemainingDebt(order);
+                const paidAmount = getOrderPaidAmount(order);
+
+                const missingSteps: string[] = [];
+                if (!order.isConfirmed) missingSteps.push('Chưa xác nhận');
+                if (!order.isDelivered) missingSteps.push('Chưa giao');
+                if (!order.isPaid) {
+                  missingSteps.push(
+                    paidAmount > 0
+                      ? `Còn nợ ${formatVnd(remainingDebt)}`
+                      : 'Chưa thu tiền',
+                  );
+                }
+
+                return (
+                  <div
+                    key={order.id ?? order.orderCode}
+                    className={`px-3 py-2.5 flex items-center justify-between gap-2.5 transition-colors ${
+                      isCurrentlyViewing ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-slate-900 truncate">
+                          <span className="font-mono font-bold">
+                            {order.orderCode}
+                          </span>
+                          {' · '}
+                          <span>{order.customerName || 'Khách lẻ'}</span>
+                          {order.phone ? ` · ${order.phone}` : ''}
+                        </p>
+                        <span className="font-mono text-xs font-bold text-slate-900 tabular-nums shrink-0">
+                          {formatVnd(order.total)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-600 truncate tabular-nums">
+                        {order.createdAt}
+                        {' · '}
+                        <span className="font-medium text-amber-800">
+                          {missingSteps.join(' · ')}
+                        </span>
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = openOrderInPosTabs(
+                          tabs,
+                          activeTab.id,
+                          order,
+                        );
+                        setTabs(next.tabs);
+                        setActiveTabId(next.activeTabId);
+                        if (order.address.trim()) {
+                          setAddressManuallyEditedByTab((prev) => ({
+                            ...prev,
+                            [next.activeTabId]: true,
+                          }));
+                        }
+                        setPendingProduct(null);
+                        setPendingQtyInput('');
+                        setSubmitMessage({
+                          type: 'success',
+                          text: `Đã chuyển sang xử lý đơn ${order.orderCode}.`,
+                        });
+                      }}
+                      className={`min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        isCurrentlyViewing
+                          ? 'bg-blue-700 text-white border-blue-700'
+                          : isAlreadyOpen
+                            ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                            : 'bg-white text-slate-800 border-slate-300 hover:border-blue-300 hover:bg-blue-50/60'
+                      }`}
+                    >
+                      {isCurrentlyViewing
+                        ? 'Đang mở'
+                        : isAlreadyOpen
+                          ? `Tab ${openedTabIndex + 1}`
+                          : 'Mở xử lý'}
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+        </div>
       </div>
     </div>
   );

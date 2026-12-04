@@ -10,6 +10,7 @@ import type {
   WholesaleOrderItemDraft,
 } from '../types/shop';
 import { normalizeExtraFees, sumExtraFees } from './adminLogic';
+import { deriveOrderLifecycleStatus } from './posLogic';
 
 export const WHOLESALE_TABS_STORAGE_KEY = 'vpp_huong_long_wholesale_tabs_v1';
 
@@ -394,7 +395,12 @@ export function buildOrderRecordFromWholesaleTab(
     extraFeeTotal: totals.extraFeeTotal,
     paidAmount: safePaid,
     total: totals.total,
-    status: options.markCompleted ? 'completed' : 'confirmed',
+    status: deriveOrderLifecycleStatus({
+      isConfirmed: true,
+      isDelivered: options.markCompleted,
+      isPaid,
+      currentStatus: 'confirmed',
+    }),
     isConfirmed: true,
     isDelivered: options.markCompleted,
     isPaid,

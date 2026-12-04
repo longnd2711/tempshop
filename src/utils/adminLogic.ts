@@ -1,6 +1,7 @@
 import type {
   AdminTab,
   CashVoucherCategory,
+  CashVoucherPaymentMethod,
   CashVoucherRecord,
   CashVoucherType,
   CashbookSummary,
@@ -2249,4 +2250,37 @@ export function buildBulkCategoryUpdatePayload(
 
   return result;
 }
+
+export function normalizePurchasePaymentMethod(
+  raw: CashVoucherPaymentMethod | string | null | undefined,
+): 'cash' | 'transfer' {
+  return String(raw ?? '').trim().toLowerCase() === 'transfer'
+    ? 'transfer'
+    : 'cash';
+}
+
+export function normalizeOrderVoucherPaymentMethod(
+  raw: string | null | undefined,
+): 'cash' | 'transfer' {
+  const val = String(raw ?? '').trim().toLowerCase();
+  return val === 'cash' || val === 'cod' ? 'cash' : 'transfer';
+}
+
+export function computeOrderAutoVoucherAmount(input: {
+  status?: string | null;
+  isPaid?: boolean;
+  totalAmount?: number;
+  paidAmount?: number;
+  manualPaidTotal?: number;
+}): number {
+  if (input.status === 'cancelled') {
+    return 0;
+  }
+  const total = Math.max(0, Number(input.totalAmount) || 0);
+  const paid = Math.max(0, Number(input.paidAmount) || 0);
+  const manualPaid = Math.max(0, Number(input.manualPaidTotal) || 0);
+  const targetPaid = input.isPaid ? Math.max(total, paid) : paid;
+  return Math.max(0, Math.round((targetPaid - manualPaid) * 100) / 100);
+}
+
 

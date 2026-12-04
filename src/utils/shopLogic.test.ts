@@ -84,6 +84,7 @@ import {
   canViewAllRevenuePeriods,
   canViewRevenueChart,
   clampOrderFromDateForRole,
+  computeOrderAutoVoucherAmount,
   computePurchaseLineTotal,
   filterCustomersForBulk,
   filterOrdersForBulk,
@@ -104,7 +105,9 @@ import {
   getYesterdayEveningPreset,
   matchesProductStockFilter,
   normalizeExtraFees,
+  normalizeOrderVoucherPaymentMethod,
   normalizePurchasePackOptions,
+  normalizePurchasePaymentMethod,
   parseAdminRouteFromHash,
   parseImageUrlsInput,
   parseNullableStockBound,
@@ -153,13 +156,18 @@ import {
   addPosItemToDraft,
   analyzePosQtyInputChange,
   buildOrderRecordFromPosTab,
+  buildPosMainCategoryGroups,
   calculatePosOrderTotals,
   closePosTab,
   createNewPosTab,
+  deriveOrderLifecycleStatus,
+  filterPosProductsByCategoryAndQuery,
   findExactProductByCode,
   formatPosTabDisplayTitle,
+  getIncompletePosOrders,
   getPaymentMethodLabel,
   isCashPaymentMethod,
+  isOrderCompleted,
   isPosTabBlank,
   loadPosTabsState,
   mergeCustomerAddresses,
@@ -3263,6 +3271,8 @@ test('wholesaleLogic resolves tier prices, pack prices, totals, tab persistence,
   assert.equal(builtOrder.total, 160000);
   assert.equal(builtOrder.paidAmount, 100000);
   assert.equal(builtOrder.isPaid, false);
+  assert.equal(builtOrder.isDelivered, true);
+  assert.equal(builtOrder.status, 'confirmed');
   assert.equal(builtOrder.items[0].conversionFactor, 10);
   assert.equal(builtOrder.items[0].unitPrice, 70200); // 78,000 - 7,800
 
@@ -4677,4 +4687,281 @@ test('1A/2A/3B/4A: payment method normalization, paid_cash/paid_transfer filters
   assert.equal(unknownFallback.stockBefore, 34);
   assert.equal(unknownFallback.stockAfter, 32);
 });
+
+test('deriveOrderLifecycleStatus, POS 4-group category filters, and getIncompletePosOrders behave accurately', () => {
+  // 1. Strict 3-condition order completion rule
+  assert.equal(
+    deriveOrderLifecycleStatus({
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: true,
+      currentStatus: 'confirmed',
+    }),
+    'completed',
+  );
+  assert.equal(
+    deriveOrderLifecycleStatus({
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: false,
+      currentStatus: 'completed',
+    }),
+    'confirmed',
+  );
+  assert.equal(
+    deriveOrderLifecycleStatus({
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: true,
+      currentStatus: 'completed',
+    }),
+    'confirmed',
+  );
+  assert.equal(
+    deriveOrderLifecycleStatus({
+      isConfirmed: false,
+      isDelivered: true,
+      isPaid: true,
+      currentStatus: 'completed',
+    }),
+    'pending',
+  );
+  assert.equal(
+    deriveOrderLifecycleStatus({
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: true,
+      currentStatus: 'cancelled',
+    }),
+    'cancelled',
+  );
+
+  // buildOrderRecordFromPosTab only emits completed when confirmed + delivered + paid
+  const draftTab = createNewPosTab(1);
+  draftTab.customerName = 'Anh Tuấn';
+  draftTab.items = [
+    {
+      productId: 'p1',
+      sku: 'VPP-01',
+      name: 'Bút bi xanh',
+      categoryLabel: 'Bút viết',
+      unit: 'Cây',
+      variant: 'Tiêu chuẩn',
+      unitPrice: 5000,
+      quantity: 4,
+      image: '',
+    },
+  ];
+  const deliveredUnpaid = buildOrderRecordFromPosTab(
+    { ...draftTab, isConfirmed: true, isDelivered: true, isPaid: false },
+    { markConfirmedAndPaid: false },
+  );
+  assert.equal(deliveredUnpaid.status, 'confirmed');
+  assert.equal(isOrderCompleted(deliveredUnpaid), false);
+
+  const allThreeDone = buildOrderRecordFromPosTab(draftTab, {
+    markConfirmedAndPaid: true,
+  });
+  assert.equal(allThreeDone.status, 'completed');
+  assert.equal(isOrderCompleted(allThreeDone), true);
+
+  // 2. POS 4 main category groups & hierarchical subcategory filter
+  const categoryTree: CategoryNode[] = [
+    { id: 'c1', name: 'Bút viết', slug: 'but-viet', parentId: null, sortOrder: 1, isActive: true },
+    { id: 'c1a', name: 'Bút bi', slug: 'but-bi', parentId: 'c1', sortOrder: 1, isActive: true },
+    { id: 'c1b', name: 'Bút chì', slug: 'but-chi', parentId: 'c1', sortOrder: 2, isActive: true },
+    { id: 'c2', name: 'Giấy & Vở', slug: 'giay-vo', parentId: null, sortOrder: 2, isActive: true },
+    { id: 'c3', name: 'File hồ sơ', slug: 'file-ho-so', parentId: null, sortOrder: 3, isActive: true },
+    { id: 'c4', name: 'Dụng cụ văn phòng', slug: 'dung-cu-vp', parentId: null, sortOrder: 4, isActive: true },
+    { id: 'c5', name: 'Quà tặng', slug: 'qua-tang', parentId: null, sortOrder: 5, isActive: true },
+  ];
+  const catProducts: Product[] = [
+    { ...sampleProducts[0], id: 'p-bi', categoryId: 'c1a', category: 'Bút bi', categoryLabel: 'Bút bi', name: 'Bút bi TL-027' },
+    { ...sampleProducts[1], id: 'p-chi', categoryId: 'c1b', category: 'Bút chì', categoryLabel: 'Bút chì', name: 'Bút chì 2B' },
+    { ...sampleProducts[2], id: 'p-giay', categoryId: 'c2', category: 'Giấy & Vở', categoryLabel: 'Giấy & Vở', name: 'Giấy A4 Double A' },
+  ];
+  const groupsState = buildPosMainCategoryGroups(catProducts, categoryTree, 4);
+  assert.deepEqual(
+    groupsState.primaryGroups.map((g) => g.name),
+    ['Bút viết', 'Giấy & Vở', 'File hồ sơ', 'Dụng cụ văn phòng'],
+  );
+  assert.deepEqual(
+    groupsState.primaryGroups[0].children.map((c) => c.name),
+    ['Bút bi', 'Bút chì'],
+  );
+  assert.equal(groupsState.overflowGroups.length, 1);
+  assert.equal(groupsState.overflowGroups[0].name, 'Quà tặng');
+
+  const parentFiltered = filterPosProductsByCategoryAndQuery(
+    catProducts,
+    'Bút viết',
+    categoryTree,
+    '',
+  );
+  assert.deepEqual(
+    parentFiltered.map((p) => p.id).sort(),
+    ['p-bi', 'p-chi'],
+  );
+  const childFiltered = filterPosProductsByCategoryAndQuery(
+    catProducts,
+    'Bút chì',
+    categoryTree,
+    '2b',
+  );
+  assert.deepEqual(
+    childFiltered.map((p) => p.id),
+    ['p-chi'],
+  );
+
+  // 3. Incomplete orders queue filtering & newest-first sorting
+  const queueOrders: OrderRecord[] = [
+    {
+      ...allThreeDone,
+      id: 'o-done',
+      orderCode: 'DH-DONE',
+      createdAtIso: '2026-12-03T10:00:00Z',
+    },
+    {
+      ...allThreeDone,
+      id: 'o-cancel',
+      orderCode: 'DH-CANCEL',
+      status: 'cancelled',
+      isPaid: false,
+      createdAtIso: '2026-12-03T11:00:00Z',
+    },
+    {
+      ...deliveredUnpaid,
+      id: 'o-unpaid',
+      orderCode: 'DH-DEBT',
+      customerName: 'Chị Hương',
+      phone: '0911222333',
+      createdAtIso: '2026-12-03T08:00:00Z',
+    },
+    {
+      ...deliveredUnpaid,
+      id: 'o-pending',
+      orderCode: 'DH-NEW',
+      customerName: 'Anh Minh',
+      phone: '0988111222',
+      isConfirmed: false,
+      isDelivered: false,
+      isPaid: false,
+      status: 'pending',
+      createdAtIso: '2026-12-03T09:30:00Z',
+    },
+  ];
+
+  const allIncomplete = getIncompletePosOrders(queueOrders);
+  assert.deepEqual(
+    allIncomplete.map((o) => o.orderCode),
+    ['DH-NEW', 'DH-DEBT'],
+  );
+  assert.deepEqual(
+    getIncompletePosOrders(queueOrders, { filter: 'unconfirmed' }).map((o) => o.orderCode),
+    ['DH-NEW'],
+  );
+  assert.deepEqual(
+    getIncompletePosOrders(queueOrders, { filter: 'undelivered' }).map((o) => o.orderCode),
+    ['DH-NEW'],
+  );
+  assert.deepEqual(
+    getIncompletePosOrders(queueOrders, { filter: 'unpaid', query: 'huong' }).map(
+      (o) => o.orderCode,
+    ),
+    ['DH-DEBT'],
+  );
+});
+
+test('auto order voucher delta & purchase payment method normalization stay idempotent and accurate', () => {
+  // Unpaid order -> 0 auto voucher
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'confirmed',
+      isPaid: false,
+      totalAmount: 450000,
+      paidAmount: 0,
+      manualPaidTotal: 0,
+    }),
+    0,
+  );
+
+  // Full paid order with no manual vouchers -> full auto receipt voucher
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'completed',
+      isPaid: true,
+      totalAmount: 450000,
+      paidAmount: 450000,
+      manualPaidTotal: 0,
+    }),
+    450000,
+  );
+
+  // Already covered by manual customer_debt voucher -> 0 duplicate auto voucher
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'completed',
+      isPaid: true,
+      totalAmount: 450000,
+      paidAmount: 450000,
+      manualPaidTotal: 450000,
+    }),
+    0,
+  );
+
+  // Manual partial payment 150k followed by POS completing remainder -> auto voucher covers only remaining 300k
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'completed',
+      isPaid: true,
+      totalAmount: 450000,
+      paidAmount: 450000,
+      manualPaidTotal: 150000,
+    }),
+    300000,
+  );
+
+  // Cancelled order -> auto voucher must be 0 (revoked)
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'cancelled',
+      isPaid: true,
+      totalAmount: 450000,
+      paidAmount: 450000,
+      manualPaidTotal: 0,
+    }),
+    0,
+  );
+
+  assert.equal(normalizePurchasePaymentMethod('transfer'), 'transfer');
+  assert.equal(normalizePurchasePaymentMethod('TRANSFER'), 'transfer');
+  assert.equal(normalizePurchasePaymentMethod('cash'), 'cash');
+  assert.equal(normalizePurchasePaymentMethod(''), 'cash');
+
+  assert.equal(normalizeOrderVoucherPaymentMethod('cash'), 'cash');
+  assert.equal(normalizeOrderVoucherPaymentMethod('cod'), 'cash');
+  assert.equal(normalizeOrderVoucherPaymentMethod('transfer'), 'transfer');
+  assert.equal(normalizeOrderVoucherPaymentMethod(''), 'transfer');
+
+  const mappedAutoVoucher = mapSupabaseCashVoucherRow({
+    id: 'v-1',
+    voucher_code: 'PT-AUTO-DH01',
+    voucher_type: 'receipt',
+    category: 'sales_income',
+    amount: 250000,
+    payment_method: 'transfer',
+    order_id: 'ord-1',
+    related_code: 'DH01',
+    counterparty_name: 'Anh Tuấn',
+    note: 'Thu tiền bán hàng đơn DH01',
+    voucher_date: '2026-12-03T10:00:00Z',
+    created_by_email: 'staff@shop.vn',
+    is_auto_generated: true,
+  });
+  assert.equal(mappedAutoVoucher.isAutoGenerated, true);
+  assert.equal(mappedAutoVoucher.voucherCode, 'PT-AUTO-DH01');
+  assert.equal(mappedAutoVoucher.paymentMethod, 'transfer');
+});
+
+
 

@@ -1,19 +1,65 @@
 import type {
   CartItem,
+  CategoryNode,
   CustomerRecord,
   ExtraFeeItem,
+  OrderLifecycleStatus,
   OrderRecord,
   PaymentMethod,
   PosDraftTab,
   Product,
 } from '../types/shop';
 import {
+  buildCategoryDescendantSet,
+  buildCategorySidebarTree,
+  extractCategories,
   generateOrderCode,
+  normalizeCategoryKey,
   normalizeVietnameseText,
   searchAndRankProducts,
   sortProductsByNewest,
+  type CategorySidebarGroup,
 } from './shopLogic';
-import { normalizeExtraFees, sumExtraFees } from './adminLogic';
+import {
+  normalizeExtraFees,
+  parseOrderTimestamp,
+  sumExtraFees,
+} from './adminLogic';
+
+export function isOrderCompleted(
+  order: Pick<OrderRecord, 'status' | 'isConfirmed' | 'isDelivered' | 'isPaid'>,
+): boolean {
+  return (
+    order.status !== 'cancelled' &&
+    Boolean(order.isConfirmed) &&
+    Boolean(order.isDelivered) &&
+    Boolean(order.isPaid)
+  );
+}
+
+export function deriveOrderLifecycleStatus(input: {
+  isConfirmed?: boolean;
+  isDelivered?: boolean;
+  isPaid?: boolean;
+  currentStatus?: OrderLifecycleStatus | null;
+}): OrderLifecycleStatus {
+  if (input.currentStatus === 'cancelled') {
+    return 'cancelled';
+  }
+  const confirmed = Boolean(input.isConfirmed);
+  const delivered = Boolean(input.isDelivered);
+  const paid = Boolean(input.isPaid);
+  if (confirmed && delivered && paid) {
+    return 'completed';
+  }
+  if (input.currentStatus === 'shipping' && confirmed) {
+    return 'shipping';
+  }
+  if (confirmed) {
+    return 'confirmed';
+  }
+  return 'pending';
+}
 
 export function normalizePaymentMethod(raw: unknown): PaymentMethod {
   const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -449,6 +495,114 @@ export function searchPosProducts(
   });
 }
 
+export function buildPosMainCategoryGroups(
+  products: Product[],
+  categoryTree: CategoryNode[] = [],
+  maxMainGroups: number = 4,
+): {
+  primaryGroups: CategorySidebarGroup[];
+  overflowGroups: CategorySidebarGroup[];
+  allGroups: CategorySidebarGroup[];
+} {
+  const flatCategories = extractCategories(products);
+  const groups = buildCategorySidebarTree(products, flatCategories, categoryTree);
+  const hasStructuredTree = categoryTree.some(
+    (node) => node.isActive && !node.parentId,
+  );
+  const orderedGroups = hasStructuredTree
+    ? groups
+    : [...groups].sort(
+        (a, b) => b.count - a.count || a.name.localeCompare(b.name, 'vi'),
+      );
+
+  const safeLimit = Math.max(1, Math.floor(maxMainGroups));
+  return {
+    primaryGroups: orderedGroups.slice(0, safeLimit),
+    overflowGroups: orderedGroups.slice(safeLimit),
+    allGroups: orderedGroups,
+  };
+}
+
+export function filterPosProductsByCategoryAndQuery(
+  products: Product[],
+  selectedCategory: string,
+  categoryTree: CategoryNode[] = [],
+  rawQuery: string = '',
+): Product[] {
+  const cleanCategory = (selectedCategory || 'all').trim();
+  const normSelected = normalizeCategoryKey(cleanCategory);
+
+  let base = products;
+  if (cleanCategory && cleanCategory !== 'all' && normSelected !== 'all') {
+    const descendants =
+      categoryTree.length > 0
+        ? buildCategoryDescendantSet(categoryTree, cleanCategory)
+        : null;
+    base = products.filter((product) => {
+      const prodCat = (product.category || product.categoryLabel || '').trim();
+      const normProdCat = normalizeCategoryKey(prodCat);
+      const matchesTree =
+        descendants !== null &&
+        ((product.categoryId && descendants.ids.has(product.categoryId)) ||
+          descendants.keys.has(normProdCat));
+      const matchesDirect =
+        normProdCat === normSelected ||
+        normSelected === normalizeCategoryKey(product.categoryLabel || '');
+      return matchesTree || matchesDirect;
+    });
+  }
+
+  return searchPosProducts(base, rawQuery);
+}
+
+export type PosIncompleteOrderFilter =
+  | 'all'
+  | 'unconfirmed'
+  | 'undelivered'
+  | 'unpaid';
+
+export function getIncompletePosOrders(
+  orders: OrderRecord[],
+  options: {
+    filter?: PosIncompleteOrderFilter;
+    query?: string;
+  } = {},
+): OrderRecord[] {
+  const filter = options.filter ?? 'all';
+  const normQuery = normalizeVietnameseText(options.query ?? '');
+
+  const filtered = orders.filter((order) => {
+    if (order.status === 'cancelled' || isOrderCompleted(order)) {
+      return false;
+    }
+    if (filter === 'unconfirmed' && order.isConfirmed) return false;
+    if (filter === 'undelivered' && order.isDelivered) return false;
+    if (filter === 'unpaid' && order.isPaid) return false;
+
+    if (normQuery) {
+      const haystacks = [
+        order.orderCode,
+        order.customerName,
+        order.phone,
+        order.address,
+        order.note,
+      ]
+        .map((v) => normalizeVietnameseText(v ?? ''))
+        .join(' ');
+      if (!haystacks.includes(normQuery)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  return filtered.sort((a, b) => {
+    const timeA = parseOrderTimestamp(a) ?? 0;
+    const timeB = parseOrderTimestamp(b) ?? 0;
+    return timeB - timeA;
+  });
+}
+
 export function resolvePosQtyInputCommit(rawValue: string): {
   valid: boolean;
   quantity: number;
@@ -528,17 +682,12 @@ export function buildOrderRecordFromPosTab(
   const isPaid = options.markConfirmedAndPaid
     ? true
     : Boolean(tab.isPaid);
-  const status: OrderRecord['status'] = options.markConfirmedAndPaid
-    ? 'completed'
-    : options.markConfirmedUnpaid
-      ? isDelivered
-        ? 'completed'
-        : 'confirmed'
-      : isDelivered
-        ? 'completed'
-        : isConfirmed
-          ? 'confirmed'
-          : 'pending';
+  const status = deriveOrderLifecycleStatus({
+    isConfirmed,
+    isDelivered,
+    isPaid,
+    currentStatus: options.markConfirmedAndPaid ? 'completed' : 'confirmed',
+  });
 
   return {
     id: tab.sourceOrderId ?? undefined,

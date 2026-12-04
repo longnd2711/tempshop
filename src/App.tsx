@@ -74,6 +74,7 @@ import {
   canManageUsers,
   parseAdminRouteFromHash,
 } from './utils/adminLogic';
+import { deriveOrderLifecycleStatus } from './utils/posLogic';
 import {
   calculateCartSummary,
   clampCartQuantity,
@@ -650,6 +651,7 @@ export default function App() {
       if (adminUser) {
         void syncOrders();
         void syncCustomers();
+        void syncCashVouchers();
         void syncCatalog(false);
         if (canManageInventory(adminUser.role)) {
           void syncAdminInventory();
@@ -694,6 +696,7 @@ export default function App() {
       if (adminUser) {
         void syncOrders();
         void syncCustomers();
+        void syncCashVouchers();
         void syncCatalog(false);
         if (canManageInventory(adminUser.role)) {
           void syncAdminInventory();
@@ -727,6 +730,7 @@ export default function App() {
     if (adminUser) {
       void syncCatalog(false);
       void syncCustomers();
+      void syncCashVouchers();
       if (canManageInventory(adminUser.role)) {
         void syncAdminInventory();
       }
@@ -737,13 +741,12 @@ export default function App() {
   const handleToggleConfirm = async (order: OrderRecord) => {
     const nextConfirmed = !order.isConfirmed;
     const nowIso = new Date().toISOString();
-    const nextStatus: OrderLifecycleStatus = nextConfirmed
-      ? order.status === 'pending' || !order.status
-        ? 'confirmed'
-        : order.status
-      : order.status === 'confirmed'
-        ? 'pending'
-        : order.status ?? 'pending';
+    const nextStatus = deriveOrderLifecycleStatus({
+      isConfirmed: nextConfirmed,
+      isDelivered: order.isDelivered,
+      isPaid: order.isPaid,
+      currentStatus: order.status,
+    });
 
     setOrders((prev) => {
       const actorEmail = adminUser?.email ?? '';
@@ -776,6 +779,12 @@ export default function App() {
   const handleTogglePaid = async (order: OrderRecord) => {
     const nextPaid = !order.isPaid;
     const nowIso = new Date().toISOString();
+    const nextStatus = deriveOrderLifecycleStatus({
+      isConfirmed: order.isConfirmed,
+      isDelivered: order.isDelivered,
+      isPaid: nextPaid,
+      currentStatus: order.status,
+    });
 
     setOrders((prev) => {
       const actorEmail = adminUser?.email ?? '';
@@ -784,8 +793,10 @@ export default function App() {
           ? {
               ...o,
               isPaid: nextPaid,
+              paidAmount: nextPaid ? o.total : 0,
               paidAt: nextPaid ? nowIso : null,
               paidByEmail: nextPaid ? actorEmail : '',
+              status: nextStatus,
             }
           : o,
       );
@@ -795,22 +806,26 @@ export default function App() {
 
     const res = await updateOrderStatusInSupabase(order, {
       isPaid: nextPaid,
+      status: nextStatus,
     });
     if (res.errorMessage) {
       setOrdersNotice(
         `Đã cập nhật trên máy nhưng chưa lưu lên Supabase (${res.errorMessage}).`,
       );
+    } else if (adminUser) {
+      void syncCashVouchers();
     }
   };
 
   const handleToggleDelivered = async (order: OrderRecord) => {
     const nextDelivered = !order.isDelivered;
     const nowIso = new Date().toISOString();
-    const nextStatus: OrderLifecycleStatus = nextDelivered
-      ? 'completed'
-      : order.isConfirmed
-        ? 'confirmed'
-        : 'pending';
+    const nextStatus = deriveOrderLifecycleStatus({
+      isConfirmed: order.isConfirmed,
+      isDelivered: nextDelivered,
+      isPaid: order.isPaid,
+      currentStatus: order.status,
+    });
 
     setOrders((prev) => {
       const actorEmail = adminUser?.email ?? '';
@@ -875,9 +890,12 @@ export default function App() {
             isConfirmed: true,
             confirmedAt: o.confirmedAt ?? nowIso,
             confirmedByEmail: o.confirmedByEmail || actorEmail,
-            status: (!o.status || o.status === 'pending'
-              ? 'confirmed'
-              : o.status) as OrderLifecycleStatus,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: true,
+              isDelivered: o.isDelivered,
+              isPaid: o.isPaid,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'unconfirm') {
@@ -886,7 +904,12 @@ export default function App() {
             isConfirmed: false,
             confirmedAt: null,
             confirmedByEmail: '',
-            status: 'pending' as OrderLifecycleStatus,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: false,
+              isDelivered: o.isDelivered,
+              isPaid: o.isPaid,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'deliver') {
@@ -898,7 +921,12 @@ export default function App() {
             deliveredAt: o.deliveredAt ?? nowIso,
             confirmedByEmail: o.confirmedByEmail || actorEmail,
             deliveredByEmail: o.deliveredByEmail || actorEmail,
-            status: 'completed' as OrderLifecycleStatus,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: true,
+              isDelivered: true,
+              isPaid: o.isPaid,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'undeliver') {
@@ -907,9 +935,12 @@ export default function App() {
             isDelivered: false,
             deliveredAt: null,
             deliveredByEmail: '',
-            status: (o.isConfirmed
-              ? 'confirmed'
-              : 'pending') as OrderLifecycleStatus,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: o.isConfirmed,
+              isDelivered: false,
+              isPaid: o.isPaid,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'pay') {
@@ -919,6 +950,12 @@ export default function App() {
             paidAmount: o.total,
             paidAt: o.paidAt ?? nowIso,
             paidByEmail: o.paidByEmail || actorEmail,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: o.isConfirmed,
+              isDelivered: o.isDelivered,
+              isPaid: true,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'pay_cash') {
@@ -929,6 +966,12 @@ export default function App() {
             paidAmount: o.total,
             paidAt: o.paidAt ?? nowIso,
             paidByEmail: o.paidByEmail || actorEmail,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: o.isConfirmed,
+              isDelivered: o.isDelivered,
+              isPaid: true,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'pay_transfer') {
@@ -939,6 +982,12 @@ export default function App() {
             paidAmount: o.total,
             paidAt: o.paidAt ?? nowIso,
             paidByEmail: o.paidByEmail || actorEmail,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: o.isConfirmed,
+              isDelivered: o.isDelivered,
+              isPaid: true,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'unpay') {
@@ -948,6 +997,12 @@ export default function App() {
             paidAmount: 0,
             paidAt: null,
             paidByEmail: '',
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: o.isConfirmed,
+              isDelivered: o.isDelivered,
+              isPaid: false,
+              currentStatus: o.status,
+            }),
           };
         }
         if (action === 'cancel') {
@@ -956,11 +1011,12 @@ export default function App() {
         if (action === 'reopen') {
           return {
             ...o,
-            status: (o.isDelivered
-              ? 'completed'
-              : o.isConfirmed
-                ? 'confirmed'
-                : 'pending') as OrderLifecycleStatus,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: o.isConfirmed,
+              isDelivered: o.isDelivered,
+              isPaid: o.isPaid,
+              currentStatus: 'pending',
+            }),
           };
         }
         return {

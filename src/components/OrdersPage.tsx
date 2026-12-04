@@ -460,6 +460,7 @@ export function OrdersPage({
       {viewMode === 'pos' ? (
         <StaffPosPanel
           products={products}
+          categories={categories}
           customers={customers}
           orders={orders}
           shopSettings={shopSettings}

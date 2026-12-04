@@ -199,6 +199,7 @@ export function PurchasesAdminPanel({
   const [paidAmountInput, setPaidAmountInput] = useState('0');
   const [isPaidManual, setIsPaidManual] = useState(false);
   const [autoCreatePaymentVoucher, setAutoCreatePaymentVoucher] = useState(true);
+  const [purchasePaymentMethod, setPurchasePaymentMethod] = useState<'cash' | 'transfer'>('cash');
 
   const [itemMode, setItemMode] = useState<LineItemMode>('existing');
   const [productFilterText, setProductFilterText] = useState('');
@@ -917,6 +918,7 @@ export function PurchasesAdminPanel({
     setCustomFeeAmount('');
     setIsPaidManual(false);
     setAutoCreatePaymentVoucher(true);
+    setPurchasePaymentMethod('cash');
     setFormError(null);
     setItemMode('existing');
     setProductFilterText('');
@@ -1100,6 +1102,8 @@ export function PurchasesAdminPanel({
         items: draftItems,
         extraFees: normalizedFees,
         paidAmount: resolvedPaidAmount,
+        autoCreateVoucher: autoCreatePaymentVoucher,
+        paymentMethod: purchasePaymentMethod,
       });
 
       if (!res.ok) {
@@ -1109,28 +1113,35 @@ export function PurchasesAdminPanel({
 
       let voucherFeedbackSuffix = '';
       if (autoCreatePaymentVoucher && resolvedPaidAmount > 0) {
-        const autoVoucherCode = generateVoucherCode(
-          'payment',
-          new Date(),
-          cashVouchers.map((v) => v.voucherCode),
-        );
-        const voucherRes = await createCashVoucherInSupabase({
-          voucherCode: autoVoucherCode,
-          voucherType: 'payment',
-          category: 'purchase_expense',
-          amount: resolvedPaidAmount,
-          paymentMethod: 'cash',
-          supplierId: resolvedSupplierId,
-          purchaseOrderId: res.poId ?? null,
-          relatedCode: poCode.trim(),
-          counterpartyName: resolvedSupplierName || 'Nhà cung cấp',
-          note: `Thanh toán khi nhập phiếu ${poCode.trim()}`,
-        });
-        if (!voucherRes.errorMessage && voucherRes.voucherCode) {
-          voucherFeedbackSuffix = ` và lập phiếu chi ${voucherRes.voucherCode} (${formatVnd(resolvedPaidAmount)})`;
+        if (res.createdVoucherInRpc) {
+          if (res.voucherCode) {
+            voucherFeedbackSuffix = ` và lập phiếu chi ${res.voucherCode} (${formatVnd(resolvedPaidAmount)})`;
+          }
           await onRefreshCashbook?.();
-        } else if (voucherRes.errorMessage) {
-          voucherFeedbackSuffix = ` (lưu ý chưa tự lập được phiếu chi: ${voucherRes.errorMessage})`;
+        } else {
+          const autoVoucherCode = generateVoucherCode(
+            'payment',
+            new Date(),
+            cashVouchers.map((v) => v.voucherCode),
+          );
+          const voucherRes = await createCashVoucherInSupabase({
+            voucherCode: autoVoucherCode,
+            voucherType: 'payment',
+            category: 'purchase_expense',
+            amount: resolvedPaidAmount,
+            paymentMethod: purchasePaymentMethod,
+            supplierId: resolvedSupplierId,
+            purchaseOrderId: res.poId ?? null,
+            relatedCode: poCode.trim(),
+            counterpartyName: resolvedSupplierName || 'Nhà cung cấp',
+            note: `Thanh toán khi nhập phiếu ${poCode.trim()}`,
+          });
+          if (!voucherRes.errorMessage && voucherRes.voucherCode) {
+            voucherFeedbackSuffix = ` và lập phiếu chi ${voucherRes.voucherCode} (${formatVnd(resolvedPaidAmount)})`;
+            await onRefreshCashbook?.();
+          } else if (voucherRes.errorMessage) {
+            voucherFeedbackSuffix = ` (lưu ý chưa tự lập được phiếu chi: ${voucherRes.errorMessage})`;
+          }
         }
       }
 
@@ -1437,7 +1448,11 @@ export function PurchasesAdminPanel({
                 const errors: string[] = [];
                 for (let idx = 0; idx < rows.length; idx++) {
                   const row = rows[idx];
-                  const res = await createPurchaseOrderInSupabase(row);
+                  const res = await createPurchaseOrderInSupabase({
+                    ...row,
+                    autoCreateVoucher: (row.paidAmount ?? 0) > 0,
+                    paymentMethod: 'cash',
+                  });
                   if (res.errorMessage) {
                     errorCount += 1;
                     errors.push(`Dòng ${idx + 1} (${row.poCode}): ${res.errorMessage}`);
@@ -2542,19 +2557,51 @@ export function PurchasesAdminPanel({
                       </div>
                     </div>
 
-                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
-                      <input
-                        type="checkbox"
-                        checked={autoCreatePaymentVoucher}
-                        onChange={(e) =>
-                          setAutoCreatePaymentVoucher(e.target.checked)
-                        }
-                        className="w-4 h-4 rounded border-slate-300 text-blue-700"
-                      />
-                      <span>
-                        Tự động lập Phiếu chi (PC) cho số tiền đã thanh toán ngay
-                      </span>
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoCreatePaymentVoucher}
+                          onChange={(e) =>
+                            setAutoCreatePaymentVoucher(e.target.checked)
+                          }
+                          className="w-4 h-4 rounded border-slate-300 text-blue-700"
+                        />
+                        <span>
+                          Tự động lập Phiếu chi (PC) cho số tiền đã thanh toán ngay
+                        </span>
+                      </label>
+
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-slate-500">
+                          Hình thức:
+                        </span>
+                        <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setPurchasePaymentMethod('cash')}
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                              purchasePaymentMethod === 'cash'
+                                ? 'bg-blue-700 text-white'
+                                : 'text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            Tiền mặt
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPurchasePaymentMethod('transfer')}
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                              purchasePaymentMethod === 'transfer'
+                                ? 'bg-blue-700 text-white'
+                                : 'text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            Chuyển khoản
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
 

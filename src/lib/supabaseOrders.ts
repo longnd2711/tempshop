@@ -15,6 +15,7 @@ import {
   sumExtraFees,
 } from '../utils/adminLogic';
 import {
+  deriveOrderLifecycleStatus,
   isCashPaymentMethod,
   normalizePaymentMethod,
 } from '../utils/posLogic';
@@ -1184,37 +1185,104 @@ export async function bulkUpdateOrdersInSupabase(
 
       const patchForAction = (order: OrderRecord) => {
         if (action === 'confirm') {
-          const nextStatus: OrderLifecycleStatus =
-            !order.status || order.status === 'pending' ? 'confirmed' : order.status;
-          return { isConfirmed: true, status: nextStatus };
+          return {
+            isConfirmed: true,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: true,
+              isDelivered: order.isDelivered,
+              isPaid: order.isPaid,
+              currentStatus: order.status,
+            }),
+          };
         }
         if (action === 'unconfirm') {
-          return { isConfirmed: false, status: 'pending' as OrderLifecycleStatus };
+          return {
+            isConfirmed: false,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: false,
+              isDelivered: order.isDelivered,
+              isPaid: order.isPaid,
+              currentStatus: order.status,
+            }),
+          };
         }
         if (action === 'deliver') {
-          return { isConfirmed: true, isDelivered: true, status: 'completed' as OrderLifecycleStatus };
+          return {
+            isConfirmed: true,
+            isDelivered: true,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: true,
+              isDelivered: true,
+              isPaid: order.isPaid,
+              currentStatus: order.status,
+            }),
+          };
         }
         if (action === 'undeliver') {
           return {
             isDelivered: false,
-            status: (order.isConfirmed ? 'confirmed' : 'pending') as OrderLifecycleStatus,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: order.isConfirmed,
+              isDelivered: false,
+              isPaid: order.isPaid,
+              currentStatus: order.status,
+            }),
           };
         }
-        if (action === 'pay') return { isPaid: true };
+        if (action === 'pay') {
+          return {
+            isPaid: true,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: order.isConfirmed,
+              isDelivered: order.isDelivered,
+              isPaid: true,
+              currentStatus: order.status,
+            }),
+          };
+        }
         if (action === 'pay_cash') {
-          return { isPaid: true, paymentMethod: 'cash' as PaymentMethod };
+          return {
+            isPaid: true,
+            paymentMethod: 'cash' as PaymentMethod,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: order.isConfirmed,
+              isDelivered: order.isDelivered,
+              isPaid: true,
+              currentStatus: order.status,
+            }),
+          };
         }
         if (action === 'pay_transfer') {
-          return { isPaid: true, paymentMethod: 'transfer' as PaymentMethod };
+          return {
+            isPaid: true,
+            paymentMethod: 'transfer' as PaymentMethod,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: order.isConfirmed,
+              isDelivered: order.isDelivered,
+              isPaid: true,
+              currentStatus: order.status,
+            }),
+          };
         }
-        if (action === 'unpay') return { isPaid: false };
+        if (action === 'unpay') {
+          return {
+            isPaid: false,
+            status: deriveOrderLifecycleStatus({
+              isConfirmed: order.isConfirmed,
+              isDelivered: order.isDelivered,
+              isPaid: false,
+              currentStatus: order.status,
+            }),
+          };
+        }
         if (action === 'cancel') return { status: 'cancelled' as OrderLifecycleStatus };
         return {
-          status: (order.isDelivered
-            ? 'completed'
-            : order.isConfirmed
-              ? 'confirmed'
-              : 'pending') as OrderLifecycleStatus,
+          status: deriveOrderLifecycleStatus({
+            isConfirmed: order.isConfirmed,
+            isDelivered: order.isDelivered,
+            isPaid: order.isPaid,
+            currentStatus: 'pending',
+          }),
         };
       };
 
