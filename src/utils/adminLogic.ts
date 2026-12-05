@@ -2272,15 +2272,57 @@ export function computeOrderAutoVoucherAmount(input: {
   totalAmount?: number;
   paidAmount?: number;
   manualPaidTotal?: number;
+  manualRefundsTotal?: number;
 }): number {
-  if (input.status === 'cancelled') {
-    return 0;
-  }
   const total = Math.max(0, Number(input.totalAmount) || 0);
   const paid = Math.max(0, Number(input.paidAmount) || 0);
   const manualPaid = Math.max(0, Number(input.manualPaidTotal) || 0);
-  const targetPaid = input.isPaid ? Math.max(total, paid) : paid;
-  return Math.max(0, Math.round((targetPaid - manualPaid) * 100) / 100);
+  const manualRefunds = Math.max(0, Number(input.manualRefundsTotal) || 0);
+  const targetPaid =
+    input.status === 'cancelled'
+      ? 0
+      : input.isPaid
+        ? Math.max(total, paid)
+        : paid;
+  if (targetPaid <= 0 && manualRefunds <= 0) {
+    return 0;
+  }
+  return Math.max(
+    0,
+    Math.round((targetPaid + manualRefunds - manualPaid) * 100) / 100,
+  );
 }
 
+export function computeRefundAdjustedPayment(input: {
+  totalAmount: number;
+  currentPaidAmount: number;
+  deltaAmount: number;
+  mode: 'refund' | 'revert';
+}): {
+  appliedAmount: number;
+  nextPaidAmount: number;
+  isPaid: boolean;
+} {
+  const total = Math.max(0, Number(input.totalAmount) || 0);
+  const currentPaid = Math.max(0, Number(input.currentPaidAmount) || 0);
+  const delta = Math.max(0, Number(input.deltaAmount) || 0);
 
+  if (input.mode === 'refund') {
+    const applied = Math.min(delta, currentPaid);
+    const nextPaid = Math.max(0, Math.round((currentPaid - applied) * 100) / 100);
+    return {
+      appliedAmount: applied,
+      nextPaidAmount: nextPaid,
+      isPaid: total > 0 && nextPaid >= total,
+    };
+  }
+
+  const remainingDue = Math.max(0, Math.round((total - currentPaid) * 100) / 100);
+  const applied = Math.min(delta, remainingDue);
+  const nextPaid = Math.min(total, Math.round((currentPaid + applied) * 100) / 100);
+  return {
+    appliedAmount: applied,
+    nextPaidAmount: nextPaid,
+    isPaid: total > 0 && nextPaid >= total,
+  };
+}

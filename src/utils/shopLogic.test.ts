@@ -86,6 +86,7 @@ import {
   clampOrderFromDateForRole,
   computeOrderAutoVoucherAmount,
   computePurchaseLineTotal,
+  computeRefundAdjustedPayment,
   filterCustomersForBulk,
   filterOrdersForBulk,
   filterPurchaseOrdersForBulk,
@@ -4963,5 +4964,98 @@ test('auto order voucher delta & purchase payment method normalization stay idem
   assert.equal(mappedAutoVoucher.paymentMethod, 'transfer');
 });
 
+test('cross-table cashbook refund deduction, deletion reversal, and auto-voucher refund accounting', () => {
+  // Partial customer_refund reduces paidAmount and flips isPaid to false
+  const partialRefund = computeRefundAdjustedPayment({
+    totalAmount: 500000,
+    currentPaidAmount: 500000,
+    deltaAmount: 150000,
+    mode: 'refund',
+  });
+  assert.deepEqual(partialRefund, {
+    appliedAmount: 150000,
+    nextPaidAmount: 350000,
+    isPaid: false,
+  });
 
+  // Refund exceeding paidAmount is capped at currentPaidAmount
+  const overRefund = computeRefundAdjustedPayment({
+    totalAmount: 500000,
+    currentPaidAmount: 200000,
+    deltaAmount: 350000,
+    mode: 'refund',
+  });
+  assert.deepEqual(overRefund, {
+    appliedAmount: 200000,
+    nextPaidAmount: 0,
+    isPaid: false,
+  });
 
+  // Deleting the refund voucher reverts paidAmount back up (capped at remaining due)
+  const revertPartial = computeRefundAdjustedPayment({
+    totalAmount: 500000,
+    currentPaidAmount: 350000,
+    deltaAmount: 150000,
+    mode: 'revert',
+  });
+  assert.deepEqual(revertPartial, {
+    appliedAmount: 150000,
+    nextPaidAmount: 500000,
+    isPaid: true,
+  });
+
+  // Active refunded order (paid 500k, refunded 150k -> paidAmount 350k):
+  // PT-AUTO keeps gross 500k (350k + 150k - 0) while PC-refund records -150k cash out
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'confirmed',
+      isPaid: false,
+      totalAmount: 500000,
+      paidAmount: 350000,
+      manualPaidTotal: 0,
+      manualRefundsTotal: 150000,
+    }),
+    500000,
+  );
+
+  // If the order is later re-marked fully paid (isPaid=true -> targetPaid=500k),
+  // PT-AUTO grows to 650k so net receipts (650k - 150k) = 500k
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'completed',
+      isPaid: true,
+      totalAmount: 500000,
+      paidAmount: 500000,
+      manualPaidTotal: 0,
+      manualRefundsTotal: 150000,
+    }),
+    650000,
+  );
+
+  // If that customer_refund voucher is then deleted (manualRefundsTotal -> 0),
+  // PT-AUTO shrinks cleanly back to 500k
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'completed',
+      isPaid: true,
+      totalAmount: 500000,
+      paidAmount: 500000,
+      manualPaidTotal: 0,
+      manualRefundsTotal: 0,
+    }),
+    500000,
+  );
+
+  // Cancelled order with an existing manual refund retains offsetting gross receipt (150k)
+  assert.equal(
+    computeOrderAutoVoucherAmount({
+      status: 'cancelled',
+      isPaid: false,
+      totalAmount: 500000,
+      paidAmount: 0,
+      manualPaidTotal: 0,
+      manualRefundsTotal: 150000,
+    }),
+    150000,
+  );
+});

@@ -527,6 +527,7 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_actor TEXT := '';
+    v_skip_voucher_sync BOOLEAN := (current_setting('app.skip_order_voucher_sync', true) = '1');
 BEGIN
     IF auth.uid() IS NOT NULL THEN
         v_actor := public.current_app_user_email();
@@ -538,7 +539,29 @@ BEGIN
         ELSE 'transfer'
     END;
 
-    IF COALESCE(NEW.status, 'pending') <> 'cancelled' THEN
+    IF COALESCE(NEW.status, 'pending') = 'cancelled' THEN
+        NEW.is_paid := false;
+        NEW.paid_amount := 0;
+        NEW.paid_at := NULL;
+        NEW.paid_by_email := '';
+    ELSE
+        IF NOT v_skip_voucher_sync THEN
+            IF COALESCE(NEW.is_paid, false) = true THEN
+                NEW.paid_amount := GREATEST(COALESCE(NEW.total_amount, 0), 0);
+            ELSE
+                IF TG_OP = 'UPDATE'
+                   AND COALESCE(OLD.is_paid, false) = true
+                   AND NEW.paid_amount IS NOT DISTINCT FROM OLD.paid_amount THEN
+                    NEW.paid_amount := 0;
+                ELSE
+                    NEW.paid_amount := LEAST(
+                        GREATEST(COALESCE(NEW.paid_amount, 0), 0),
+                        GREATEST(COALESCE(NEW.total_amount, 0), 0)
+                    );
+                END IF;
+            END IF;
+        END IF;
+
         IF COALESCE(NEW.is_confirmed, false) = true
            AND COALESCE(NEW.is_delivered, false) = true
            AND COALESCE(NEW.is_paid, false) = true THEN
@@ -579,7 +602,9 @@ BEGIN
                 NEW.paid_by_email := v_actor;
             END IF;
         ELSE
-            NEW.paid_at := NULL;
+            IF COALESCE(NEW.paid_amount, 0) <= 0 THEN
+                NEW.paid_at := NULL;
+            END IF;
             NEW.paid_by_email := '';
         END IF;
     ELSE
@@ -619,7 +644,9 @@ BEGIN
                 END IF;
             END IF;
         ELSE
-            NEW.paid_at := NULL;
+            IF COALESCE(NEW.paid_amount, 0) <= 0 THEN
+                NEW.paid_at := NULL;
+            END IF;
             NEW.paid_by_email := '';
         END IF;
     END IF;
@@ -632,6 +659,134 @@ CREATE TRIGGER trg_orders_audit_actors
     BEFORE INSERT OR UPDATE ON public.orders
     FOR EACH ROW
     EXECUTE FUNCTION public.trg_fn_orders_audit_actors();
+
+CREATE OR REPLACE FUNCTION public.refresh_customer_order_stats(p_customer_id UUID)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_total_orders INTEGER := 0;
+    v_total_spent NUMERIC(12, 2) := 0;
+    v_last_order_at TIMESTAMPTZ := NULL;
+BEGIN
+    IF p_customer_id IS NULL THEN
+        RETURN;
+    END IF;
+
+    SELECT
+        COUNT(*)::INTEGER,
+        COALESCE(SUM(total_amount), 0),
+        MAX(created_at)
+    INTO v_total_orders, v_total_spent, v_last_order_at
+    FROM public.orders
+    WHERE customer_id = p_customer_id
+      AND COALESCE(status, 'pending') <> 'cancelled';
+
+    UPDATE public.customers
+    SET
+        total_orders = COALESCE(v_total_orders, 0),
+        total_spent = COALESCE(v_total_spent, 0),
+        last_order_at = v_last_order_at
+    WHERE id = p_customer_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.refresh_customer_order_stats(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.refresh_customer_order_stats(UUID) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.trg_fn_orders_sync_customer_stats()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        PERFORM public.refresh_customer_order_stats(OLD.customer_id);
+        RETURN OLD;
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF OLD.customer_id IS DISTINCT FROM NEW.customer_id THEN
+            PERFORM public.refresh_customer_order_stats(OLD.customer_id);
+        END IF;
+        PERFORM public.refresh_customer_order_stats(NEW.customer_id);
+        RETURN NEW;
+    ELSE
+        PERFORM public.refresh_customer_order_stats(NEW.customer_id);
+        RETURN NEW;
+    END IF;
+END;
+$$;
+
+CREATE TRIGGER trg_orders_sync_customer_stats
+    AFTER INSERT OR UPDATE OF customer_id, total_amount, status OR DELETE ON public.orders
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_fn_orders_sync_customer_stats();
+
+CREATE OR REPLACE FUNCTION public.trg_fn_orders_before_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_prod RECORD;
+BEGIN
+    IF current_setting('app.skip_order_delete_stock', true) IS DISTINCT FROM '1'
+       AND COALESCE(OLD.status, 'pending') <> 'cancelled'
+       AND COALESCE(OLD.stock_deducted, false) = true THEN
+        PERFORM set_config('app.stock_movement_type', 'sale_cancel_in', true);
+        PERFORM set_config('app.stock_ref_type', 'order', true);
+        PERFORM set_config('app.stock_ref_id', OLD.id::text, true);
+        PERFORM set_config('app.stock_ref_code', COALESCE(OLD.order_code, ''), true);
+        PERFORM set_config('app.stock_note', 'Hoàn kho do xóa đơn ' || COALESCE(OLD.order_code, ''), true);
+
+        FOR v_prod IN
+            SELECT
+                COALESCE(oi.product_id, p.id) AS resolved_product_id,
+                SUM(
+                    GREATEST(COALESCE(oi.quantity, 0), 0)
+                    * GREATEST(COALESCE(oi.conversion_factor, 1), 0.01)
+                ) AS restore_qty
+            FROM public.order_items oi
+            LEFT JOIN public.products p
+                ON oi.product_id IS NULL
+               AND NULLIF(TRIM(oi.sku), '') IS NOT NULL
+               AND UPPER(p.sku) = UPPER(TRIM(oi.sku))
+            WHERE oi.order_id = OLD.id
+              AND COALESCE(oi.product_id, p.id) IS NOT NULL
+            GROUP BY COALESCE(oi.product_id, p.id)
+        LOOP
+            IF COALESCE(v_prod.restore_qty, 0) > 0 THEN
+                UPDATE public.products
+                SET stock_quantity = stock_quantity + v_prod.restore_qty
+                WHERE id = v_prod.resolved_product_id;
+            END IF;
+        END LOOP;
+    END IF;
+
+    IF current_setting('app.skip_order_delete_vouchers', true) IS DISTINCT FROM '1' THEN
+        DELETE FROM public.cash_vouchers
+        WHERE order_id = OLD.id
+          AND (
+              COALESCE(is_auto_generated, false) = true
+              OR category IN ('sales_income', 'customer_refund')
+              OR (
+                  category = 'customer_debt'
+                  AND (customer_id IS NULL OR amount <= COALESCE(OLD.total_amount, 0))
+              )
+          );
+    END IF;
+
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER trg_orders_before_delete
+    BEFORE DELETE ON public.orders
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_fn_orders_before_delete();
 
 ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 
@@ -1078,6 +1233,68 @@ CREATE TRIGGER trg_purchase_orders_updated_at
     FOR EACH ROW
     EXECUTE FUNCTION public.set_updated_at();
 
+CREATE OR REPLACE FUNCTION public.trg_fn_purchase_orders_before_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_prod RECORD;
+BEGIN
+    IF current_setting('app.skip_po_delete_stock', true) IS DISTINCT FROM '1' THEN
+        PERFORM set_config('app.stock_movement_type', 'order_edit_adjust', true);
+        PERFORM set_config('app.stock_ref_type', 'purchase_order', true);
+        PERFORM set_config('app.stock_ref_id', OLD.id::text, true);
+        PERFORM set_config('app.stock_ref_code', COALESCE(OLD.po_code, ''), true);
+        PERFORM set_config('app.stock_note', 'Hoàn tác tồn kho do xóa phiếu nhập ' || COALESCE(OLD.po_code, ''), true);
+
+        FOR v_prod IN
+            SELECT
+                COALESCE(poi.product_id, p.id) AS resolved_product_id,
+                SUM(
+                    GREATEST(COALESCE(poi.quantity, 0), 0)
+                    * GREATEST(COALESCE(poi.conversion_factor, 1), 0.01)
+                ) AS revert_qty
+            FROM public.purchase_order_items poi
+            LEFT JOIN public.products p
+                ON poi.product_id IS NULL
+               AND NULLIF(TRIM(poi.sku), '') IS NOT NULL
+               AND UPPER(p.sku) = UPPER(TRIM(poi.sku))
+            WHERE poi.purchase_order_id = OLD.id
+              AND COALESCE(poi.product_id, p.id) IS NOT NULL
+            GROUP BY COALESCE(poi.product_id, p.id)
+        LOOP
+            IF COALESCE(v_prod.revert_qty, 0) > 0 THEN
+                UPDATE public.products
+                SET stock_quantity = stock_quantity - v_prod.revert_qty
+                WHERE id = v_prod.resolved_product_id;
+            END IF;
+        END LOOP;
+    END IF;
+
+    IF current_setting('app.skip_po_delete_vouchers', true) IS DISTINCT FROM '1' THEN
+        DELETE FROM public.cash_vouchers
+        WHERE purchase_order_id = OLD.id
+          AND (
+              COALESCE(is_auto_generated, false) = true
+              OR category IN ('purchase_expense', 'supplier_refund')
+              OR (
+                  category = 'supplier_debt'
+                  AND (supplier_id IS NULL OR amount <= COALESCE(OLD.total_amount, 0))
+              )
+          );
+    END IF;
+
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER trg_purchase_orders_before_delete
+    BEFORE DELETE ON public.purchase_orders
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_fn_purchase_orders_before_delete();
+
 ALTER TABLE public.purchase_orders ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "Manager and Admin full access on purchase_orders"
@@ -1199,8 +1416,11 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_manual_paid NUMERIC(12, 2) := 0;
+    v_manual_refunds NUMERIC(12, 2) := 0;
+    v_existing_auto NUMERIC(12, 2) := 0;
     v_target_paid NUMERIC(12, 2) := 0;
     v_auto_amount NUMERIC(12, 2) := 0;
+    v_order_cap NUMERIC(12, 2) := 0;
     v_payment_method TEXT;
     v_counterparty TEXT;
     v_actor TEXT;
@@ -1220,6 +1440,20 @@ BEGIN
       AND category IN ('customer_debt', 'sales_income')
       AND COALESCE(is_auto_generated, false) = false;
 
+    SELECT COALESCE(SUM(amount), 0)
+    INTO v_manual_refunds
+    FROM public.cash_vouchers
+    WHERE order_id = NEW.id
+      AND voucher_type = 'payment'
+      AND category = 'customer_refund';
+
+    SELECT COALESCE(SUM(amount), 0)
+    INTO v_existing_auto
+    FROM public.cash_vouchers
+    WHERE order_id = NEW.id
+      AND voucher_type = 'receipt'
+      AND COALESCE(is_auto_generated, false) = true;
+
     IF COALESCE(NEW.status, 'pending') = 'cancelled' THEN
         v_target_paid := 0;
     ELSIF COALESCE(NEW.is_paid, false) = true THEN
@@ -1228,7 +1462,50 @@ BEGIN
         v_target_paid := GREATEST(COALESCE(NEW.paid_amount, 0), 0);
     END IF;
 
-    v_auto_amount := GREATEST(ROUND(v_target_paid - v_manual_paid, 2), 0);
+    IF v_target_paid <= 0 THEN
+        IF v_manual_refunds <= 0 THEN
+            DELETE FROM public.cash_vouchers
+            WHERE order_id = NEW.id
+              AND voucher_type = 'receipt'
+              AND COALESCE(is_auto_generated, false) = true;
+
+            v_order_cap := CASE
+                WHEN TG_OP = 'UPDATE' THEN GREATEST(COALESCE(OLD.total_amount, 0), COALESCE(NEW.total_amount, 0), 0)
+                ELSE GREATEST(COALESCE(NEW.total_amount, 0), 0)
+            END;
+
+            DELETE FROM public.cash_vouchers cv
+            WHERE cv.order_id = NEW.id
+              AND cv.voucher_type = 'receipt'
+              AND COALESCE(cv.is_auto_generated, false) = false
+              AND (
+                  cv.category = 'sales_income'
+                  OR (
+                      cv.category = 'customer_debt'
+                      AND (
+                          cv.customer_id IS NULL
+                          OR (
+                              v_manual_paid <= v_order_cap
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM public.cash_vouchers cv2
+                                  WHERE cv2.customer_id = cv.customer_id
+                                    AND cv2.id <> cv.id
+                                    AND cv2.voucher_type = 'receipt'
+                                    AND cv2.category = 'customer_debt'
+                                    AND cv2.order_id IS DISTINCT FROM NEW.id
+                              )
+                          )
+                      )
+                  )
+              );
+            RETURN NEW;
+        ELSE
+            v_auto_amount := LEAST(v_existing_auto, GREATEST(v_manual_refunds - v_manual_paid, 0));
+        END IF;
+    ELSE
+        v_auto_amount := GREATEST(ROUND(v_target_paid + v_manual_refunds - v_manual_paid, 2), 0);
+    END IF;
 
     IF v_auto_amount <= 0 THEN
         DELETE FROM public.cash_vouchers
@@ -1483,7 +1760,7 @@ BEGIN
     END IF;
 
     v_total_amount := GREATEST(v_subtotal - v_discount, 0) + v_extra_fee_total;
-    v_paid_amount := CASE WHEN v_is_paid THEN v_total_amount ELSE 0 END;
+    v_paid_amount := CASE WHEN v_status <> 'cancelled' AND v_is_paid THEN v_total_amount ELSE 0 END;
     v_stock_deducted := (v_status <> 'cancelled');
 
     IF v_is_staff AND p_customer_id IS NOT NULL THEN
@@ -1496,10 +1773,7 @@ BEGIN
                     full_name
                 ),
                 phone = CASE WHEN v_clean_phone <> '' AND phone = '' THEN v_clean_phone ELSE phone END,
-                default_address = public.merge_customer_addresses(default_address, v_clean_address),
-                total_orders = total_orders + 1,
-                total_spent = total_spent + v_total_amount,
-                last_order_at = NOW()
+                default_address = public.merge_customer_addresses(default_address, v_clean_address)
             WHERE id = v_customer_id;
         END IF;
     END IF;
@@ -1507,15 +1781,14 @@ BEGIN
     IF v_customer_id IS NULL AND v_clean_phone <> '' THEN
         v_merged_address := public.merge_customer_addresses('', v_clean_address);
         INSERT INTO public.customers (
-            phone, full_name, default_address, total_orders, total_spent, last_order_at
+            phone, full_name, default_address, total_orders, total_spent
         )
         VALUES (
             v_clean_phone,
             CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
             v_merged_address,
-            1,
-            v_total_amount,
-            NOW()
+            0,
+            0
         )
         ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
             full_name = COALESCE(
@@ -1525,10 +1798,7 @@ BEGIN
             default_address = public.merge_customer_addresses(
                 public.customers.default_address,
                 EXCLUDED.default_address
-            ),
-            total_orders = public.customers.total_orders + 1,
-            total_spent = public.customers.total_spent + v_total_amount,
-            last_order_at = NOW()
+            )
         RETURNING id INTO v_customer_id;
     ELSIF v_customer_id IS NULL AND v_is_staff AND v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
@@ -1540,23 +1810,18 @@ BEGIN
 
         IF v_customer_id IS NOT NULL THEN
             UPDATE public.customers
-            SET
-                default_address = public.merge_customer_addresses(default_address, v_clean_address),
-                total_orders = total_orders + 1,
-                total_spent = total_spent + v_total_amount,
-                last_order_at = NOW()
+            SET default_address = public.merge_customer_addresses(default_address, v_clean_address)
             WHERE id = v_customer_id;
         ELSE
             INSERT INTO public.customers (
-                phone, full_name, default_address, total_orders, total_spent, last_order_at
+                phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
                 '',
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
-                1,
-                v_total_amount,
-                NOW()
+                0,
+                0
             )
             RETURNING id INTO v_customer_id;
         END IF;
@@ -1589,13 +1854,13 @@ BEGIN
         v_status,
         v_is_confirmed,
         v_is_delivered,
-        v_is_paid,
+        (v_status <> 'cancelled' AND v_is_paid),
         CASE WHEN v_is_confirmed THEN NOW() ELSE NULL END,
         CASE WHEN v_is_delivered THEN NOW() ELSE NULL END,
-        CASE WHEN v_is_paid THEN NOW() ELSE NULL END,
+        CASE WHEN v_status <> 'cancelled' AND v_is_paid THEN NOW() ELSE NULL END,
         CASE WHEN v_is_confirmed THEN v_actor_email ELSE '' END,
         CASE WHEN v_is_delivered THEN v_actor_email ELSE '' END,
-        CASE WHEN v_is_paid THEN v_actor_email ELSE '' END,
+        CASE WHEN v_status <> 'cancelled' AND v_is_paid THEN v_actor_email ELSE '' END,
         'retail',
         v_stock_deducted
     )
@@ -1806,8 +2071,11 @@ BEGIN
             WHEN v_is_confirmed THEN 'confirmed'
             ELSE 'pending'
         END;
+    ELSE
+        v_is_paid := false;
     END IF;
     v_paid_amount := CASE
+        WHEN v_status = 'cancelled' THEN 0
         WHEN v_is_paid THEN v_total_amount
         WHEN v_prev_is_paid AND NOT v_is_paid THEN 0
         ELSE LEAST(v_total_amount, GREATEST(COALESCE(v_prev_paid_amount, 0), 0))
@@ -1835,21 +2103,19 @@ BEGIN
                     full_name
                 ),
                 phone = CASE WHEN v_clean_phone <> '' AND phone = '' THEN v_clean_phone ELSE phone END,
-                default_address = public.merge_customer_addresses(default_address, v_clean_address),
-                last_order_at = NOW()
+                default_address = public.merge_customer_addresses(default_address, v_clean_address)
             WHERE id = v_customer_id;
         END IF;
     ELSIF v_clean_phone <> '' THEN
         INSERT INTO public.customers (
-            phone, full_name, default_address, total_orders, total_spent, last_order_at
+            phone, full_name, default_address, total_orders, total_spent
         )
         VALUES (
             v_clean_phone,
             CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
             public.merge_customer_addresses('', v_clean_address),
-            1,
-            v_total_amount,
-            NOW()
+            0,
+            0
         )
         ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
             full_name = COALESCE(
@@ -1859,8 +2125,7 @@ BEGIN
             default_address = public.merge_customer_addresses(
                 public.customers.default_address,
                 EXCLUDED.default_address
-            ),
-            last_order_at = NOW()
+            )
         RETURNING id INTO v_customer_id;
     ELSIF v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
@@ -1872,21 +2137,18 @@ BEGIN
 
         IF v_customer_id IS NOT NULL THEN
             UPDATE public.customers
-            SET
-                default_address = public.merge_customer_addresses(default_address, v_clean_address),
-                last_order_at = NOW()
+            SET default_address = public.merge_customer_addresses(default_address, v_clean_address)
             WHERE id = v_customer_id;
         ELSE
             INSERT INTO public.customers (
-                phone, full_name, default_address, total_orders, total_spent, last_order_at
+                phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
                 '',
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
-                1,
-                v_total_amount,
-                NOW()
+                0,
+                0
             )
             RETURNING id INTO v_customer_id;
         END IF;
@@ -2148,11 +2410,7 @@ BEGIN
         SELECT id INTO v_customer_id FROM public.customers WHERE id = p_customer_id;
         IF v_customer_id IS NOT NULL THEN
             UPDATE public.customers
-            SET
-                default_address = public.merge_customer_addresses(default_address, v_clean_address),
-                total_orders = total_orders + 1,
-                total_spent = total_spent + v_total_amount,
-                last_order_at = NOW()
+            SET default_address = public.merge_customer_addresses(default_address, v_clean_address)
             WHERE id = v_customer_id;
         END IF;
     END IF;
@@ -2160,7 +2418,7 @@ BEGIN
     IF v_customer_id IS NULL AND v_clean_phone <> '' THEN
         INSERT INTO public.customers (
             phone, full_name, default_address, customer_group, default_price_tier_id,
-            total_orders, total_spent, last_order_at
+            total_orders, total_spent
         )
         VALUES (
             v_clean_phone,
@@ -2168,17 +2426,13 @@ BEGIN
             public.merge_customer_addresses('', v_clean_address),
             'Khách sỉ',
             v_tier_id,
-            1,
-            v_total_amount,
-            NOW()
+            0,
+            0
         )
         ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
             full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), public.customers.full_name),
             default_address = public.merge_customer_addresses(public.customers.default_address, EXCLUDED.default_address),
-            default_price_tier_id = COALESCE(public.customers.default_price_tier_id, v_tier_id),
-            total_orders = public.customers.total_orders + 1,
-            total_spent = public.customers.total_spent + v_total_amount,
-            last_order_at = NOW()
+            default_price_tier_id = COALESCE(public.customers.default_price_tier_id, v_tier_id)
         RETURNING id INTO v_customer_id;
     END IF;
 
@@ -2824,6 +3078,7 @@ DECLARE
     v_remaining NUMERIC(12, 2);
     v_due NUMERIC(12, 2);
     v_apply NUMERIC(12, 2);
+    v_next_paid NUMERIC(12, 2);
     v_ord RECORD;
     v_po RECORD;
     v_resolved_related_code TEXT := COALESCE(TRIM(p_related_code), '');
@@ -2977,6 +3232,29 @@ BEGIN
         PERFORM set_config('app.skip_order_voucher_sync', '0', true);
     END IF;
 
+    IF p_voucher_type = 'payment' AND p_category = 'customer_refund' AND p_order_id IS NOT NULL THEN
+        SELECT id, total_amount, paid_amount, status
+        INTO v_ord
+        FROM public.orders
+        WHERE id = p_order_id
+          AND COALESCE(status, 'pending') <> 'cancelled';
+        IF FOUND AND COALESCE(v_ord.paid_amount, 0) > 0 THEN
+            v_apply := LEAST(p_amount, COALESCE(v_ord.paid_amount, 0));
+            v_next_paid := GREATEST(COALESCE(v_ord.paid_amount, 0) - v_apply, 0);
+            PERFORM set_config('app.skip_order_voucher_sync', '1', true);
+            UPDATE public.orders
+            SET
+                paid_amount = v_next_paid,
+                is_paid = (v_ord.total_amount > 0 AND v_next_paid >= v_ord.total_amount),
+                paid_at = CASE
+                    WHEN v_next_paid > 0 THEN paid_at
+                    ELSE NULL
+                END
+            WHERE id = v_ord.id;
+            PERFORM set_config('app.skip_order_voucher_sync', '0', true);
+        END IF;
+    END IF;
+
     IF p_voucher_type = 'payment' AND p_category IN ('supplier_debt', 'purchase_expense') THEN
         v_remaining := p_amount;
 
@@ -3023,6 +3301,22 @@ BEGIN
         END IF;
     END IF;
 
+    IF p_voucher_type = 'receipt' AND p_category = 'supplier_refund' AND p_purchase_order_id IS NOT NULL THEN
+        SELECT id, total_amount, paid_amount
+        INTO v_po
+        FROM public.purchase_orders
+        WHERE id = p_purchase_order_id;
+        IF FOUND AND COALESCE(v_po.paid_amount, 0) > 0 THEN
+            v_apply := LEAST(p_amount, COALESCE(v_po.paid_amount, 0));
+            v_next_paid := GREATEST(COALESCE(v_po.paid_amount, 0) - v_apply, 0);
+            UPDATE public.purchase_orders
+            SET
+                paid_amount = v_next_paid,
+                is_paid = (v_po.total_amount > 0 AND v_next_paid >= v_po.total_amount)
+            WHERE id = v_po.id;
+        END IF;
+    END IF;
+
     RETURN jsonb_build_object(
         'id', v_voucher_id,
         'voucher_code', TRIM(p_voucher_code)
@@ -3045,6 +3339,7 @@ DECLARE
     v_role TEXT;
     v_voucher public.cash_vouchers%ROWTYPE;
     v_remaining NUMERIC(12, 2);
+    v_due NUMERIC(12, 2);
     v_revert NUMERIC(12, 2);
     v_ord RECORD;
     v_po RECORD;
@@ -3110,6 +3405,37 @@ BEGIN
         PERFORM set_config('app.skip_order_voucher_sync', '0', true);
     END IF;
 
+    IF v_voucher.voucher_type = 'payment' AND v_voucher.category = 'customer_refund' AND v_voucher.order_id IS NOT NULL THEN
+        DELETE FROM public.cash_vouchers WHERE id = p_voucher_id;
+
+        SELECT id, total_amount, paid_amount, status
+        INTO v_ord
+        FROM public.orders
+        WHERE id = v_voucher.order_id;
+        IF FOUND THEN
+            IF COALESCE(v_ord.status, 'pending') <> 'cancelled' THEN
+                v_due := GREATEST(v_ord.total_amount - COALESCE(v_ord.paid_amount, 0), 0);
+                v_revert := LEAST(v_voucher.amount, v_due);
+                UPDATE public.orders
+                SET
+                    paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_revert),
+                    is_paid = (LEAST(total_amount, COALESCE(paid_amount, 0) + v_revert) >= total_amount),
+                    paid_at = CASE
+                        WHEN LEAST(total_amount, COALESCE(paid_amount, 0) + v_revert) >= total_amount
+                        THEN COALESCE(paid_at, NOW())
+                        ELSE paid_at
+                    END
+                WHERE id = v_ord.id;
+            ELSE
+                UPDATE public.orders
+                SET updated_at = NOW()
+                WHERE id = v_ord.id;
+            END IF;
+        END IF;
+
+        RETURN jsonb_build_object('deleted_id', p_voucher_id);
+    END IF;
+
     IF v_voucher.voucher_type = 'payment' AND v_voucher.category IN ('supplier_debt', 'purchase_expense') THEN
         v_remaining := v_voucher.amount;
         IF v_voucher.purchase_order_id IS NOT NULL THEN
@@ -3151,6 +3477,24 @@ BEGIN
         END IF;
     END IF;
 
+    IF v_voucher.voucher_type = 'receipt' AND v_voucher.category = 'supplier_refund' AND v_voucher.purchase_order_id IS NOT NULL THEN
+        SELECT id, total_amount, paid_amount
+        INTO v_po
+        FROM public.purchase_orders
+        WHERE id = v_voucher.purchase_order_id;
+        IF FOUND THEN
+            v_due := GREATEST(v_po.total_amount - COALESCE(v_po.paid_amount, 0), 0);
+            v_revert := LEAST(v_voucher.amount, v_due);
+            IF v_revert > 0 THEN
+                UPDATE public.purchase_orders
+                SET
+                    paid_amount = LEAST(total_amount, COALESCE(paid_amount, 0) + v_revert),
+                    is_paid = (LEAST(total_amount, COALESCE(paid_amount, 0) + v_revert) >= total_amount)
+                WHERE id = v_po.id;
+            END IF;
+        END IF;
+    END IF;
+
     DELETE FROM public.cash_vouchers WHERE id = p_voucher_id;
 
     RETURN jsonb_build_object('deleted_id', p_voucher_id);
@@ -3176,12 +3520,7 @@ DECLARE
     v_role TEXT;
     v_order_ids UUID[];
     v_action TEXT := LOWER(TRIM(COALESCE(p_action, '')));
-    v_affected_customer_ids UUID[];
     v_updated_count INTEGER := 0;
-    v_cust_id UUID;
-    v_total_orders INTEGER;
-    v_total_spent NUMERIC(12, 2);
-    v_last_order_at TIMESTAMPTZ;
 BEGIN
     v_role := public.current_app_role();
     IF auth.uid() IS NULL OR v_role NOT IN ('staff', 'manager', 'admin') THEN
@@ -3212,12 +3551,6 @@ BEGIN
     IF v_order_ids IS NULL OR COALESCE(array_length(v_order_ids, 1), 0) = 0 THEN
         RETURN jsonb_build_object('updated_count', 0);
     END IF;
-
-    SELECT ARRAY_AGG(DISTINCT o.customer_id)
-    INTO v_affected_customer_ids
-    FROM public.orders o
-    WHERE o.id = ANY(v_order_ids)
-      AND o.customer_id IS NOT NULL;
 
     IF v_action = 'confirm' THEN
         UPDATE public.orders
@@ -3351,27 +3684,6 @@ BEGIN
 
     GET DIAGNOSTICS v_updated_count = ROW_COUNT;
 
-    IF v_affected_customer_ids IS NOT NULL AND v_action IN ('cancel', 'reopen', 'deliver', 'confirm') THEN
-        FOREACH v_cust_id IN ARRAY v_affected_customer_ids
-        LOOP
-            SELECT
-                COUNT(*)::INTEGER,
-                COALESCE(SUM(total_amount), 0),
-                MAX(created_at)
-            INTO v_total_orders, v_total_spent, v_last_order_at
-            FROM public.orders
-            WHERE customer_id = v_cust_id
-              AND COALESCE(status, 'pending') <> 'cancelled';
-
-            UPDATE public.customers
-            SET
-                total_orders = COALESCE(v_total_orders, 0),
-                total_spent = COALESCE(v_total_spent, 0),
-                last_order_at = COALESCE(v_last_order_at, last_order_at)
-            WHERE id = v_cust_id;
-        END LOOP;
-    END IF;
-
     RETURN jsonb_build_object('updated_count', v_updated_count);
 END;
 $$;
@@ -3390,17 +3702,13 @@ AS $$
 DECLARE
     v_role TEXT;
     v_order_ids UUID[];
-    v_affected_customer_ids UUID[];
     v_affected_product_ids UUID[];
     v_deleted_count INTEGER := 0;
     v_adjusted_products INTEGER := 0;
     v_deleted_vouchers INTEGER := 0;
     v_prod RECORD;
+    v_cv RECORD;
     v_prod_id UUID;
-    v_cust_id UUID;
-    v_total_orders INTEGER;
-    v_total_spent NUMERIC(12, 2);
-    v_last_order_at TIMESTAMPTZ;
 BEGIN
     v_role := public.current_app_role();
     IF auth.uid() IS NULL OR v_role NOT IN ('manager', 'admin') THEN
@@ -3419,12 +3727,6 @@ BEGIN
             'deleted_vouchers', 0
         );
     END IF;
-
-    SELECT ARRAY_AGG(DISTINCT o.customer_id)
-    INTO v_affected_customer_ids
-    FROM public.orders o
-    WHERE o.id = ANY(v_order_ids)
-      AND o.customer_id IS NOT NULL;
 
     SELECT ARRAY_AGG(DISTINCT COALESCE(oi.product_id, p.id))
     INTO v_affected_product_ids
@@ -3471,39 +3773,28 @@ BEGIN
         END IF;
     END LOOP;
 
-    DELETE FROM public.cash_vouchers
-    WHERE order_id = ANY(v_order_ids);
-    GET DIAGNOSTICS v_deleted_vouchers = ROW_COUNT;
+    FOR v_cv IN
+        SELECT id
+        FROM public.cash_vouchers
+        WHERE order_id = ANY(v_order_ids)
+        ORDER BY CASE WHEN voucher_type = 'payment' THEN 0 ELSE 1 END, created_at DESC
+    LOOP
+        PERFORM public.delete_cash_voucher(v_cv.id);
+        v_deleted_vouchers := v_deleted_vouchers + 1;
+    END LOOP;
 
+    PERFORM set_config('app.skip_order_delete_stock', '1', true);
+    PERFORM set_config('app.skip_order_delete_vouchers', '1', true);
     DELETE FROM public.orders
     WHERE id = ANY(v_order_ids);
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
+    PERFORM set_config('app.skip_order_delete_stock', '0', true);
+    PERFORM set_config('app.skip_order_delete_vouchers', '0', true);
 
     IF v_affected_product_ids IS NOT NULL THEN
         FOREACH v_prod_id IN ARRAY v_affected_product_ids
         LOOP
             PERFORM public.refresh_product_ordered_quantity(v_prod_id);
-        END LOOP;
-    END IF;
-
-    IF v_affected_customer_ids IS NOT NULL THEN
-        FOREACH v_cust_id IN ARRAY v_affected_customer_ids
-        LOOP
-            SELECT
-                COUNT(*)::INTEGER,
-                COALESCE(SUM(total_amount), 0),
-                MAX(created_at)
-            INTO v_total_orders, v_total_spent, v_last_order_at
-            FROM public.orders
-            WHERE customer_id = v_cust_id
-              AND COALESCE(status, 'pending') <> 'cancelled';
-
-            UPDATE public.customers
-            SET
-                total_orders = COALESCE(v_total_orders, 0),
-                total_spent = COALESCE(v_total_spent, 0),
-                last_order_at = COALESCE(v_last_order_at, last_order_at)
-            WHERE id = v_cust_id;
         END LOOP;
     END IF;
 
@@ -3533,6 +3824,7 @@ DECLARE
     v_adjusted_products INTEGER := 0;
     v_deleted_vouchers INTEGER := 0;
     v_prod RECORD;
+    v_cv RECORD;
 BEGIN
     v_role := public.current_app_role();
     IF auth.uid() IS NULL OR v_role NOT IN ('manager', 'admin') THEN
@@ -3585,13 +3877,23 @@ BEGIN
         END IF;
     END LOOP;
 
-    DELETE FROM public.cash_vouchers
-    WHERE purchase_order_id = ANY(v_po_ids);
-    GET DIAGNOSTICS v_deleted_vouchers = ROW_COUNT;
+    FOR v_cv IN
+        SELECT id
+        FROM public.cash_vouchers
+        WHERE purchase_order_id = ANY(v_po_ids)
+        ORDER BY CASE WHEN voucher_type = 'receipt' THEN 0 ELSE 1 END, created_at DESC
+    LOOP
+        PERFORM public.delete_cash_voucher(v_cv.id);
+        v_deleted_vouchers := v_deleted_vouchers + 1;
+    END LOOP;
 
+    PERFORM set_config('app.skip_po_delete_stock', '1', true);
+    PERFORM set_config('app.skip_po_delete_vouchers', '1', true);
     DELETE FROM public.purchase_orders
     WHERE id = ANY(v_po_ids);
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
+    PERFORM set_config('app.skip_po_delete_stock', '0', true);
+    PERFORM set_config('app.skip_po_delete_vouchers', '0', true);
 
     RETURN jsonb_build_object(
         'deleted_count', v_deleted_count,
@@ -3617,17 +3919,13 @@ AS $$
 DECLARE
     v_role TEXT;
     v_order_ids UUID[];
-    v_affected_customer_ids UUID[];
     v_affected_product_ids UUID[];
     v_deleted_count INTEGER := 0;
     v_adjusted_products INTEGER := 0;
     v_deleted_vouchers INTEGER := 0;
     v_prod RECORD;
+    v_cv RECORD;
     v_prod_id UUID;
-    v_cust_id UUID;
-    v_total_orders INTEGER;
-    v_total_spent NUMERIC(12, 2);
-    v_last_order_at TIMESTAMPTZ;
 BEGIN
     v_role := public.current_app_role();
     IF auth.uid() IS NULL OR v_role IS DISTINCT FROM 'admin' THEN
@@ -3647,12 +3945,6 @@ BEGIN
         );
     END IF;
 
-    SELECT ARRAY_AGG(DISTINCT o.customer_id)
-    INTO v_affected_customer_ids
-    FROM public.orders o
-    WHERE o.id = ANY(v_order_ids)
-      AND o.customer_id IS NOT NULL;
-
     SELECT ARRAY_AGG(DISTINCT COALESCE(oi.product_id, p.id))
     INTO v_affected_product_ids
     FROM public.order_items oi
@@ -3666,6 +3958,8 @@ BEGIN
     IF COALESCE(p_adjust_stock, false) THEN
         FOR v_prod IN
             SELECT
+                o.id AS order_id,
+                o.order_code,
                 COALESCE(oi.product_id, p.id) AS resolved_product_id,
                 SUM(
                     GREATEST(COALESCE(oi.quantity, 0), 0)
@@ -3679,10 +3973,17 @@ BEGIN
                AND UPPER(p.sku) = UPPER(TRIM(oi.sku))
             WHERE oi.order_id = ANY(v_order_ids)
               AND COALESCE(o.status, 'pending') <> 'cancelled'
+              AND COALESCE(o.stock_deducted, false) = true
               AND COALESCE(oi.product_id, p.id) IS NOT NULL
-            GROUP BY COALESCE(oi.product_id, p.id)
+            GROUP BY o.id, o.order_code, COALESCE(oi.product_id, p.id)
         LOOP
             IF COALESCE(v_prod.restore_qty, 0) > 0 THEN
+                PERFORM set_config('app.stock_movement_type', 'sale_cancel_in', true);
+                PERFORM set_config('app.stock_ref_type', 'order', true);
+                PERFORM set_config('app.stock_ref_id', v_prod.order_id::text, true);
+                PERFORM set_config('app.stock_ref_code', COALESCE(v_prod.order_code, ''), true);
+                PERFORM set_config('app.stock_note', 'Hoàn kho do xóa đơn hàng loạt ' || COALESCE(v_prod.order_code, ''), true);
+
                 UPDATE public.products
                 SET stock_quantity = stock_quantity + v_prod.restore_qty
                 WHERE id = v_prod.resolved_product_id;
@@ -3692,40 +3993,29 @@ BEGIN
     END IF;
 
     IF COALESCE(p_delete_linked_vouchers, true) THEN
-        DELETE FROM public.cash_vouchers
-        WHERE order_id = ANY(v_order_ids);
-        GET DIAGNOSTICS v_deleted_vouchers = ROW_COUNT;
+        FOR v_cv IN
+            SELECT id
+            FROM public.cash_vouchers
+            WHERE order_id = ANY(v_order_ids)
+            ORDER BY CASE WHEN voucher_type = 'payment' THEN 0 ELSE 1 END, created_at DESC
+        LOOP
+            PERFORM public.delete_cash_voucher(v_cv.id);
+            v_deleted_vouchers := v_deleted_vouchers + 1;
+        END LOOP;
     END IF;
 
+    PERFORM set_config('app.skip_order_delete_stock', '1', true);
+    PERFORM set_config('app.skip_order_delete_vouchers', '1', true);
     DELETE FROM public.orders
     WHERE id = ANY(v_order_ids);
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
+    PERFORM set_config('app.skip_order_delete_stock', '0', true);
+    PERFORM set_config('app.skip_order_delete_vouchers', '0', true);
 
     IF v_affected_product_ids IS NOT NULL THEN
         FOREACH v_prod_id IN ARRAY v_affected_product_ids
         LOOP
             PERFORM public.refresh_product_ordered_quantity(v_prod_id);
-        END LOOP;
-    END IF;
-
-    IF v_affected_customer_ids IS NOT NULL THEN
-        FOREACH v_cust_id IN ARRAY v_affected_customer_ids
-        LOOP
-            SELECT
-                COUNT(*)::INTEGER,
-                COALESCE(SUM(total_amount), 0),
-                MAX(created_at)
-            INTO v_total_orders, v_total_spent, v_last_order_at
-            FROM public.orders
-            WHERE customer_id = v_cust_id
-              AND COALESCE(status, 'pending') <> 'cancelled';
-
-            UPDATE public.customers
-            SET
-                total_orders = COALESCE(v_total_orders, 0),
-                total_spent = COALESCE(v_total_spent, 0),
-                last_order_at = COALESCE(v_last_order_at, last_order_at)
-            WHERE id = v_cust_id;
         END LOOP;
     END IF;
 
@@ -3757,6 +4047,7 @@ DECLARE
     v_adjusted_products INTEGER := 0;
     v_deleted_vouchers INTEGER := 0;
     v_prod RECORD;
+    v_cv RECORD;
 BEGIN
     v_role := public.current_app_role();
     IF auth.uid() IS NULL OR v_role IS DISTINCT FROM 'admin' THEN
@@ -3779,23 +4070,32 @@ BEGIN
     IF COALESCE(p_adjust_stock, false) THEN
         FOR v_prod IN
             SELECT
+                po.id AS po_id,
+                po.po_code,
                 COALESCE(poi.product_id, p.id) AS resolved_product_id,
                 SUM(
                     GREATEST(COALESCE(poi.quantity, 0), 0)
                     * GREATEST(COALESCE(poi.conversion_factor, 1), 0.01)
                 ) AS revert_qty
             FROM public.purchase_order_items poi
+            JOIN public.purchase_orders po ON po.id = poi.purchase_order_id
             LEFT JOIN public.products p
                 ON poi.product_id IS NULL
                AND NULLIF(TRIM(poi.sku), '') IS NOT NULL
                AND UPPER(p.sku) = UPPER(TRIM(poi.sku))
             WHERE poi.purchase_order_id = ANY(v_po_ids)
               AND COALESCE(poi.product_id, p.id) IS NOT NULL
-            GROUP BY COALESCE(poi.product_id, p.id)
+            GROUP BY po.id, po.po_code, COALESCE(poi.product_id, p.id)
         LOOP
             IF COALESCE(v_prod.revert_qty, 0) > 0 THEN
+                PERFORM set_config('app.stock_movement_type', 'order_edit_adjust', true);
+                PERFORM set_config('app.stock_ref_type', 'purchase_order', true);
+                PERFORM set_config('app.stock_ref_id', v_prod.po_id::text, true);
+                PERFORM set_config('app.stock_ref_code', COALESCE(v_prod.po_code, ''), true);
+                PERFORM set_config('app.stock_note', 'Hoàn tác tồn kho do xóa phiếu nhập hàng loạt ' || COALESCE(v_prod.po_code, ''), true);
+
                 UPDATE public.products
-                SET stock_quantity = GREATEST(stock_quantity - v_prod.revert_qty, 0)
+                SET stock_quantity = stock_quantity - v_prod.revert_qty
                 WHERE id = v_prod.resolved_product_id;
                 v_adjusted_products := v_adjusted_products + 1;
             END IF;
@@ -3803,14 +4103,24 @@ BEGIN
     END IF;
 
     IF COALESCE(p_delete_linked_vouchers, true) THEN
-        DELETE FROM public.cash_vouchers
-        WHERE purchase_order_id = ANY(v_po_ids);
-        GET DIAGNOSTICS v_deleted_vouchers = ROW_COUNT;
+        FOR v_cv IN
+            SELECT id
+            FROM public.cash_vouchers
+            WHERE purchase_order_id = ANY(v_po_ids)
+            ORDER BY CASE WHEN voucher_type = 'receipt' THEN 0 ELSE 1 END, created_at DESC
+        LOOP
+            PERFORM public.delete_cash_voucher(v_cv.id);
+            v_deleted_vouchers := v_deleted_vouchers + 1;
+        END LOOP;
     END IF;
 
+    PERFORM set_config('app.skip_po_delete_stock', '1', true);
+    PERFORM set_config('app.skip_po_delete_vouchers', '1', true);
     DELETE FROM public.purchase_orders
     WHERE id = ANY(v_po_ids);
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
+    PERFORM set_config('app.skip_po_delete_stock', '0', true);
+    PERFORM set_config('app.skip_po_delete_vouchers', '0', true);
 
     RETURN jsonb_build_object(
         'deleted_count', v_deleted_count,

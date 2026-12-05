@@ -45,7 +45,9 @@ import {
   formatDateTimeLocalInput,
   generateVoucherCode,
   getAllowedVoucherCategoriesForRole,
+  getOrderPaidAmount,
   getOrderRemainingDebt,
+  getPurchaseOrderPaidAmount,
   getPurchaseOrderRemainingDebt,
 } from '../utils/adminLogic';
 import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
@@ -216,21 +218,29 @@ export function CashbookAdminPanel({
     category === 'supplier_debt' ||
     category === 'purchase_expense' ||
     category === 'supplier_refund';
+  const isCustomerRefundCategory = category === 'customer_refund';
+  const isSupplierRefundCategory = category === 'supplier_refund';
 
-  const unpaidOrdersForCustomer = useMemo(() => {
+  const selectableOrdersForModal = useMemo(() => {
     return orders.filter((o) => {
       if (o.status === 'cancelled') return false;
       if (customerId && o.customerId !== customerId) return false;
+      if (isCustomerRefundCategory) {
+        return getOrderPaidAmount(o) > 0 || o.isPaid;
+      }
       return getOrderRemainingDebt(o) > 0;
     });
-  }, [orders, customerId]);
+  }, [orders, customerId, isCustomerRefundCategory]);
 
-  const unpaidPosForSupplier = useMemo(() => {
+  const selectablePosForModal = useMemo(() => {
     return purchaseOrders.filter((po) => {
       if (supplierId && po.supplierId !== supplierId) return false;
+      if (isSupplierRefundCategory) {
+        return getPurchaseOrderPaidAmount(po) > 0 || po.isPaid;
+      }
       return getPurchaseOrderRemainingDebt(po) > 0;
     });
-  }, [purchaseOrders, supplierId]);
+  }, [purchaseOrders, supplierId, isSupplierRefundCategory]);
 
   const filteredVouchers = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
@@ -1182,9 +1192,13 @@ export function CashbookAdminPanel({
                   <select
                     id="voucher-category-select"
                     value={category}
-                    onChange={(e) =>
-                      setCategory(e.target.value as CashVoucherCategory)
-                    }
+                    onChange={(e) => {
+                      const nextCategory = e.target.value as CashVoucherCategory;
+                      setCategory(nextCategory);
+                      setOrderId('');
+                      setPurchaseOrderId('');
+                      setRelatedCode('');
+                    }}
                     className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                   >
                     {allowedCategoriesForModal.map((cat) => (
@@ -1224,7 +1238,9 @@ export function CashbookAdminPanel({
                       htmlFor="voucher-customer-select"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      Chọn khách hàng (để tự động trừ công nợ)
+                      {isCustomerRefundCategory
+                        ? 'Chọn khách hàng được hoàn tiền'
+                        : 'Chọn khách hàng (để tự động trừ công nợ)'}
                     </label>
                     <select
                       id="voucher-customer-select"
@@ -1236,9 +1252,12 @@ export function CashbookAdminPanel({
                         const c = customers.find((item) => item.id === nextId);
                         if (c) {
                           setCounterpartyName(c.fullName || c.phone);
-                          const debt = customerDebtMap.get(c.id)?.debtAmount ?? 0;
-                          if (debt > 0 && !amountInput) {
-                            setAmountInput(String(debt));
+                          if (!isCustomerRefundCategory) {
+                            const debt =
+                              customerDebtMap.get(c.id)?.debtAmount ?? 0;
+                            if (debt > 0 && !amountInput) {
+                              setAmountInput(String(debt));
+                            }
                           }
                         }
                       }}
@@ -1257,13 +1276,15 @@ export function CashbookAdminPanel({
                     </select>
                   </div>
 
-                  {unpaidOrdersForCustomer.length > 0 && (
+                  {selectableOrdersForModal.length > 0 && (
                     <div>
                       <label
                         htmlFor="voucher-order-select"
                         className="block text-xs font-medium text-slate-700 mb-1"
                       >
-                        Gắn trực tiếp vào đơn hàng chưa trả hết (tùy chọn)
+                        {isCustomerRefundCategory
+                          ? 'Gắn vào đơn hàng cần hoàn tiền (tùy chọn)'
+                          : 'Gắn trực tiếp vào đơn hàng chưa trả hết (tùy chọn)'}
                       </label>
                       <select
                         id="voucher-order-select"
@@ -1274,8 +1295,12 @@ export function CashbookAdminPanel({
                           const ord = orders.find((o) => o.id === nextOrderId);
                           if (ord) {
                             setRelatedCode(ord.orderCode);
-                            const rem = getOrderRemainingDebt(ord);
-                            if (rem > 0) setAmountInput(String(rem));
+                            const targetAmount = isCustomerRefundCategory
+                              ? getOrderPaidAmount(ord)
+                              : getOrderRemainingDebt(ord);
+                            if (targetAmount > 0) {
+                              setAmountInput(String(targetAmount));
+                            }
                             if (!counterpartyName) {
                               setCounterpartyName(ord.customerName || ord.phone);
                             }
@@ -1284,11 +1309,15 @@ export function CashbookAdminPanel({
                         className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
                       >
                         <option value="">
-                          -- Tự động phân bổ các đơn cũ nhất của khách --
+                          {isCustomerRefundCategory
+                            ? '-- Không gắn đơn cụ thể (chi hoàn tiền chung) --'
+                            : '-- Tự động phân bổ các đơn cũ nhất của khách --'}
                         </option>
-                        {unpaidOrdersForCustomer.map((o) => (
+                        {selectableOrdersForModal.map((o) => (
                           <option key={o.id ?? o.orderCode} value={o.id ?? ''}>
-                            {o.orderCode} · Còn nợ {formatVnd(getOrderRemainingDebt(o))}
+                            {isCustomerRefundCategory
+                              ? `${o.orderCode} · Đã thu ${formatVnd(getOrderPaidAmount(o))}`
+                              : `${o.orderCode} · Còn nợ ${formatVnd(getOrderRemainingDebt(o))}`}
                           </option>
                         ))}
                       </select>
@@ -1304,7 +1333,9 @@ export function CashbookAdminPanel({
                       htmlFor="voucher-supplier-select"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      Chọn nhà cung cấp (để tự động trừ nợ NCC)
+                      {isSupplierRefundCategory
+                        ? 'Chọn nhà cung cấp hoàn tiền'
+                        : 'Chọn nhà cung cấp (để tự động trừ nợ NCC)'}
                     </label>
                     <select
                       id="voucher-supplier-select"
@@ -1316,9 +1347,12 @@ export function CashbookAdminPanel({
                         const s = suppliers.find((item) => item.id === nextId);
                         if (s) {
                           setCounterpartyName(s.name);
-                          const debt = supplierDebtMap.get(s.id)?.debtAmount ?? 0;
-                          if (debt > 0 && !amountInput) {
-                            setAmountInput(String(debt));
+                          if (!isSupplierRefundCategory) {
+                            const debt =
+                              supplierDebtMap.get(s.id)?.debtAmount ?? 0;
+                            if (debt > 0 && !amountInput) {
+                              setAmountInput(String(debt));
+                            }
                           }
                         }
                       }}
@@ -1337,13 +1371,15 @@ export function CashbookAdminPanel({
                     </select>
                   </div>
 
-                  {unpaidPosForSupplier.length > 0 && (
+                  {selectablePosForModal.length > 0 && (
                     <div>
                       <label
                         htmlFor="voucher-po-select"
                         className="block text-xs font-medium text-slate-700 mb-1"
                       >
-                        Gắn vào phiếu nhập hàng (tùy chọn)
+                        {isSupplierRefundCategory
+                          ? 'Gắn vào phiếu nhập hàng được NCC hoàn tiền (tùy chọn)'
+                          : 'Gắn vào phiếu nhập hàng (tùy chọn)'}
                       </label>
                       <select
                         id="voucher-po-select"
@@ -1354,8 +1390,12 @@ export function CashbookAdminPanel({
                           const po = purchaseOrders.find((p) => p.id === nextPoId);
                           if (po) {
                             setRelatedCode(po.poCode);
-                            const rem = getPurchaseOrderRemainingDebt(po);
-                            if (rem > 0) setAmountInput(String(rem));
+                            const targetAmount = isSupplierRefundCategory
+                              ? getPurchaseOrderPaidAmount(po)
+                              : getPurchaseOrderRemainingDebt(po);
+                            if (targetAmount > 0) {
+                              setAmountInput(String(targetAmount));
+                            }
                             if (!counterpartyName) {
                               setCounterpartyName(po.supplierName);
                             }
@@ -1364,11 +1404,15 @@ export function CashbookAdminPanel({
                         className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
                       >
                         <option value="">
-                          -- Tự động phân bổ theo phiếu cũ nhất --
+                          {isSupplierRefundCategory
+                            ? '-- Không gắn phiếu nhập cụ thể --'
+                            : '-- Tự động phân bổ theo phiếu cũ nhất --'}
                         </option>
-                        {unpaidPosForSupplier.map((po) => (
+                        {selectablePosForModal.map((po) => (
                           <option key={po.id ?? po.poCode} value={po.id ?? ''}>
-                            {po.poCode} · Còn nợ {formatVnd(getPurchaseOrderRemainingDebt(po))}
+                            {isSupplierRefundCategory
+                              ? `${po.poCode} · Đã trả ${formatVnd(getPurchaseOrderPaidAmount(po))}`
+                              : `${po.poCode} · Còn nợ ${formatVnd(getPurchaseOrderRemainingDebt(po))}`}
                           </option>
                         ))}
                       </select>
