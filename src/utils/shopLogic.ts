@@ -889,16 +889,18 @@ export function validateCheckoutForm(
   options: ValidateCheckoutOptions = {},
 ): CheckoutErrors {
   const errors: CheckoutErrors = {};
-  const cleanPhone = form.phone.replace(/[\s.-]/g, '');
+  const cleanPhone = normalizeCustomerPhoneInput(form.phone);
   const trimmedAddress = form.address.trim();
   const minAddressLength = options.minAddressLength ?? 4;
 
   if (cleanPhone.length === 0) {
     if (!options.allowEmptyPhone) {
-      errors.phone = 'Số điện thoại cần bắt đầu bằng 0 và gồm 10–11 chữ số.';
+      errors.phone =
+        'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.';
     }
-  } else if (!/^0\d{9,10}$/.test(cleanPhone)) {
-    errors.phone = 'Số điện thoại cần bắt đầu bằng 0 và gồm 10–11 chữ số.';
+  } else if (!isValidCustomerPhoneInput(form.phone)) {
+    errors.phone =
+      'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.';
   }
 
   if (
@@ -1196,3 +1198,101 @@ export function buildCategorySidebarTree(
   }));
 }
 
+export function splitPhoneTokens(raw: string): string[] {
+  return raw
+    .split(/[,;/]+/)
+    .map((part) => part.replace(/[\s.-]/g, '').trim())
+    .filter(Boolean);
+}
+
+export function normalizePhoneToken(
+  token: string,
+  autoPrependZero: boolean = false,
+): string {
+  const stripped = token.replace(/[\s.-]/g, '').trim();
+  if (!stripped) return '';
+  if (autoPrependZero && /^[235789]\d{8}$/.test(stripped)) {
+    return `0${stripped}`;
+  }
+  return stripped;
+}
+
+export function isValidSinglePhoneToken(token: string): boolean {
+  const stripped = token.replace(/[\s.-]/g, '').trim();
+  return /^\d{10}$/.test(stripped) || /^0\d{8,10}$/.test(stripped);
+}
+
+export function normalizeCustomerPhoneInput(
+  raw: string,
+  options: { autoPrependZero?: boolean } = {},
+): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const autoPrependZero = Boolean(options.autoPrependZero);
+  const parts = trimmed.split(/([,;/]+)/);
+  let normalized = '';
+  let lastSep = '';
+
+  for (const part of parts) {
+    if (/^[,;/]+$/.test(part)) {
+      if (normalized.length > 0) {
+        lastSep = part[0];
+      }
+      continue;
+    }
+    const token = normalizePhoneToken(part, autoPrependZero);
+    if (!token) continue;
+    if (normalized.length > 0) {
+      normalized += lastSep || ',';
+      lastSep = '';
+    }
+    normalized += token;
+  }
+
+  return normalized;
+}
+
+export function isValidCustomerPhoneInput(
+  raw: string,
+  options: { autoPrependZero?: boolean; maxPhones?: number } = {},
+): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (!/^[\d\s.\-,;/]+$/.test(trimmed)) return false;
+
+  const rawSegments = trimmed
+    .replace(/^[,;/\s]+|[,;/\s]+$/g, '')
+    .split(/[,;/]/);
+  if (
+    rawSegments.length === 0 ||
+    rawSegments.some((seg) => seg.replace(/[\s.-]/g, '').trim().length === 0)
+  ) {
+    return false;
+  }
+
+  const normalized = normalizeCustomerPhoneInput(trimmed, {
+    autoPrependZero: options.autoPrependZero,
+  });
+  if (!normalized) return false;
+
+  const maxPhones = options.maxPhones ?? 2;
+  const tokens = splitPhoneTokens(normalized);
+  return (
+    tokens.length >= 1 &&
+    tokens.length <= maxPhones &&
+    tokens.every((token) => isValidSinglePhoneToken(token))
+  );
+}
+
+export function customerPhoneMatchesQuery(
+  customerPhone: string,
+  queryPhone: string,
+): boolean {
+  const cleanCust = normalizeCustomerPhoneInput(customerPhone);
+  const cleanQuery = normalizeCustomerPhoneInput(queryPhone);
+  if (!cleanCust || !cleanQuery) return false;
+  if (cleanCust === cleanQuery) return true;
+  const custTokens = splitPhoneTokens(cleanCust);
+  const queryTokens = splitPhoneTokens(cleanQuery);
+  return queryTokens.some((qt) => custTokens.includes(qt));
+}

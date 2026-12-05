@@ -37,7 +37,12 @@ import {
   CUSTOMER_GROUP_OPTIONS,
   getOrderRemainingDebt,
 } from '../utils/adminLogic';
-import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  formatVnd,
+  isValidCustomerPhoneInput,
+  normalizeCustomerPhoneInput,
+  normalizeVietnameseText,
+} from '../utils/shopLogic';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
 
 interface CustomersAdminPanelProps {
@@ -254,9 +259,11 @@ export function CustomersAdminPanel({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
-    const cleanPhone = form.phone.replace(/[\s.-]/g, '').trim();
-    if (!/^0\d{9,10}$/.test(cleanPhone)) {
-      setFormError('Số điện thoại cần bắt đầu bằng 0 và gồm 10–11 chữ số.');
+    const cleanPhone = normalizeCustomerPhoneInput(form.phone);
+    if (!isValidCustomerPhoneInput(form.phone)) {
+      setFormError(
+        'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.',
+      );
       return;
     }
 
@@ -366,9 +373,11 @@ export function CustomersAdminPanel({
   const handleConfirmMerge = async (e: FormEvent) => {
     e.preventDefault();
     if (!mergeForm) return;
-    const cleanPhone = mergeForm.phone.replace(/[\s.-]/g, '').trim();
-    if (!/^0\d{9,10}$/.test(cleanPhone)) {
-      setMergeError('Số điện thoại hồ sơ chính cần bắt đầu bằng 0 và gồm 10–11 chữ số.');
+    const cleanPhone = normalizeCustomerPhoneInput(mergeForm.phone);
+    if (!isValidCustomerPhoneInput(mergeForm.phone)) {
+      setMergeError(
+        'Số điện thoại hồ sơ chính cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.',
+      );
       return;
     }
 
@@ -1039,7 +1048,7 @@ export function CustomersAdminPanel({
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, phone: e.target.value }))
                     }
-                    placeholder="0916319452"
+                    placeholder="0916319452 hoặc 0916319452 / 0987654321"
                     className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>

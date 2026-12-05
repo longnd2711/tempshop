@@ -20,6 +20,7 @@ import {
   calculateCartSummary,
   clampCartQuantity,
   clearSavedGuestCheckout,
+  customerPhoneMatchesQuery,
   formatVnd,
   generateOrderCode,
   getNextDailyOrderSequence,
@@ -222,7 +223,11 @@ export function CartDrawer({
     if (!isAuthenticated || customers.length === 0) return null;
     const clean = form.phone.replace(/[\s.-]/g, '').trim();
     if (clean.length < 4) return null;
-    return customers.find((c) => c.phone === clean) ?? null;
+    return (
+      customers.find(
+        (c) => c.phone === clean || customerPhoneMatchesQuery(c.phone, clean),
+      ) ?? null
+    );
   }, [isAuthenticated, customers, form.phone]);
 
   if (!isOpen) return null;

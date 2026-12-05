@@ -412,6 +412,25 @@ CREATE POLICY "Manager and Admin full access on product_tier_prices"
 -- ============================================================================
 -- 04. Bảng Khách hàng (customers)
 -- ============================================================================
+CREATE OR REPLACE FUNCTION public.normalize_customer_phone(p_raw TEXT)
+RETURNS TEXT
+LANGUAGE SQL
+IMMUTABLE
+AS $$
+    SELECT REGEXP_REPLACE(COALESCE(TRIM(p_raw), ''), '[\s.-]', '', 'g');
+$$;
+
+CREATE OR REPLACE FUNCTION public.customer_phone_tokens(p_raw TEXT)
+RETURNS TEXT[]
+LANGUAGE SQL
+IMMUTABLE
+AS $$
+    SELECT ARRAY_REMOVE(
+        REGEXP_SPLIT_TO_ARRAY(public.normalize_customer_phone(p_raw), '[,;/]+'),
+        ''
+    );
+$$;
+
 CREATE TABLE public.customers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     phone TEXT NOT NULL DEFAULT '',
@@ -434,6 +453,9 @@ CREATE TABLE public.customers (
 
 CREATE INDEX idx_customers_phone ON public.customers(phone);
 CREATE UNIQUE INDEX uq_customers_nonempty_phone ON public.customers(phone) WHERE phone <> '';
+CREATE INDEX idx_customers_phone_tokens
+    ON public.customers USING GIN (public.customer_phone_tokens(phone))
+    WHERE phone <> '';
 CREATE INDEX idx_customers_fullname_empty_phone ON public.customers(LOWER(full_name)) WHERE phone = '';
 CREATE INDEX idx_customers_last_order ON public.customers(last_order_at DESC);
 CREATE INDEX idx_customers_area ON public.customers(area);
@@ -1688,7 +1710,7 @@ BEGIN
         RAISE EXCEPTION 'Thiếu mã đơn hàng';
     END IF;
 
-    v_clean_phone := REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g');
+    v_clean_phone := public.normalize_customer_phone(p_phone);
     v_clean_name := COALESCE(TRIM(p_customer_name), '');
     v_clean_address := COALESCE(TRIM(p_address), '');
     v_clean_payment := CASE
@@ -1779,27 +1801,50 @@ BEGIN
     END IF;
 
     IF v_customer_id IS NULL AND v_clean_phone <> '' THEN
-        v_merged_address := public.merge_customer_addresses('', v_clean_address);
-        INSERT INTO public.customers (
-            phone, full_name, default_address, total_orders, total_spent
-        )
-        VALUES (
-            v_clean_phone,
-            CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
-            v_merged_address,
-            0,
-            0
-        )
-        ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
-            full_name = COALESCE(
-                NULLIF(CASE WHEN LOWER(EXCLUDED.full_name) = 'khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
-                public.customers.full_name
-            ),
-            default_address = public.merge_customer_addresses(
-                public.customers.default_address,
-                EXCLUDED.default_address
+        SELECT id INTO v_customer_id
+        FROM public.customers
+        WHERE phone <> ''
+          AND (
+            public.normalize_customer_phone(phone) = v_clean_phone
+            OR public.customer_phone_tokens(phone) && public.customer_phone_tokens(v_clean_phone)
+          )
+        ORDER BY
+          CASE WHEN public.normalize_customer_phone(phone) = v_clean_phone THEN 0 ELSE 1 END,
+          updated_at DESC
+        LIMIT 1;
+
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                full_name = COALESCE(
+                    NULLIF(CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END, ''),
+                    full_name
+                ),
+                default_address = public.merge_customer_addresses(default_address, v_clean_address)
+            WHERE id = v_customer_id;
+        ELSE
+            v_merged_address := public.merge_customer_addresses('', v_clean_address);
+            INSERT INTO public.customers (
+                phone, full_name, default_address, total_orders, total_spent
             )
-        RETURNING id INTO v_customer_id;
+            VALUES (
+                v_clean_phone,
+                CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
+                v_merged_address,
+                0,
+                0
+            )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                full_name = COALESCE(
+                    NULLIF(CASE WHEN LOWER(EXCLUDED.full_name) = 'khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
+                    public.customers.full_name
+                ),
+                default_address = public.merge_customer_addresses(
+                    public.customers.default_address,
+                    EXCLUDED.default_address
+                )
+            RETURNING id INTO v_customer_id;
+        END IF;
     ELSIF v_customer_id IS NULL AND v_is_staff AND v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
         FROM public.customers
@@ -2082,7 +2127,7 @@ BEGIN
     END;
     v_next_stock_deducted := (v_status <> 'cancelled');
 
-    v_clean_phone := REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g');
+    v_clean_phone := public.normalize_customer_phone(p_phone);
     v_clean_name := COALESCE(TRIM(p_customer_name), '');
     v_clean_address := COALESCE(TRIM(p_address), '');
     v_clean_payment := CASE
@@ -2107,26 +2152,49 @@ BEGIN
             WHERE id = v_customer_id;
         END IF;
     ELSIF v_clean_phone <> '' THEN
-        INSERT INTO public.customers (
-            phone, full_name, default_address, total_orders, total_spent
-        )
-        VALUES (
-            v_clean_phone,
-            CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
-            public.merge_customer_addresses('', v_clean_address),
-            0,
-            0
-        )
-        ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
-            full_name = COALESCE(
-                NULLIF(CASE WHEN LOWER(EXCLUDED.full_name) = 'khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
-                public.customers.full_name
-            ),
-            default_address = public.merge_customer_addresses(
-                public.customers.default_address,
-                EXCLUDED.default_address
+        SELECT id INTO v_customer_id
+        FROM public.customers
+        WHERE phone <> ''
+          AND (
+            public.normalize_customer_phone(phone) = v_clean_phone
+            OR public.customer_phone_tokens(phone) && public.customer_phone_tokens(v_clean_phone)
+          )
+        ORDER BY
+          CASE WHEN public.normalize_customer_phone(phone) = v_clean_phone THEN 0 ELSE 1 END,
+          updated_at DESC
+        LIMIT 1;
+
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                full_name = COALESCE(
+                    NULLIF(CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END, ''),
+                    full_name
+                ),
+                default_address = public.merge_customer_addresses(default_address, v_clean_address)
+            WHERE id = v_customer_id;
+        ELSE
+            INSERT INTO public.customers (
+                phone, full_name, default_address, total_orders, total_spent
             )
-        RETURNING id INTO v_customer_id;
+            VALUES (
+                v_clean_phone,
+                CASE WHEN LOWER(v_clean_name) = 'khách lẻ' THEN '' ELSE v_clean_name END,
+                public.merge_customer_addresses('', v_clean_address),
+                0,
+                0
+            )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                full_name = COALESCE(
+                    NULLIF(CASE WHEN LOWER(EXCLUDED.full_name) = 'khách lẻ' THEN '' ELSE EXCLUDED.full_name END, ''),
+                    public.customers.full_name
+                ),
+                default_address = public.merge_customer_addresses(
+                    public.customers.default_address,
+                    EXCLUDED.default_address
+                )
+            RETURNING id INTO v_customer_id;
+        END IF;
     ELSIF v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
         FROM public.customers
@@ -2397,7 +2465,7 @@ BEGIN
         ELSE 'confirmed'
     END;
 
-    v_clean_phone := REGEXP_REPLACE(COALESCE(TRIM(p_phone), ''), '[\s.-]', '', 'g');
+    v_clean_phone := public.normalize_customer_phone(p_phone);
     v_clean_name := COALESCE(NULLIF(TRIM(p_customer_name), ''), 'Khách sỉ');
     v_clean_address := COALESCE(TRIM(p_address), '');
     v_clean_payment := CASE
@@ -2416,24 +2484,45 @@ BEGIN
     END IF;
 
     IF v_customer_id IS NULL AND v_clean_phone <> '' THEN
-        INSERT INTO public.customers (
-            phone, full_name, default_address, customer_group, default_price_tier_id,
-            total_orders, total_spent
-        )
-        VALUES (
-            v_clean_phone,
-            CASE WHEN v_clean_name = 'Khách sỉ' THEN '' ELSE v_clean_name END,
-            public.merge_customer_addresses('', v_clean_address),
-            'Khách sỉ',
-            v_tier_id,
-            0,
-            0
-        )
-        ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
-            full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), public.customers.full_name),
-            default_address = public.merge_customer_addresses(public.customers.default_address, EXCLUDED.default_address),
-            default_price_tier_id = COALESCE(public.customers.default_price_tier_id, v_tier_id)
-        RETURNING id INTO v_customer_id;
+        SELECT id INTO v_customer_id
+        FROM public.customers
+        WHERE phone <> ''
+          AND (
+            public.normalize_customer_phone(phone) = v_clean_phone
+            OR public.customer_phone_tokens(phone) && public.customer_phone_tokens(v_clean_phone)
+          )
+        ORDER BY
+          CASE WHEN public.normalize_customer_phone(phone) = v_clean_phone THEN 0 ELSE 1 END,
+          updated_at DESC
+        LIMIT 1;
+
+        IF v_customer_id IS NOT NULL THEN
+            UPDATE public.customers
+            SET
+                full_name = COALESCE(NULLIF(CASE WHEN v_clean_name = 'Khách sỉ' THEN '' ELSE v_clean_name END, ''), full_name),
+                default_address = public.merge_customer_addresses(default_address, v_clean_address),
+                default_price_tier_id = COALESCE(default_price_tier_id, v_tier_id)
+            WHERE id = v_customer_id;
+        ELSE
+            INSERT INTO public.customers (
+                phone, full_name, default_address, customer_group, default_price_tier_id,
+                total_orders, total_spent
+            )
+            VALUES (
+                v_clean_phone,
+                CASE WHEN v_clean_name = 'Khách sỉ' THEN '' ELSE v_clean_name END,
+                public.merge_customer_addresses('', v_clean_address),
+                'Khách sỉ',
+                v_tier_id,
+                0,
+                0
+            )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), public.customers.full_name),
+                default_address = public.merge_customer_addresses(public.customers.default_address, EXCLUDED.default_address),
+                default_price_tier_id = COALESCE(public.customers.default_price_tier_id, v_tier_id)
+            RETURNING id INTO v_customer_id;
+        END IF;
     END IF;
 
     INSERT INTO public.orders (
@@ -2986,11 +3075,8 @@ BEGIN
     WHERE customer_id = p_primary_id
       AND COALESCE(status, 'pending') <> 'cancelled';
 
-    v_next_phone := REGEXP_REPLACE(
-        COALESCE(NULLIF(TRIM(COALESCE(p_merged->>'phone', '')), ''), v_primary.phone),
-        '[\s.-]',
-        '',
-        'g'
+    v_next_phone := public.normalize_customer_phone(
+        COALESCE(NULLIF(TRIM(COALESCE(p_merged->>'phone', '')), ''), v_primary.phone)
     );
 
     UPDATE public.customers

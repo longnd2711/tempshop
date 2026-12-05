@@ -14,7 +14,11 @@ import {
 import { updateAdminUserProfile } from '../lib/supabaseAdmin';
 import type { AdminUser, UserProfileRecord, UserRole } from '../types/shop';
 import { canManageUsers } from '../utils/adminLogic';
-import { normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  isValidCustomerPhoneInput,
+  normalizeCustomerPhoneInput,
+  normalizeVietnameseText,
+} from '../utils/shopLogic';
 
 interface UsersAdminPanelProps {
   users: UserProfileRecord[];
@@ -92,10 +96,10 @@ export function UsersAdminPanel({
     e.preventDefault();
     if (!editingForm) return;
 
-    const cleanPhone = editingForm.phone.replace(/[\s.-]/g, '').trim();
-    if (cleanPhone.length > 0 && !/^0\d{9,10}$/.test(cleanPhone)) {
+    const cleanPhone = normalizeCustomerPhoneInput(editingForm.phone);
+    if (cleanPhone.length > 0 && !isValidCustomerPhoneInput(editingForm.phone)) {
       setFormError(
-        'Số điện thoại không hợp lệ (cần bắt đầu bằng 0 và gồm 10–11 chữ số, hoặc để trống).',
+        'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), tối đa 2 số cách nhau bởi dấu , ; / hoặc để trống.',
       );
       return;
     }

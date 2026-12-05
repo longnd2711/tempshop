@@ -67,6 +67,7 @@ import {
   type PosIncompleteOrderFilter,
 } from '../utils/posLogic';
 import {
+  customerPhoneMatchesQuery,
   formatVnd,
   getNextDailyOrderSequence,
   normalizeCategoryKey,
@@ -283,7 +284,11 @@ export function StaffPosPanel({
       if (byId) return byId;
     }
     if (cleanPhone.length >= 4) {
-      return customers.find((c) => c.phone === cleanPhone) ?? null;
+      return (
+        customers.find(
+          (c) => c.phone === cleanPhone || customerPhoneMatchesQuery(c.phone, cleanPhone),
+        ) ?? null
+      );
     }
     return null;
   }, [customers, activeTab.customerId, activeTab.phone]);

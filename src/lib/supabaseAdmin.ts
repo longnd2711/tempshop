@@ -8,7 +8,11 @@ import {
   normalizeExtraFees,
   sumExtraFees,
 } from '../utils/adminLogic';
-import { sortProductsByNewest } from '../utils/shopLogic';
+import {
+  customerPhoneMatchesQuery,
+  normalizeCustomerPhoneInput,
+  sortProductsByNewest,
+} from '../utils/shopLogic';
 import { mergeCustomerAddresses } from '../utils/posLogic';
 import { DEFAULT_PRICE_TIERS } from '../utils/wholesaleLogic';
 import type {
@@ -315,7 +319,7 @@ export async function upsertAdminCustomer(
 
   try {
     const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
-    const cleanPhone = input.phone.replace(/[\s.-]/g, '').trim();
+    const cleanPhone = normalizeCustomerPhoneInput(input.phone);
     const cleanNullable = (val?: string | null) => {
       const trimmed = (val ?? '').trim();
       return trimmed.length > 0 ? trimmed : null;
@@ -413,7 +417,7 @@ export async function upsertPosCustomerInSupabase(input: {
   address: string;
 }): Promise<{ customer?: CustomerRecord; errorMessage?: string }> {
   const cleanName = input.fullName.trim();
-  const cleanPhone = input.phone.replace(/[\s.-]/g, '').trim();
+  const cleanPhone = normalizeCustomerPhoneInput(input.phone);
   const cleanAddress = input.address.trim();
 
   if (!cleanName && !cleanPhone) {
@@ -448,6 +452,24 @@ export async function upsertPosCustomerInSupabase(input: {
         .maybeSingle();
       if (data) {
         existingRow = data as Record<string, unknown>;
+      } else {
+        const { data: candidates } = await supabase
+          .from(customersTable)
+          .select('*')
+          .neq('phone', '')
+          .ilike('phone', `%${cleanPhone.split(/[,;/]+/)[0] || cleanPhone}%`)
+          .limit(10);
+        if (Array.isArray(candidates)) {
+          const tokenMatch = candidates.find((row) =>
+            customerPhoneMatchesQuery(
+              String((row as Record<string, unknown>).phone ?? ''),
+              cleanPhone,
+            ),
+          );
+          if (tokenMatch) {
+            existingRow = tokenMatch as Record<string, unknown>;
+          }
+        }
       }
     }
 

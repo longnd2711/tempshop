@@ -8,6 +8,7 @@ import {
   clampOrderQuantity,
   clearSavedGuestCheckout,
   compareProductsByPopularCombined,
+  customerPhoneMatchesQuery,
   decodeRfc4648Base32,
   DEFAULT_SORT_OPTION,
   encodeRfc4648Base32,
@@ -23,8 +24,10 @@ import {
   getNextDailyOrderSequence,
   getProductActivityTimestamp,
   isProductFeatured,
+  isValidCustomerPhoneInput,
   loadSavedGuestCheckout,
   MAX_ORDER_QUANTITY,
+  normalizeCustomerPhoneInput,
   normalizeVietnameseText,
   resolveMatchingCategory,
   saveGuestCheckout,
@@ -5059,3 +5062,96 @@ test('cross-table cashbook refund deduction, deletion reversal, and auto-voucher
     150000,
   );
 });
+
+test('10-digit phones and dual phones separated by , ; / are accepted across helpers, checkout, and Excel customer import', () => {
+  assert.equal(isValidCustomerPhoneInput('0912345678'), true);
+  assert.equal(isValidCustomerPhoneInput('1900123456'), true);
+  assert.equal(isValidCustomerPhoneInput('8491234567'), true);
+  assert.equal(isValidCustomerPhoneInput('9123456789'), true);
+  assert.equal(normalizeCustomerPhoneInput('9123456789', { autoPrependZero: true }), '9123456789');
+  assert.equal(normalizeCustomerPhoneInput('912345678', { autoPrependZero: true }), '0912345678');
+  assert.equal(normalizeCustomerPhoneInput('243812345', { autoPrependZero: true }), '0243812345');
+
+  assert.equal(isValidCustomerPhoneInput('0912.345.678, 0987-654-321'), true);
+  assert.equal(
+    normalizeCustomerPhoneInput('0912.345.678, 0987-654-321'),
+    '0912345678,0987654321',
+  );
+  assert.equal(isValidCustomerPhoneInput('0912345678; 0987654321'), true);
+  assert.equal(isValidCustomerPhoneInput('0912345678 / 1900123456'), true);
+  assert.equal(
+    normalizeCustomerPhoneInput('0912345678 / 987654321', { autoPrependZero: true }),
+    '0912345678/0987654321',
+  );
+
+  // Reject malformed inputs and >2 phones
+  assert.equal(isValidCustomerPhoneInput('12345'), false);
+  assert.equal(isValidCustomerPhoneInput('0912345678, abc'), false);
+  assert.equal(isValidCustomerPhoneInput('0912345678,,0987654321'), false);
+  assert.equal(isValidCustomerPhoneInput('0912345678, 0987654321, 0901112223'), false);
+
+  // Token matching
+  assert.equal(customerPhoneMatchesQuery('0912345678/0987654321', '0987654321'), true);
+  assert.equal(customerPhoneMatchesQuery('0912345678/0987654321', '0900000000'), false);
+
+  // validateCheckoutForm allows 10-digit and dual phones
+  assert.deepEqual(
+    validateCheckoutForm({
+      customerName: 'Công ty ABC',
+      phone: '0912345678 / 0987654321',
+      address: 'CT2 Green Star',
+      note: '',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'transfer',
+    }),
+    {},
+  );
+  assert.deepEqual(
+    validateCheckoutForm({
+      customerName: 'Tổng đài',
+      phone: '1900123456',
+      address: 'CT2 Green Star',
+      note: '',
+      deliveryMethod: 'delivery',
+      paymentMethod: 'transfer',
+    }),
+    {},
+  );
+
+  // Excel customer import with 10-digit non-0 phone & dual phones (, ; /)
+  const existingCustomer: CustomerRecord = {
+    id: 'cust-existing-1',
+    phone: '0916319452',
+    fullName: 'Chị Hương',
+    defaultAddress: 'CT2.1111',
+    customerGroup: 'Khách quen',
+    notes: '',
+    totalOrders: 3,
+    totalSpent: 300000,
+    lastOrderAt: '2026-12-01T08:00:00.000Z',
+  };
+  const sheetRows = [
+    { 'Họ và tên': 'Khách hai số dấu phẩy', 'Số điện thoại': '0912345678, 0987654321' },
+    { 'Họ và tên': 'Khách hai số chấm phẩy', 'Số điện thoại': '0911222333; 0944555666' },
+    { 'Họ và tên': 'Khách hai số gạch chéo', 'Số điện thoại': '0916319452 / 0977888999' },
+    { 'Họ và tên': 'Khách 10 chữ số', 'Số điện thoại': '1900123456' },
+    { 'Họ và tên': 'Khách thiếu số 0 máy bàn', 'Số điện thoại': '243812345' },
+  ];
+  const ws = XLSX.utils.json_to_sheet(sheetRows);
+  const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+  const parsed = parseCustomersImportWorkbook(csv, 'khach-hang-da-sdt.csv', [
+    existingCustomer,
+  ]);
+  assert.equal(parsed.errorMessage, undefined);
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.rows.length, 5);
+  assert.equal(parsed.matchedCount, 1);
+  assert.equal(parsed.newCount, 4);
+  assert.equal(parsed.rows[0]?.phone, '0912345678,0987654321');
+  assert.equal(parsed.rows[1]?.phone, '0911222333;0944555666');
+  assert.equal(parsed.rows[2]?.id, 'cust-existing-1');
+  assert.equal(parsed.rows[2]?.phone, '0916319452/0977888999');
+  assert.equal(parsed.rows[3]?.phone, '1900123456');
+  assert.equal(parsed.rows[4]?.phone, '0243812345');
+});
+

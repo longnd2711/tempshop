@@ -40,7 +40,10 @@ import { decodeWorkbookFromUpload, parseExcelNumber } from './purchaseExcelLogic
 import {
   calculateCartSummary,
   generateOrderCode,
+  isValidCustomerPhoneInput,
+  normalizeCustomerPhoneInput,
   normalizeVietnameseText,
+  splitPhoneTokens,
 } from './shopLogic';
 
 export interface ParsedExcelImportResult<T> {
@@ -198,11 +201,7 @@ export function parseExtraFeesCell(raw: string): ExtraFeeItem[] {
 }
 
 function cleanPhoneNumber(raw: string): string {
-  const stripped = raw.replace(/[\s.-]/g, '').trim();
-  if (/^9\d{8,9}$/.test(stripped) || /^[3578]\d{8}$/.test(stripped)) {
-    return `0${stripped}`;
-  }
-  return stripped;
+  return normalizeCustomerPhoneInput(raw, { autoPrependZero: true });
 }
 
 function parseFlexibleDateIso(raw: string): string | undefined {
@@ -669,6 +668,11 @@ export function parseCustomersImportWorkbook(
   for (const c of existingCustomers) {
     const clean = cleanPhoneNumber(c.phone);
     if (clean) existingByPhone.set(clean, c);
+    for (const token of splitPhoneTokens(clean)) {
+      if (!existingByPhone.has(token)) {
+        existingByPhone.set(token, c);
+      }
+    }
   }
 
   const rows: UpsertCustomerInput[] = [];
@@ -680,16 +684,31 @@ export function parseCustomersImportWorkbook(
   for (let r = headerRowIdx + 1; r < matrix.length; r++) {
     const row = matrix[r] ?? [];
     const fullName = cellStr(row, colMap, 'fullName');
-    const phone = cleanPhoneNumber(cellStr(row, colMap, 'phone'));
+    const rawPhone = cellStr(row, colMap, 'phone');
+    const phone = cleanPhoneNumber(rawPhone);
     if (!fullName && !phone) continue;
 
-    if (!fullName || !/^0\d{8,10}$/.test(phone)) {
+    if (
+      !fullName ||
+      !isValidCustomerPhoneInput(rawPhone, { autoPrependZero: true })
+    ) {
       skippedCount += 1;
-      errors.push(`Dòng ${r + 1}: Cần đủ Họ tên và SĐT hợp lệ (bắt đầu bằng 0, 9–11 số).`);
+      errors.push(
+        `Dòng ${r + 1}: Cần đủ Họ tên và SĐT hợp lệ (10 chữ số hoặc 2 SĐT cách nhau bởi dấu , ; /).`,
+      );
       continue;
     }
 
-    const existing = existingByPhone.get(phone);
+    let existing = existingByPhone.get(phone);
+    if (!existing) {
+      for (const token of splitPhoneTokens(phone)) {
+        const matched = existingByPhone.get(token);
+        if (matched) {
+          existing = matched;
+          break;
+        }
+      }
+    }
 
     rows.push({
       id: existing?.id,
