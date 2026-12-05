@@ -71,6 +71,7 @@ import {
   formatVnd,
   getNextDailyOrderSequence,
   normalizeCategoryKey,
+  normalizeCustomerPhoneInput,
   validateCheckoutForm,
 } from '../utils/shopLogic';
 import {
@@ -633,17 +634,22 @@ export function StaffPosPanel({
     tab: PosDraftTab,
   ): Promise<{ tabWithCustomer: PosDraftTab; customerError?: string }> => {
     const cleanName = tab.customerName.trim();
-    const cleanPhone = tab.phone.replace(/[\s.-]/g, '').trim();
+    const cleanPhone = normalizeCustomerPhoneInput(tab.phone);
     const cleanAddress = tab.address.trim();
 
     if (!cleanName && !cleanPhone) {
       return { tabWithCustomer: tab };
     }
+    const isAnonymousWalkIn =
+      !cleanPhone && cleanName.toLowerCase() === 'khách lẻ';
+    const resolvedPhone =
+      cleanPhone || (isAnonymousWalkIn ? '' : cleanName);
+    const resolvedName = cleanName || resolvedPhone;
 
     const res = await upsertPosCustomerInSupabase({
       customerId: tab.customerId ?? selectedCustomerRecord?.id ?? null,
-      fullName: cleanName || cleanPhone,
-      phone: cleanPhone,
+      fullName: resolvedName,
+      phone: resolvedPhone,
       address: cleanAddress,
     });
 

@@ -40,9 +40,9 @@ import { decodeWorkbookFromUpload, parseExcelNumber } from './purchaseExcelLogic
 import {
   calculateCartSummary,
   generateOrderCode,
-  isValidCustomerPhoneInput,
   normalizeCustomerPhoneInput,
   normalizeVietnameseText,
+  resolveCustomerNameAndPhone,
   splitPhoneTokens,
 } from './shopLogic';
 
@@ -665,12 +665,22 @@ export function parseCustomersImportWorkbook(
 
   const { headerRowIdx, colMap } = located;
   const existingByPhone = new Map<string, CustomerRecord>();
+  const existingEmptyPhoneByName = new Map<string, CustomerRecord>();
   for (const c of existingCustomers) {
     const clean = cleanPhoneNumber(c.phone);
-    if (clean) existingByPhone.set(clean, c);
-    for (const token of splitPhoneTokens(clean)) {
-      if (!existingByPhone.has(token)) {
-        existingByPhone.set(token, c);
+    if (clean) {
+      existingByPhone.set(clean, c);
+      if (/^[\d\s.\-,;/]+$/.test(clean)) {
+        for (const token of splitPhoneTokens(clean)) {
+          if (!existingByPhone.has(token)) {
+            existingByPhone.set(token, c);
+          }
+        }
+      }
+    } else if (c.fullName.trim()) {
+      const normName = normalizeVietnameseText(c.fullName);
+      if (normName && !existingEmptyPhoneByName.has(normName)) {
+        existingEmptyPhoneByName.set(normName, c);
       }
     }
   }
@@ -683,24 +693,25 @@ export function parseCustomersImportWorkbook(
 
   for (let r = headerRowIdx + 1; r < matrix.length; r++) {
     const row = matrix[r] ?? [];
-    const fullName = cellStr(row, colMap, 'fullName');
+    const rawFullName = cellStr(row, colMap, 'fullName');
     const rawPhone = cellStr(row, colMap, 'phone');
-    const phone = cleanPhoneNumber(rawPhone);
-    if (!fullName && !phone) continue;
+    if (!rawFullName && !rawPhone) continue;
 
-    if (
-      !fullName ||
-      !isValidCustomerPhoneInput(rawPhone, { autoPrependZero: true })
-    ) {
+    const resolved = resolveCustomerNameAndPhone({
+      fullName: rawFullName,
+      phone: rawPhone,
+      autoPrependZero: true,
+    });
+    if (resolved.hasError) {
       skippedCount += 1;
-      errors.push(
-        `Dòng ${r + 1}: Cần đủ Họ tên và SĐT hợp lệ (10 chữ số hoặc 2 SĐT cách nhau bởi dấu , ; /).`,
-      );
+      errors.push(`Dòng ${r + 1}: ${resolved.errorMessage}`);
       continue;
     }
 
+    const { fullName, phone } = resolved;
+
     let existing = existingByPhone.get(phone);
-    if (!existing) {
+    if (!existing && /^[\d\s.\-,;/]+$/.test(phone)) {
       for (const token of splitPhoneTokens(phone)) {
         const matched = existingByPhone.get(token);
         if (matched) {
@@ -708,6 +719,11 @@ export function parseCustomersImportWorkbook(
           break;
         }
       }
+    }
+    if (!existing && !rawPhone && rawFullName) {
+      existing = existingEmptyPhoneByName.get(
+        normalizeVietnameseText(rawFullName),
+      );
     }
 
     rows.push({

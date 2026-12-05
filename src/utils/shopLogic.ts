@@ -890,6 +890,14 @@ export function validateCheckoutForm(
 ): CheckoutErrors {
   const errors: CheckoutErrors = {};
   const cleanPhone = normalizeCustomerPhoneInput(form.phone);
+  const trimmedName = form.customerName.trim();
+  const isNameCopiedPhone = Boolean(
+    options.allowEmptyPhone &&
+      cleanPhone.length > 0 &&
+      trimmedName.length > 0 &&
+      cleanPhone === trimmedName &&
+      !/^[\d\s.\-,;/]+$/.test(cleanPhone),
+  );
   const trimmedAddress = form.address.trim();
   const minAddressLength = options.minAddressLength ?? 4;
 
@@ -898,7 +906,7 @@ export function validateCheckoutForm(
       errors.phone =
         'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.';
     }
-  } else if (!isValidCustomerPhoneInput(form.phone)) {
+  } else if (!isNameCopiedPhone && !isValidCustomerPhoneInput(form.phone)) {
     errors.phone =
       'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.';
   }
@@ -1228,6 +1236,9 @@ export function normalizeCustomerPhoneInput(
 ): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
+  if (!/^[\d\s.\-,;/]+$/.test(trimmed)) {
+    return trimmed;
+  }
   const autoPrependZero = Boolean(options.autoPrependZero);
   const parts = trimmed.split(/([,;/]+)/);
   let normalized = '';
@@ -1284,6 +1295,66 @@ export function isValidCustomerPhoneInput(
   );
 }
 
+export function resolveCustomerNameAndPhone(input: {
+  fullName: string;
+  phone: string;
+  autoPrependZero?: boolean;
+}): {
+  fullName: string;
+  phone: string;
+  hasError: boolean;
+  errorMessage?: string;
+} {
+  const rawName = input.fullName.trim();
+  const rawPhone = input.phone.trim();
+  if (!rawName && !rawPhone) {
+    return {
+      fullName: '',
+      phone: '',
+      hasError: true,
+      errorMessage: 'Vui lòng nhập ít nhất Họ tên hoặc Số điện thoại.',
+    };
+  }
+
+  const isNameCopiedPhone = Boolean(
+    rawName &&
+      rawPhone &&
+      rawPhone === rawName &&
+      !/^[\d\s.\-,;/]+$/.test(rawPhone),
+  );
+
+  if (
+    rawPhone &&
+    !isNameCopiedPhone &&
+    !isValidCustomerPhoneInput(rawPhone, {
+      autoPrependZero: input.autoPrependZero,
+    })
+  ) {
+    return {
+      fullName: rawName,
+      phone: rawPhone,
+      hasError: true,
+      errorMessage:
+        'SĐT chưa hợp lệ (cần 10 chữ số, 9–11 số bắt đầu bằng 0, hoặc 2 SĐT cách nhau bởi dấu , ; /).',
+    };
+  }
+
+  const normalizedPhone = rawPhone
+    ? isNameCopiedPhone
+      ? rawPhone
+      : normalizeCustomerPhoneInput(rawPhone, {
+          autoPrependZero: input.autoPrependZero,
+        })
+    : rawName;
+  const resolvedFullName = rawName || normalizedPhone;
+
+  return {
+    fullName: resolvedFullName,
+    phone: normalizedPhone,
+    hasError: false,
+  };
+}
+
 export function customerPhoneMatchesQuery(
   customerPhone: string,
   queryPhone: string,
@@ -1292,6 +1363,9 @@ export function customerPhoneMatchesQuery(
   const cleanQuery = normalizeCustomerPhoneInput(queryPhone);
   if (!cleanCust || !cleanQuery) return false;
   if (cleanCust === cleanQuery) return true;
+  if (!/^[\d\s.\-,;/]+$/.test(cleanCust) || !/^[\d\s.\-,;/]+$/.test(cleanQuery)) {
+    return cleanCust.toLowerCase() === cleanQuery.toLowerCase();
+  }
   const custTokens = splitPhoneTokens(cleanCust);
   const queryTokens = splitPhoneTokens(cleanQuery);
   return queryTokens.some((qt) => custTokens.includes(qt));

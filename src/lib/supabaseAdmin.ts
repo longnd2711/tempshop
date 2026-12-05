@@ -319,7 +319,10 @@ export async function upsertAdminCustomer(
 
   try {
     const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
-    const cleanPhone = normalizeCustomerPhoneInput(input.phone);
+    const rawName = input.fullName.trim();
+    const rawPhone = normalizeCustomerPhoneInput(input.phone);
+    const cleanPhone = rawPhone || rawName;
+    const cleanName = rawName || cleanPhone;
     const cleanNullable = (val?: string | null) => {
       const trimmed = (val ?? '').trim();
       return trimmed.length > 0 ? trimmed : null;
@@ -327,7 +330,7 @@ export async function upsertAdminCustomer(
 
     const basePayload: Record<string, unknown> = {
       phone: cleanPhone,
-      full_name: input.fullName.trim(),
+      full_name: cleanName,
       default_address: input.defaultAddress.trim(),
       notes: input.notes.trim(),
     };
@@ -416,13 +419,20 @@ export async function upsertPosCustomerInSupabase(input: {
   phone: string;
   address: string;
 }): Promise<{ customer?: CustomerRecord; errorMessage?: string }> {
-  const cleanName = input.fullName.trim();
-  const cleanPhone = normalizeCustomerPhoneInput(input.phone);
+  const rawName = input.fullName.trim();
+  const rawPhone = normalizeCustomerPhoneInput(input.phone);
   const cleanAddress = input.address.trim();
 
-  if (!cleanName && !cleanPhone) {
+  if (!rawName && !rawPhone) {
     return {};
   }
+  const isAnonymousWalkIn =
+    !rawPhone && rawName.toLowerCase() === 'khách lẻ';
+  if (isAnonymousWalkIn) {
+    return {};
+  }
+  const cleanPhone = rawPhone || rawName;
+  const cleanName = rawName || cleanPhone;
 
   const { supabaseUrl, supabaseAnonKey, customersTable } = getAdminConfig();
   if (!supabaseUrl || !supabaseAnonKey) {
@@ -452,7 +462,7 @@ export async function upsertPosCustomerInSupabase(input: {
         .maybeSingle();
       if (data) {
         existingRow = data as Record<string, unknown>;
-      } else {
+      } else if (/^[\d\s.\-,;/]+$/.test(cleanPhone)) {
         const { data: candidates } = await supabase
           .from(customersTable)
           .select('*')
@@ -473,7 +483,7 @@ export async function upsertPosCustomerInSupabase(input: {
       }
     }
 
-    if (!existingRow && !cleanPhone && cleanName) {
+    if (!existingRow && !rawPhone && cleanName) {
       const { data } = await supabase
         .from(customersTable)
         .select('*')
@@ -528,7 +538,7 @@ export async function upsertPosCustomerInSupabase(input: {
       .from(customersTable)
       .insert({
         phone: cleanPhone,
-        full_name: cleanName || cleanPhone,
+        full_name: cleanName,
         default_address: mergedAddress,
         notes: '',
       })

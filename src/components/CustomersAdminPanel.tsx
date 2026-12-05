@@ -39,9 +39,8 @@ import {
 } from '../utils/adminLogic';
 import {
   formatVnd,
-  isValidCustomerPhoneInput,
-  normalizeCustomerPhoneInput,
   normalizeVietnameseText,
+  resolveCustomerNameAndPhone,
 } from '../utils/shopLogic';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
 
@@ -259,13 +258,19 @@ export function CustomersAdminPanel({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
-    const cleanPhone = normalizeCustomerPhoneInput(form.phone);
-    if (!isValidCustomerPhoneInput(form.phone)) {
+    const resolved = resolveCustomerNameAndPhone({
+      fullName: form.fullName,
+      phone: form.phone,
+    });
+    if (resolved.hasError) {
       setFormError(
-        'Số điện thoại cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.',
+        resolved.errorMessage ??
+          'Vui lòng nhập ít nhất Tên khách hàng hoặc Số điện thoại hợp lệ.',
       );
       return;
     }
+    const cleanPhone = resolved.phone;
+    const cleanFullName = resolved.fullName;
 
     setFormError(null);
     setIsSaving(true);
@@ -273,7 +278,7 @@ export function CustomersAdminPanel({
       const res = await upsertAdminCustomer({
         id: form.id,
         phone: cleanPhone,
-        fullName: form.fullName,
+        fullName: cleanFullName,
         defaultAddress: form.defaultAddress,
         area: form.area.trim() || null,
         customerGroup: form.customerGroup.trim() || 'Khách lẻ',
@@ -293,8 +298,8 @@ export function CustomersAdminPanel({
       setIsFormOpen(false);
       setFeedback(
         form.id
-          ? `Đã cập nhật thông tin & lưu ý khách ${form.fullName || cleanPhone}.`
-          : `Đã thêm khách hàng mới ${form.fullName || cleanPhone}.`,
+          ? `Đã cập nhật thông tin & lưu ý khách ${cleanFullName || cleanPhone}.`
+          : `Đã thêm khách hàng mới ${cleanFullName || cleanPhone}.`,
       );
       await onRefresh();
     } finally {
@@ -373,13 +378,19 @@ export function CustomersAdminPanel({
   const handleConfirmMerge = async (e: FormEvent) => {
     e.preventDefault();
     if (!mergeForm) return;
-    const cleanPhone = normalizeCustomerPhoneInput(mergeForm.phone);
-    if (!isValidCustomerPhoneInput(mergeForm.phone)) {
+    const resolved = resolveCustomerNameAndPhone({
+      fullName: mergeForm.fullName,
+      phone: mergeForm.phone,
+    });
+    if (resolved.hasError) {
       setMergeError(
-        'Số điện thoại hồ sơ chính cần gồm 10 chữ số (hoặc 9–11 số bắt đầu bằng 0), có thể nhập 2 số cách nhau bởi dấu , ; /.',
+        resolved.errorMessage ??
+          'Vui lòng nhập ít nhất Tên khách hàng hoặc Số điện thoại hợp lệ.',
       );
       return;
     }
+    const cleanPhone = resolved.phone;
+    const cleanFullName = resolved.fullName;
 
     setMergeError(null);
     setIsMerging(true);
@@ -389,7 +400,7 @@ export function CustomersAdminPanel({
         duplicateIds: mergeForm.duplicateIds,
         merged: {
           phone: cleanPhone,
-          fullName: mergeForm.fullName,
+          fullName: cleanFullName,
           defaultAddress: mergeForm.defaultAddress,
           area: mergeForm.area.trim() || null,
           customerGroup: mergeForm.customerGroup.trim() || 'Khách lẻ',
@@ -410,7 +421,7 @@ export function CustomersAdminPanel({
       setMergeForm(null);
       setSelectedIds([]);
       setFeedback(
-        `Đã gộp ${mergeForm.duplicateIds.length + 1} hồ sơ thành khách "${mergeForm.fullName || cleanPhone}"${
+        `Đã gộp ${mergeForm.duplicateIds.length + 1} hồ sơ thành khách "${cleanFullName || cleanPhone}"${
           res.movedOrders !== undefined
             ? ` (đã chuyển ${res.movedOrders} đơn hàng sang hồ sơ chính)`
             : ''
@@ -1039,16 +1050,15 @@ export function CustomersAdminPanel({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Số điện thoại *
+                    Số điện thoại
                   </label>
                   <input
-                    type="tel"
-                    required
+                    type="text"
                     value={form.phone}
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, phone: e.target.value }))
                     }
-                    placeholder="0916319452 hoặc 0916319452 / 0987654321"
+                    placeholder="0916319452 hoặc 2 số (, ; /). Để trống sẽ tự lấy theo tên"
                     className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -1062,7 +1072,7 @@ export function CustomersAdminPanel({
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, fullName: e.target.value }))
                     }
-                    placeholder="VD: Chị Lan CT2"
+                    placeholder="VD: Chị Lan CT2 (nếu trống sẽ tự lấy theo SĐT)"
                     className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />
                 </div>
@@ -1391,11 +1401,10 @@ export function CustomersAdminPanel({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Số điện thoại sau gộp *
+                    Số điện thoại sau gộp
                   </label>
                   <input
-                    type="tel"
-                    required
+                    type="text"
                     value={mergeForm.phone}
                     onChange={(e) =>
                       setMergeForm((prev) =>

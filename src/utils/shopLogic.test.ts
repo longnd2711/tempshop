@@ -29,6 +29,7 @@ import {
   MAX_ORDER_QUANTITY,
   normalizeCustomerPhoneInput,
   normalizeVietnameseText,
+  resolveCustomerNameAndPhone,
   resolveMatchingCategory,
   saveGuestCheckout,
   searchAndRankProducts,
@@ -5155,3 +5156,98 @@ test('10-digit phones and dual phones separated by , ; / are accepted across hel
   assert.equal(parsed.rows[4]?.phone, '0243812345');
 });
 
+test('missing fullName or phone auto-fills the missing field identically across helpers, Excel import, and POS checkout', () => {
+  // Missing phone -> phone = fullName (spaces preserved)
+  assert.deepEqual(
+    resolveCustomerNameAndPhone({ fullName: 'Chị Lan CT2', phone: '' }),
+    { fullName: 'Chị Lan CT2', phone: 'Chị Lan CT2', hasError: false },
+  );
+  assert.equal(normalizeCustomerPhoneInput('Chị Lan CT2'), 'Chị Lan CT2');
+
+  // Missing fullName -> fullName = normalized phone
+  assert.deepEqual(
+    resolveCustomerNameAndPhone({ fullName: '', phone: '0912.345.678' }),
+    { fullName: '0912345678', phone: '0912345678', hasError: false },
+  );
+  assert.deepEqual(
+    resolveCustomerNameAndPhone({
+      fullName: '',
+      phone: '0912345678 / 0987654321',
+    }),
+    {
+      fullName: '0912345678/0987654321',
+      phone: '0912345678/0987654321',
+      hasError: false,
+    },
+  );
+
+  // Re-edit / re-import where phone equals fullName
+  assert.deepEqual(
+    resolveCustomerNameAndPhone({
+      fullName: 'Chị Lan CT2',
+      phone: 'Chị Lan CT2',
+    }),
+    { fullName: 'Chị Lan CT2', phone: 'Chị Lan CT2', hasError: false },
+  );
+
+  // Both empty or invalid phone -> error
+  assert.equal(
+    resolveCustomerNameAndPhone({ fullName: '', phone: '' }).hasError,
+    true,
+  );
+  assert.equal(
+    resolveCustomerNameAndPhone({ fullName: 'Anh Nam', phone: '123' }).hasError,
+    true,
+  );
+
+  // POS checkout allows name-copied phone when allowEmptyPhone is true
+  assert.deepEqual(
+    validateCheckoutForm(
+      {
+        customerName: 'Chị Lan CT2',
+        phone: 'Chị Lan CT2',
+        address: 'CT2.1111 Green Star',
+        note: '',
+        deliveryMethod: 'delivery',
+        paymentMethod: 'transfer',
+      },
+      { allowEmptyPhone: true },
+    ),
+    {},
+  );
+
+  // Excel import with missing phone OR missing fullName + roundtrip matching
+  const existingNameOnly: CustomerRecord = {
+    id: 'cust-name-only',
+    phone: 'Cô Hà CT2',
+    fullName: 'Cô Hà CT2',
+    defaultAddress: 'CT2.0808',
+    customerGroup: 'Khách lẻ',
+    notes: '',
+    totalOrders: 1,
+    totalSpent: 50000,
+    lastOrderAt: '',
+  };
+  const sheetRows = [
+    { 'Họ và tên': 'Cô Hà CT2', 'Số điện thoại': '' },
+    { 'Họ và tên': 'Anh Bình tạp hóa', 'Số điện thoại': '' },
+    { 'Họ và tên': '', 'Số điện thoại': '0988777666' },
+  ];
+  const ws = XLSX.utils.json_to_sheet(sheetRows);
+  const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+  const parsed = parseCustomersImportWorkbook(csv, 'khach-hang-thieu-truong.csv', [
+    existingNameOnly,
+  ]);
+  assert.equal(parsed.errorMessage, undefined);
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.rows.length, 3);
+  assert.equal(parsed.matchedCount, 1);
+  assert.equal(parsed.newCount, 2);
+  assert.equal(parsed.rows[0]?.id, 'cust-name-only');
+  assert.equal(parsed.rows[0]?.fullName, 'Cô Hà CT2');
+  assert.equal(parsed.rows[0]?.phone, 'Cô Hà CT2');
+  assert.equal(parsed.rows[1]?.fullName, 'Anh Bình tạp hóa');
+  assert.equal(parsed.rows[1]?.phone, 'Anh Bình tạp hóa');
+  assert.equal(parsed.rows[2]?.fullName, '0988777666');
+  assert.equal(parsed.rows[2]?.phone, '0988777666');
+});

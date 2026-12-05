@@ -12,6 +12,12 @@ DROP TRIGGER IF EXISTS on_auth_user_created_profile ON auth.users;
 DROP FUNCTION IF EXISTS public.handle_new_user_profile();
 DROP FUNCTION IF EXISTS public.create_wholesale_order(TEXT, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT, JSONB, NUMERIC, JSONB, NUMERIC, BOOLEAN);
 DROP FUNCTION IF EXISTS public.trg_fn_orders_stock_on_status_change();
+DROP FUNCTION IF EXISTS public.trg_fn_products_stock_movement();
+DROP FUNCTION IF EXISTS public.trg_fn_orders_audit_actors();
+DROP FUNCTION IF EXISTS public.trg_fn_orders_sync_customer_stats();
+DROP FUNCTION IF EXISTS public.refresh_customer_order_stats(UUID);
+DROP FUNCTION IF EXISTS public.trg_fn_orders_before_delete();
+DROP FUNCTION IF EXISTS public.trg_fn_purchase_orders_before_delete();
 DROP FUNCTION IF EXISTS public.bulk_delete_purchase_orders_auto_stock(UUID[]);
 DROP FUNCTION IF EXISTS public.bulk_delete_orders_auto_stock(UUID[]);
 DROP FUNCTION IF EXISTS public.bulk_update_orders_status(UUID[], TEXT, TEXT, TEXT, TEXT);
@@ -26,18 +32,24 @@ DROP FUNCTION IF EXISTS public.create_purchase_order(TEXT, TEXT, TEXT, BOOLEAN, 
 DROP FUNCTION IF EXISTS public.create_purchase_order(TEXT, TEXT, TEXT, BOOLEAN, JSONB, UUID);
 DROP FUNCTION IF EXISTS public.create_purchase_order(TEXT, TEXT, TEXT, BOOLEAN, JSONB);
 DROP FUNCTION IF EXISTS public.trg_fn_orders_sync_cash_voucher();
+DROP FUNCTION IF EXISTS public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT, JSONB, UUID);
 DROP FUNCTION IF EXISTS public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT, JSONB);
 DROP FUNCTION IF EXISTS public.update_public_order(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, BOOLEAN, TEXT);
+DROP FUNCTION IF EXISTS public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN, JSONB, UUID);
 DROP FUNCTION IF EXISTS public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN, JSONB);
 DROP FUNCTION IF EXISTS public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT, BOOLEAN);
 DROP FUNCTION IF EXISTS public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, NUMERIC, BOOLEAN, BOOLEAN, TEXT);
 DROP FUNCTION IF EXISTS public.create_public_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB);
+DROP FUNCTION IF EXISTS public.merge_customer_addresses(TEXT, TEXT);
 DROP FUNCTION IF EXISTS public.trg_fn_refresh_product_ordered_on_order();
 DROP FUNCTION IF EXISTS public.trg_fn_refresh_product_ordered_on_item();
 DROP FUNCTION IF EXISTS public.refresh_product_ordered_quantity(UUID);
+DROP FUNCTION IF EXISTS public.get_product_sales_90d();
+DROP FUNCTION IF EXISTS public.current_app_user_email();
 DROP FUNCTION IF EXISTS public.current_app_role();
 
 DROP TABLE IF EXISTS public.shop_settings CASCADE;
+DROP TABLE IF EXISTS public.stock_movements CASCADE;
 DROP TABLE IF EXISTS public.product_tier_prices CASCADE;
 DROP TABLE IF EXISTS public.cash_vouchers CASCADE;
 DROP TABLE IF EXISTS public.purchase_order_items CASCADE;
@@ -50,6 +62,9 @@ DROP TABLE IF EXISTS public.price_tiers CASCADE;
 DROP TABLE IF EXISTS public.products CASCADE;
 DROP TABLE IF EXISTS public.categories CASCADE;
 DROP TABLE IF EXISTS public.user_profiles CASCADE;
+
+DROP FUNCTION IF EXISTS public.customer_phone_tokens(TEXT) CASCADE;
+DROP FUNCTION IF EXISTS public.normalize_customer_phone(TEXT) CASCADE;
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
@@ -417,7 +432,12 @@ RETURNS TEXT
 LANGUAGE SQL
 IMMUTABLE
 AS $$
-    SELECT REGEXP_REPLACE(COALESCE(TRIM(p_raw), ''), '[\s.-]', '', 'g');
+    SELECT CASE
+        WHEN COALESCE(TRIM(p_raw), '') = '' THEN ''
+        WHEN TRIM(p_raw) ~ '^[\d\s.\-,;/]+$'
+            THEN REGEXP_REPLACE(TRIM(p_raw), '[\s.-]', '', 'g')
+        ELSE TRIM(p_raw)
+    END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.customer_phone_tokens(p_raw TEXT)
@@ -425,10 +445,15 @@ RETURNS TEXT[]
 LANGUAGE SQL
 IMMUTABLE
 AS $$
-    SELECT ARRAY_REMOVE(
-        REGEXP_SPLIT_TO_ARRAY(public.normalize_customer_phone(p_raw), '[,;/]+'),
-        ''
-    );
+    SELECT CASE
+        WHEN COALESCE(TRIM(p_raw), '') = '' THEN ARRAY[]::TEXT[]
+        WHEN TRIM(p_raw) ~ '^[\d\s.\-,;/]+$'
+            THEN ARRAY_REMOVE(
+                REGEXP_SPLIT_TO_ARRAY(public.normalize_customer_phone(p_raw), '[,;/]+'),
+                ''
+            )
+        ELSE ARRAY[TRIM(p_raw)]
+    END;
 $$;
 
 CREATE TABLE public.customers (
@@ -1848,7 +1873,7 @@ BEGIN
     ELSIF v_customer_id IS NULL AND v_is_staff AND v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
         FROM public.customers
-        WHERE phone = ''
+        WHERE (phone = '' OR LOWER(TRIM(phone)) = LOWER(v_clean_name))
           AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
         ORDER BY updated_at DESC
         LIMIT 1;
@@ -1862,12 +1887,17 @@ BEGIN
                 phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
-                '',
+                v_clean_name,
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
                 0,
                 0
             )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                default_address = public.merge_customer_addresses(
+                    public.customers.default_address,
+                    EXCLUDED.default_address
+                )
             RETURNING id INTO v_customer_id;
         END IF;
     END IF;
@@ -2198,7 +2228,7 @@ BEGIN
     ELSIF v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
         FROM public.customers
-        WHERE phone = ''
+        WHERE (phone = '' OR LOWER(TRIM(phone)) = LOWER(v_clean_name))
           AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
         ORDER BY updated_at DESC
         LIMIT 1;
@@ -2212,12 +2242,17 @@ BEGIN
                 phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
-                '',
+                v_clean_name,
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
                 0,
                 0
             )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                default_address = public.merge_customer_addresses(
+                    public.customers.default_address,
+                    EXCLUDED.default_address
+                )
             RETURNING id INTO v_customer_id;
         END IF;
     END IF;

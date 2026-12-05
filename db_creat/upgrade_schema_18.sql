@@ -39,7 +39,12 @@ RETURNS TEXT
 LANGUAGE SQL
 IMMUTABLE
 AS $$
-    SELECT REGEXP_REPLACE(COALESCE(TRIM(p_raw), ''), '[\s.-]', '', 'g');
+    SELECT CASE
+        WHEN COALESCE(TRIM(p_raw), '') = '' THEN ''
+        WHEN TRIM(p_raw) ~ '^[\d\s.\-,;/]+$'
+            THEN REGEXP_REPLACE(TRIM(p_raw), '[\s.-]', '', 'g')
+        ELSE TRIM(p_raw)
+    END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.customer_phone_tokens(p_raw TEXT)
@@ -47,10 +52,15 @@ RETURNS TEXT[]
 LANGUAGE SQL
 IMMUTABLE
 AS $$
-    SELECT ARRAY_REMOVE(
-        REGEXP_SPLIT_TO_ARRAY(public.normalize_customer_phone(p_raw), '[,;/]+'),
-        ''
-    );
+    SELECT CASE
+        WHEN COALESCE(TRIM(p_raw), '') = '' THEN ARRAY[]::TEXT[]
+        WHEN TRIM(p_raw) ~ '^[\d\s.\-,;/]+$'
+            THEN ARRAY_REMOVE(
+                REGEXP_SPLIT_TO_ARRAY(public.normalize_customer_phone(p_raw), '[,;/]+'),
+                ''
+            )
+        ELSE ARRAY[TRIM(p_raw)]
+    END;
 $$;
 
 DROP INDEX IF EXISTS public.idx_customers_phone_tokens;
@@ -260,7 +270,7 @@ BEGIN
     ELSIF v_customer_id IS NULL AND v_is_staff AND v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
         FROM public.customers
-        WHERE phone = ''
+        WHERE (phone = '' OR LOWER(TRIM(phone)) = LOWER(v_clean_name))
           AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
         ORDER BY updated_at DESC
         LIMIT 1;
@@ -274,12 +284,17 @@ BEGIN
                 phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
-                '',
+                v_clean_name,
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
                 0,
                 0
             )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                default_address = public.merge_customer_addresses(
+                    public.customers.default_address,
+                    EXCLUDED.default_address
+                )
             RETURNING id INTO v_customer_id;
         END IF;
     END IF;
@@ -612,7 +627,7 @@ BEGIN
     ELSIF v_clean_name <> '' AND LOWER(v_clean_name) <> 'khách lẻ' THEN
         SELECT id INTO v_customer_id
         FROM public.customers
-        WHERE phone = ''
+        WHERE (phone = '' OR LOWER(TRIM(phone)) = LOWER(v_clean_name))
           AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
         ORDER BY updated_at DESC
         LIMIT 1;
@@ -626,12 +641,17 @@ BEGIN
                 phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
-                '',
+                v_clean_name,
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
                 0,
                 0
             )
+            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
+                default_address = public.merge_customer_addresses(
+                    public.customers.default_address,
+                    EXCLUDED.default_address
+                )
             RETURNING id INTO v_customer_id;
         END IF;
     END IF;
