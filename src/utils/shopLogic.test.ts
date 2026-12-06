@@ -714,8 +714,10 @@ test('multi-level categoryTree filters parent category to include child categori
   );
 });
 
-test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesale without users, and staff orders+customers+cashbook only', () => {
+test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesale+overview without users, and staff orders+customers+cashbook only', () => {
+  assert.equal(canAccessAdminTab(null, 'overview'), false);
   assert.equal(canAccessAdminTab(null, 'orders'), false);
+  assert.equal(canAccessAdminTab('staff', 'overview'), false);
   assert.equal(canAccessAdminTab('staff', 'orders'), true);
   assert.equal(canAccessAdminTab('staff', 'wholesale'), false);
   assert.equal(canAccessAdminTab('staff', 'customers'), true);
@@ -724,6 +726,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(canAccessAdminTab('staff', 'users'), false);
   assert.equal(canAccessAdminTab('staff', 'bulk'), false);
 
+  assert.equal(canAccessAdminTab('manager', 'overview'), true);
   assert.equal(canAccessAdminTab('manager', 'orders'), true);
   assert.equal(canAccessAdminTab('manager', 'wholesale'), true);
   assert.equal(canAccessAdminTab('manager', 'customers'), true);
@@ -732,6 +735,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(canAccessAdminTab('manager', 'users'), false);
   assert.equal(canAccessAdminTab('manager', 'bulk'), false);
 
+  assert.equal(canAccessAdminTab('admin', 'overview'), true);
   assert.equal(canAccessAdminTab('admin', 'orders'), true);
   assert.equal(canAccessAdminTab('admin', 'wholesale'), true);
   assert.equal(canAccessAdminTab('admin', 'customers'), true);
@@ -762,6 +766,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
     'cashbook',
   ]);
   assert.deepEqual(getAllowedAdminTabs('manager'), [
+    'overview',
     'orders',
     'wholesale',
     'customers',
@@ -770,6 +775,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
     'cashbook',
   ]);
   assert.deepEqual(getAllowedAdminTabs('admin'), [
+    'overview',
     'orders',
     'wholesale',
     'customers',
@@ -781,6 +787,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
     'settings',
   ]);
 
+  assert.equal(resolveAllowedAdminTab('staff', 'overview'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'wholesale'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'products'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'purchases'), 'orders');
@@ -788,12 +795,14 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(resolveAllowedAdminTab('staff', 'bulk'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'customers'), 'customers');
   assert.equal(resolveAllowedAdminTab('staff', 'cashbook'), 'cashbook');
+  assert.equal(resolveAllowedAdminTab('manager', 'overview'), 'overview');
   assert.equal(resolveAllowedAdminTab('manager', 'wholesale'), 'wholesale');
   assert.equal(resolveAllowedAdminTab('manager', 'products'), 'products');
   assert.equal(resolveAllowedAdminTab('manager', 'purchases'), 'purchases');
   assert.equal(resolveAllowedAdminTab('manager', 'cashbook'), 'cashbook');
   assert.equal(resolveAllowedAdminTab('manager', 'users'), 'orders');
   assert.equal(resolveAllowedAdminTab('manager', 'bulk'), 'orders');
+  assert.equal(resolveAllowedAdminTab('admin', 'overview'), 'overview');
   assert.equal(resolveAllowedAdminTab('admin', 'wholesale'), 'wholesale');
   assert.equal(resolveAllowedAdminTab('admin', 'purchases'), 'purchases');
   assert.equal(resolveAllowedAdminTab('admin', 'cashbook'), 'cashbook');
@@ -801,6 +810,7 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(resolveAllowedAdminTab('admin', 'bulk'), 'bulk');
 
   assert.deepEqual(parseAdminRouteFromHash('#/admin'), { page: 'admin', tab: 'orders' });
+  assert.deepEqual(parseAdminRouteFromHash('#/admin/overview'), { page: 'admin', tab: 'overview' });
   assert.deepEqual(parseAdminRouteFromHash('#/orders'), { page: 'admin', tab: 'orders' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/wholesale'), { page: 'admin', tab: 'wholesale' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/customers'), { page: 'admin', tab: 'customers' });
@@ -5251,3 +5261,78 @@ test('missing fullName or phone auto-fills the missing field identically across 
   assert.equal(parsed.rows[2]?.fullName, '0988777666');
   assert.equal(parsed.rows[2]?.phone, '0988777666');
 });
+
+test('addPosItemToDraft preserves non-negative costPrice snapshot on POS items', () => {
+  const prodWithCost: Product = {
+    ...sampleProducts[0],
+    price: 15000,
+    costPrice: 9500,
+  };
+  const prodWithoutCost: Product = {
+    ...sampleProducts[1],
+    price: 8000,
+    costPrice: undefined,
+  };
+
+  const first = addPosItemToDraft([], prodWithCost, 'Tiêu chuẩn', 2);
+  assert.equal(first.length, 1);
+  assert.equal(first[0]?.costPrice, 9500);
+  assert.equal(first[0]?.unitPrice, 15000);
+
+  const second = addPosItemToDraft(first, prodWithoutCost, 'Tiêu chuẩn', 1);
+  assert.equal(second.length, 2);
+  assert.equal(second[1]?.costPrice, 0);
+});
+
+test('filterOrders filters accurately by customerId and legacy null-id phone match', () => {
+  const baseOrder: OrderRecord = {
+    orderCode: 'DH-CUST-1',
+    createdAt: '01/12/2026, 10:00',
+    createdAtIso: '2026-12-01T10:00:00.000Z',
+    customerId: 'cust-1',
+    customerName: 'Chị Hoa',
+    phone: '0912345678',
+    address: 'CT2',
+    note: '',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'cash',
+    items: [],
+    subtotal: 100000,
+    shippingFee: 0,
+    total: 100000,
+    status: 'completed',
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: true,
+  };
+  const legacySamePhoneOrder: OrderRecord = {
+    ...baseOrder,
+    orderCode: 'DH-LEGACY-1',
+    customerId: null,
+    phone: '0912-345-678',
+  };
+  const otherCustomerOrder: OrderRecord = {
+    ...baseOrder,
+    orderCode: 'DH-CUST-2',
+    customerId: 'cust-2',
+    customerName: 'Anh Minh',
+    phone: '0988888888',
+  };
+
+  const result = filterOrders(
+    [baseOrder, legacySamePhoneOrder, otherCustomerOrder],
+    {
+      query: '',
+      customerId: 'cust-1',
+      customerPhone: '0912345678',
+      confirmFilter: 'all',
+      payFilter: 'all',
+      userRole: 'admin',
+    },
+  );
+  assert.deepEqual(
+    result.map((o) => o.orderCode),
+    ['DH-CUST-1', 'DH-LEGACY-1'],
+  );
+});
+

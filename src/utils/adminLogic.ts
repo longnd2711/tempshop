@@ -40,6 +40,7 @@ export function getAllowedAdminTabs(
 ): AdminTab[] {
   if (role === 'admin') {
     return [
+      'overview',
       'orders',
       'wholesale',
       'customers',
@@ -52,7 +53,15 @@ export function getAllowedAdminTabs(
     ];
   }
   if (role === 'manager') {
-    return ['orders', 'wholesale', 'customers', 'products', 'purchases', 'cashbook'];
+    return [
+      'overview',
+      'orders',
+      'wholesale',
+      'customers',
+      'products',
+      'purchases',
+      'cashbook',
+    ];
   }
   if (role === 'staff') return ['orders', 'customers', 'cashbook'];
   return [];
@@ -78,6 +87,14 @@ export function canManageInventory(role: UserRole | null | undefined): boolean {
   return role === 'admin' || role === 'manager';
 }
 
+export function canRecalculateMetrics(role: UserRole | null | undefined): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
+export function canManageOverview(role: UserRole | null | undefined): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
 export function resolveAllowedAdminTab(
   role: UserRole | null | undefined,
   requestedTab: AdminTab,
@@ -93,6 +110,9 @@ export function parseAdminRouteFromHash(hash: string): {
   tab: AdminTab;
 } {
   const normalized = hash.trim().toLowerCase();
+  if (normalized.startsWith('#/admin/overview')) {
+    return { page: 'admin', tab: 'overview' };
+  }
   if (normalized.startsWith('#/admin/wholesale')) {
     return { page: 'admin', tab: 'wholesale' };
   }

@@ -26,6 +26,7 @@ import type {
   CategoryNode,
   CustomerRecord,
   DeliveryMethod,
+  OrderNavigationRequest,
   OrderRecord,
   PaymentMethod,
   Product,
@@ -46,6 +47,7 @@ import {
   getOrderPaidAmount,
   getOrderRemainingDebt,
   getStaffMinOrderDateTime,
+  parseOrderTimestamp,
 } from '../utils/adminLogic';
 import {
   getPaymentMethodLabel,
@@ -57,8 +59,15 @@ import {
   DEFAULT_SHOP_SETTINGS,
   printOrderDocument,
 } from '../utils/shopSettings';
+import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type ColumnAccessorMap,
+  type SortRule,
+} from '../utils/tableSort';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { RevenueChartCard } from './RevenueChartCard';
+import { SortableTableHeader } from './SortableTableHeader';
 import { StaffPosPanel } from './StaffPosPanel';
 
 interface OrdersPageProps {
@@ -79,11 +88,12 @@ interface OrdersPageProps {
   onToggleDelivered: (order: OrderRecord) => void;
   onTogglePaid: (order: OrderRecord) => void;
   onOpenCashVoucher?: (draft: QuickVoucherDraft) => void;
-  pendingCustomerFilter?: {
-    query: string;
-    label: string;
-    nonce: number;
-  } | null;
+  onViewCustomerOrderHistory?: (target: {
+    customerId?: string | null;
+    name?: string;
+    phone?: string;
+  }) => void;
+  pendingCustomerFilter?: OrderNavigationRequest | null;
   onClearPendingCustomerFilter?: () => void;
   onCreateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
@@ -132,6 +142,7 @@ export function OrdersPage({
   onToggleDelivered,
   onTogglePaid,
   onOpenCashVoucher,
+  onViewCustomerOrderHistory,
   pendingCustomerFilter = null,
   onClearPendingCustomerFilter,
   onCreateOrder,
@@ -172,21 +183,32 @@ export function OrdersPage({
   const [confirmFilter, setConfirmFilter] = useState<ConfirmFilter>('all');
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilter>('all');
   const [payFilter, setPayFilter] = useState<PayFilter>('all');
+  const [customerIdFilter, setCustomerIdFilter] = useState<string | null>(null);
+  const [customerPhoneFilter, setCustomerPhoneFilter] = useState<string>('');
   const [activeCustomerFilterLabel, setActiveCustomerFilterLabel] = useState<
     string | null
   >(null);
+  const [sortRules, setSortRules] = useState<SortRule[]>([]);
+
+  const handleToggleSort = (columnKey: string) => {
+    setSortRules((prev) => toggleMultiSort(prev, columnKey));
+  };
 
   useEffect(() => {
     if (!pendingCustomerFilter || !pendingCustomerFilter.nonce) return;
     setViewMode('list');
-    setQuery(pendingCustomerFilter.query);
-    setConfirmFilter('all');
-    setDeliveryFilter('all');
-    setPayFilter('all');
-    setDateFrom(userRole === 'staff' ? staffMinDateTime : '');
-    setDateTo('');
+    setCustomerIdFilter(pendingCustomerFilter.customerId ?? null);
+    setCustomerPhoneFilter(pendingCustomerFilter.customerPhone ?? '');
+    setQuery(pendingCustomerFilter.query ?? '');
+    setConfirmFilter(pendingCustomerFilter.confirmFilter ?? 'all');
+    setDeliveryFilter(pendingCustomerFilter.deliveryFilter ?? 'all');
+    setPayFilter(pendingCustomerFilter.payFilter ?? 'all');
+    if (pendingCustomerFilter.resetDates !== false) {
+      setDateFrom(userRole === 'staff' ? staffMinDateTime : '');
+      setDateTo('');
+    }
     setDateClampNotice(null);
-    setActiveCustomerFilterLabel(pendingCustomerFilter.label);
+    setActiveCustomerFilterLabel(pendingCustomerFilter.label ?? null);
   }, [pendingCustomerFilter, userRole, staffMinDateTime]);
 
   useEffect(() => {
@@ -216,6 +238,8 @@ export function OrdersPage({
   const handleResetOrderFilters = () => {
     const freshDefault = getOrderDefaultDateRangePreset();
     setQuery('');
+    setCustomerIdFilter(null);
+    setCustomerPhoneFilter('');
     setConfirmFilter('all');
     setDeliveryFilter('all');
     setPayFilter('all');
@@ -226,10 +250,38 @@ export function OrdersPage({
     onClearPendingCustomerFilter?.();
   };
 
+  const handleInspectOrderCustomer = (order: OrderRecord) => {
+    if (onViewCustomerOrderHistory) {
+      onViewCustomerOrderHistory({
+        customerId: order.customerId ?? null,
+        name: order.customerName,
+        phone: order.phone,
+      });
+      return;
+    }
+    const labelValue =
+      [order.customerName.trim(), order.phone.trim()]
+        .filter(Boolean)
+        .join(' · ') || 'Khách hàng';
+    setViewMode('list');
+    setCustomerIdFilter(order.customerId ?? null);
+    setCustomerPhoneFilter(order.phone.trim());
+    setQuery(order.customerId ? '' : order.phone.trim() || order.customerName.trim());
+    setConfirmFilter('all');
+    setDeliveryFilter('all');
+    setPayFilter('all');
+    setDateFrom(userRole === 'staff' ? staffMinDateTime : '');
+    setDateTo('');
+    setDateClampNotice(null);
+    setActiveCustomerFilterLabel(labelValue);
+  };
+
   const filteredOrders = useMemo(
     () =>
       filterOrders(orders, {
         query,
+        customerId: customerIdFilter,
+        customerPhone: customerPhoneFilter,
         confirmFilter,
         deliveryFilter,
         payFilter,
@@ -237,7 +289,35 @@ export function OrdersPage({
         dateTo,
         userRole,
       }),
-    [orders, query, confirmFilter, deliveryFilter, payFilter, dateFrom, dateTo, userRole],
+    [
+      orders,
+      query,
+      customerIdFilter,
+      customerPhoneFilter,
+      confirmFilter,
+      deliveryFilter,
+      payFilter,
+      dateFrom,
+      dateTo,
+      userRole,
+    ],
+  );
+
+  const orderSortAccessors = useMemo<ColumnAccessorMap<OrderRecord>>(
+    () => ({
+      orderCode: (o) => parseOrderTimestamp(o) ?? o.orderCode,
+      customerName: (o) => o.customerName || '',
+      total: (o) => o.total ?? 0,
+      isConfirmed: (o) => (o.isConfirmed ? 1 : 0),
+      isDelivered: (o) => (o.isDelivered ? 1 : 0),
+      isPaid: (o) => (o.isPaid ? 1 : 0),
+    }),
+    [],
+  );
+
+  const sortedOrders = useMemo(
+    () => sortRowsByMultiColumns(filteredOrders, sortRules, orderSortAccessors),
+    [filteredOrders, sortRules, orderSortAccessors],
   );
 
   const stats = useMemo(() => {
@@ -257,11 +337,11 @@ export function OrdersPage({
     [selectedOrderKeys],
   );
   const selectedOrders = useMemo(
-    () => filteredOrders.filter((o) => selectedKeySet.has(getOrderKey(o))),
-    [filteredOrders, selectedKeySet],
+    () => sortedOrders.filter((o) => selectedKeySet.has(getOrderKey(o))),
+    [sortedOrders, selectedKeySet],
   );
   const allVisibleSelected =
-    filteredOrders.length > 0 && selectedOrders.length === filteredOrders.length;
+    sortedOrders.length > 0 && selectedOrders.length === sortedOrders.length;
 
   useEffect(() => {
     setConfirmBulkDelete(false);
@@ -271,7 +351,7 @@ export function OrdersPage({
     if (allVisibleSelected) {
       setSelectedOrderKeys([]);
     } else {
-      setSelectedOrderKeys(filteredOrders.map(getOrderKey));
+      setSelectedOrderKeys(sortedOrders.map(getOrderKey));
     }
   };
 
@@ -469,6 +549,7 @@ export function OrdersPage({
           onUpdateOrder={onUpdateOrder}
           onRefreshCustomers={onRefreshCustomers}
           onDraftTabCountChange={setDraftTabCount}
+          onViewCustomerOrderHistory={handleInspectOrderCustomer}
         />
       ) : (
         <>
@@ -991,18 +1072,54 @@ export function OrdersPage({
                           className="w-4 h-4 accent-blue-700 cursor-pointer"
                         />
                       </th>
-                      <th className="py-3.5 px-4 whitespace-nowrap">Mã đơn / Thời gian</th>
-                      <th className="py-3.5 px-4">Khách hàng &amp; Địa chỉ</th>
+                      <SortableTableHeader
+                        columnKey="orderCode"
+                        label="Mã đơn / Thời gian"
+                        sortRules={sortRules}
+                        onToggleSort={handleToggleSort}
+                        className="whitespace-nowrap"
+                      />
+                      <SortableTableHeader
+                        columnKey="customerName"
+                        label="Khách hàng & Địa chỉ"
+                        sortRules={sortRules}
+                        onToggleSort={handleToggleSort}
+                      />
                       <th className="py-3.5 px-4">Chi tiết mặt hàng</th>
-                      <th className="py-3.5 px-4 text-right whitespace-nowrap">Tổng tiền</th>
-                      <th className="py-3.5 px-4 whitespace-nowrap">Xác nhận</th>
-                      <th className="py-3.5 px-4 whitespace-nowrap">Giao hàng</th>
-                      <th className="py-3.5 px-4 whitespace-nowrap">Thanh toán</th>
+                      <SortableTableHeader
+                        columnKey="total"
+                        label="Tổng tiền"
+                        align="right"
+                        sortRules={sortRules}
+                        onToggleSort={handleToggleSort}
+                        className="whitespace-nowrap"
+                      />
+                      <SortableTableHeader
+                        columnKey="isConfirmed"
+                        label="Xác nhận"
+                        sortRules={sortRules}
+                        onToggleSort={handleToggleSort}
+                        className="whitespace-nowrap"
+                      />
+                      <SortableTableHeader
+                        columnKey="isDelivered"
+                        label="Giao hàng"
+                        sortRules={sortRules}
+                        onToggleSort={handleToggleSort}
+                        className="whitespace-nowrap"
+                      />
+                      <SortableTableHeader
+                        columnKey="isPaid"
+                        label="Thanh toán"
+                        sortRules={sortRules}
+                        onToggleSort={handleToggleSort}
+                        className="whitespace-nowrap"
+                      />
                       <th className="py-3.5 px-4 text-right whitespace-nowrap">In phiếu</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredOrders.map((order) => {
+                    {sortedOrders.map((order) => {
                       const orderKey = getOrderKey(order);
                       const isSelected = selectedKeySet.has(orderKey);
                       return (
@@ -1044,9 +1161,14 @@ export function OrdersPage({
                         </td>
 
                         <td className="py-4 px-4 max-w-[240px]">
-                          <p className="font-medium text-slate-900">
+                          <button
+                            type="button"
+                            onClick={() => handleInspectOrderCustomer(order)}
+                            title="Xem lịch sử mua hàng của khách hàng này"
+                            className="font-semibold text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
+                          >
                             {order.customerName || 'Khách lẻ'}
-                          </p>
+                          </button>
                           <p className="mt-0.5 font-mono text-xs text-slate-700">
                             {order.phone}
                           </p>

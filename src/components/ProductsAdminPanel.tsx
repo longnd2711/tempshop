@@ -71,10 +71,16 @@ import {
   searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
+import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type SortRule,
+} from '../utils/tableSort';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { ImageFolderScannerModal } from './ImageFolderScannerModal';
 import { ProductImageUploader } from './ProductImageUploader';
 import { SafeImage } from './SafeImage';
+import { SortableTableHeader } from './SortableTableHeader';
 
 interface ProductsAdminPanelProps {
   products: Product[];
@@ -84,6 +90,8 @@ interface ProductsAdminPanelProps {
   notice?: string;
   pendingProductToEdit?: { product: Product; nonce: number } | null;
   onConsumePendingProductToEdit?: () => void;
+  pendingStockFilter?: { stockFilter: ProductStockFilter; nonce: number } | null;
+  onConsumePendingStockFilter?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -180,6 +188,8 @@ export function ProductsAdminPanel({
   notice,
   pendingProductToEdit = null,
   onConsumePendingProductToEdit,
+  pendingStockFilter = null,
+  onConsumePendingStockFilter,
   onRefresh,
 }: ProductsAdminPanelProps) {
   const [subTab, setSubTab] = useState<ProductsSubTab>('products');
@@ -190,6 +200,8 @@ export function ProductsAdminPanel({
   );
   const [filterStock, setFilterStock] = useState<ProductStockFilter>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'name-asc' | 'price-asc' | 'price-desc'>('newest');
+  const [productSortRules, setProductSortRules] = useState<SortRule[]>([]);
+  const [categorySortRules, setCategorySortRules] = useState<SortRule[]>([]);
   const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
   const [bulkCategoryMode, setBulkCategoryMode] =
     useState<BulkProductCategoryMode>('keep');
@@ -421,6 +433,34 @@ export function ProductsAdminPanel({
     });
   }, [products, searchQuery, filterCategoryId, filterActive, filterStock, sortBy]);
 
+  const displayedProducts = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredProducts, productSortRules, {
+        name: (p) => p.name,
+        sku: (p) => p.sku,
+        costPrice: (p) => p.costPrice ?? 0,
+        price: (p) => p.price,
+        stock: (p) => p.stock,
+        orderedQuantity: (p) => p.orderedQuantity ?? 0,
+      }),
+    [filteredProducts, productSortRules],
+  );
+
+  const displayedCategories = useMemo(() => {
+    if (categorySortRules.length === 0) return orderedCategories;
+    return sortRowsByMultiColumns(orderedCategories, categorySortRules, {
+      name: (row) => row.category.name,
+      parentName: (row) =>
+        row.category.parentId
+          ? categoryById.get(row.category.parentId)?.name ?? ''
+          : 'Nhóm gốc',
+      slug: (row) => row.category.slug,
+      vatPercent: (row) => row.category.vatPercent ?? null,
+      sortOrder: (row) => row.category.sortOrder,
+      isActive: (row) => (row.category.isActive ? 1 : 0),
+    });
+  }, [orderedCategories, categorySortRules, categoryById]);
+
   const validSelectedProductIds = useMemo(() => {
     const existingSet = new Set(products.map((p) => p.id));
     return selectedProductIds.filter((id) => existingSet.has(id));
@@ -634,6 +674,16 @@ export function ProductsAdminPanel({
     openEditProduct(matched);
     onConsumePendingProductToEdit?.();
   }, [pendingProductToEdit, products, openEditProduct, onConsumePendingProductToEdit]);
+
+  useEffect(() => {
+    if (!pendingStockFilter) return;
+    setSubTab('products');
+    setSearchQuery('');
+    setFilterCategoryId('all');
+    setFilterActive('all');
+    setFilterStock(pendingStockFilter.stockFilter);
+    onConsumePendingStockFilter?.();
+  }, [pendingStockFilter, onConsumePendingStockFilter]);
 
   const handleSaveProduct = async (e: FormEvent) => {
     e.preventDefault();
@@ -1496,16 +1546,62 @@ export function ProductsAdminPanel({
                           className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
                         />
                       </th>
-                      <th className="py-3 px-4">Sản phẩm</th>
-                      <th className="py-3 px-4">Mã / Nhóm hàng</th>
-                      <th className="py-3 px-4 text-right">Giá nhập</th>
-                      <th className="py-3 px-4 text-right">Giá bán</th>
-                      <th className="py-3 px-4 text-right">Tồn kho</th>
-                      <th className="py-3 px-4 text-right">Khách đặt</th>
+                      <SortableTableHeader
+                        columnKey="name"
+                        label="Sản phẩm"
+                        sortRules={productSortRules}
+                        onToggleSort={(key) =>
+                          setProductSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="sku"
+                        label="Mã / Nhóm hàng"
+                        sortRules={productSortRules}
+                        onToggleSort={(key) =>
+                          setProductSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="costPrice"
+                        label="Giá nhập"
+                        align="right"
+                        sortRules={productSortRules}
+                        onToggleSort={(key) =>
+                          setProductSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="price"
+                        label="Giá bán"
+                        align="right"
+                        sortRules={productSortRules}
+                        onToggleSort={(key) =>
+                          setProductSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="stock"
+                        label="Tồn kho"
+                        align="right"
+                        sortRules={productSortRules}
+                        onToggleSort={(key) =>
+                          setProductSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="orderedQuantity"
+                        label="Khách đặt"
+                        align="right"
+                        sortRules={productSortRules}
+                        onToggleSort={(key) =>
+                          setProductSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredProducts.map((product) => {
+                    {displayedProducts.map((product) => {
                       const catName =
                         (product.categoryId &&
                           categoryById.get(product.categoryId)?.name) ||
@@ -1819,16 +1915,60 @@ export function ProductsAdminPanel({
                           className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
                         />
                       </th>
-                      <th className="py-3 px-4">Tên nhóm hàng</th>
-                      <th className="py-3 px-4">Nhóm cha</th>
-                      <th className="py-3 px-4">Slug</th>
-                      <th className="py-3 px-4 text-center">Thuế GTGT</th>
-                      <th className="py-3 px-4 text-center">Thứ tự</th>
-                      <th className="py-3 px-4">Trạng thái</th>
+                      <SortableTableHeader
+                        columnKey="name"
+                        label="Tên nhóm hàng"
+                        sortRules={categorySortRules}
+                        onToggleSort={(key) =>
+                          setCategorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="parentName"
+                        label="Nhóm cha"
+                        sortRules={categorySortRules}
+                        onToggleSort={(key) =>
+                          setCategorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="slug"
+                        label="Slug"
+                        sortRules={categorySortRules}
+                        onToggleSort={(key) =>
+                          setCategorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="vatPercent"
+                        label="Thuế GTGT"
+                        align="center"
+                        sortRules={categorySortRules}
+                        onToggleSort={(key) =>
+                          setCategorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="sortOrder"
+                        label="Thứ tự"
+                        align="center"
+                        sortRules={categorySortRules}
+                        onToggleSort={(key) =>
+                          setCategorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="isActive"
+                        label="Trạng thái"
+                        sortRules={categorySortRules}
+                        onToggleSort={(key) =>
+                          setCategorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {orderedCategories.map(({ category, depth }) => {
+                    {displayedCategories.map(({ category, depth }) => {
                       const parentName = category.parentId
                         ? categoryById.get(category.parentId)?.name ?? '—'
                         : 'Nhóm gốc';

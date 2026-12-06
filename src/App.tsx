@@ -23,6 +23,7 @@ import {
   fetchPurchaseOrders,
   getAdminSessionUser,
   onAdminUserAuthChange,
+  recalculateShopMetricsInSupabase,
   signInAdminUser,
   signOutAdminUser,
 } from './lib/supabaseAdmin';
@@ -1096,10 +1097,16 @@ export default function App() {
       return { ok: false, errorMessage: res.errorMessage };
     }
     setAdminUser(res.user);
-    setAdminTab('orders');
+    const landingTab: AdminTab =
+      res.user.role === 'admin' || res.user.role === 'manager'
+        ? 'overview'
+        : 'orders';
+    setAdminTab(landingTab);
     setLoginNonce((n) => n + 1);
-    if (window.location.hash !== '#/admin') {
-      window.location.hash = '#/admin';
+    const targetHash =
+      landingTab === 'overview' ? '#/admin/overview' : '#/admin';
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
     }
     await Promise.all([syncAuthorizedDataForUser(res.user), syncCatalog(false)]);
     return { ok: true };
@@ -1206,6 +1213,14 @@ export default function App() {
     ]);
   };
 
+  const handleRecalculateMetrics = async () => {
+    const res = await recalculateShopMetricsInSupabase();
+    if (res.ok) {
+      await handleRefreshBulkData();
+    }
+    return res;
+  };
+
   const handleSaveShopSettings = async (
     nextSettings: ShopSettings,
   ): Promise<{
@@ -1259,6 +1274,11 @@ export default function App() {
     cartSummary.itemCount > 0 &&
     !isCartOpen;
 
+  const defaultAdminPortalTab: AdminTab =
+    !adminUser || adminUser.role === 'admin' || adminUser.role === 'manager'
+      ? 'overview'
+      : 'orders';
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       <Header
@@ -1270,7 +1290,7 @@ export default function App() {
         onOpenCart={() => setIsCartOpen(true)}
         onSelectNavCategory={handleSelectNavCategory}
         onNavigateShop={handleNavigateShop}
-        onOpenAdminPortal={() => handleOpenAdminPortal('orders')}
+        onOpenAdminPortal={() => handleOpenAdminPortal(defaultAdminPortalTab)}
         onOpenPurchases={
           canManageInventory(adminUser?.role)
             ? () => handleOpenAdminPortal('purchases')
@@ -1347,6 +1367,7 @@ export default function App() {
             onRefreshPriceTiers={syncPriceTiers}
             onCreateWholesaleOrder={handleCreateWholesaleOrder}
             onRefreshBulkData={handleRefreshBulkData}
+            onRecalculateMetrics={handleRecalculateMetrics}
             shopSettings={shopSettings}
             onSaveShopSettings={handleSaveShopSettings}
           />
@@ -1394,7 +1415,7 @@ export default function App() {
       <Footer
         isAuthenticated={isAuthenticated}
         shopSettings={shopSettings}
-        onOpenAdminPortal={() => handleOpenAdminPortal('orders')}
+        onOpenAdminPortal={() => handleOpenAdminPortal(defaultAdminPortalTab)}
         onSignOut={() => void handleAdminSignOut()}
       />
 

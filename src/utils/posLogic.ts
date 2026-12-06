@@ -438,6 +438,7 @@ export function addPosItemToDraft(
       unit: product.unit,
       variant: resolvedVariant,
       unitPrice: product.price,
+      costPrice: Math.max(0, Number(product.costPrice) || 0),
       quantity: Number(qty.toFixed(2)),
       image: product.image,
     },

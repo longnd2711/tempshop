@@ -59,6 +59,11 @@ import {
   printOrderDocument,
 } from '../utils/shopSettings';
 import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type SortRule,
+} from '../utils/tableSort';
+import {
   applyPriceTierToWholesaleItems,
   buildOrderRecordFromWholesaleTab,
   buildProductTierPriceMap,
@@ -72,6 +77,7 @@ import {
   resolveWholesalePackUnitPrice,
   saveWholesaleTabsState,
 } from '../utils/wholesaleLogic';
+import { SortableTableHeader } from './SortableTableHeader';
 
 interface WholesaleExportPanelProps {
   products: Product[];
@@ -107,6 +113,11 @@ interface WholesaleExportPanelProps {
   onRefreshOrders?: () => void;
   onRefreshPriceTiers: () => Promise<void>;
   onRefreshProducts: () => Promise<void>;
+  onViewCustomerOrderHistory?: (target: {
+    customerId?: string | null;
+    name?: string;
+    phone?: string;
+  }) => void;
 }
 
 interface TierFormState {
@@ -158,6 +169,7 @@ export function WholesaleExportPanel({
   onRefreshOrders,
   onRefreshPriceTiers,
   onRefreshProducts,
+  onViewCustomerOrderHistory,
 }: WholesaleExportPanelProps) {
   const effectiveTiers = priceTiers.length > 0 ? priceTiers : DEFAULT_PRICE_TIERS;
   const activeTiers = useMemo(
@@ -206,6 +218,7 @@ export function WholesaleExportPanel({
     useState(false);
   const [isHistoryBulkSubmitting, setIsHistoryBulkSubmitting] = useState(false);
   const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
+  const [historySortRules, setHistorySortRules] = useState<SortRule[]>([]);
 
   // Price tier management state
   const [tierForm, setTierForm] = useState<TierFormState>(EMPTY_TIER_FORM);
@@ -217,6 +230,7 @@ export function WholesaleExportPanel({
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [tierSortRules, setTierSortRules] = useState<SortRule[]>([]);
 
   // Product tier price matrix state
   const [matrixTierId, setMatrixTierId] = useState<string>('');
@@ -225,6 +239,7 @@ export function WholesaleExportPanel({
     {},
   );
   const [isSavingMatrix, setIsSavingMatrix] = useState(false);
+  const [matrixSortRules, setMatrixSortRules] = useState<SortRule[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -757,6 +772,24 @@ export function WholesaleExportPanel({
     [wholesaleOrders, historyQuery, historyStatusFilter, userRole],
   );
 
+  const sortedWholesaleOrders = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredWholesaleOrders, historySortRules, {
+        orderCode: (o) =>
+          (o.createdAtIso ? Date.parse(o.createdAtIso) : NaN) || o.orderCode,
+        customerName: (o) => o.customerName || '',
+        itemCount: (o) => o.items.length,
+        total: (o) => o.total ?? 0,
+        status: (o) =>
+          o.status === 'cancelled'
+            ? -1
+            : Number(o.isConfirmed) * 4 +
+              Number(o.isDelivered) * 2 +
+              Number(o.isPaid),
+      }),
+    [filteredWholesaleOrders, historySortRules],
+  );
+
   const getWholesaleKey = (o: OrderRecord) => o.id ?? o.orderCode;
   const selectedHistorySet = useMemo(
     () => new Set(selectedHistoryKeys),
@@ -869,6 +902,36 @@ export function WholesaleExportPanel({
         getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
     }).slice(0, 80);
   }, [matrixQuery, products]);
+
+  const sortedTiers = useMemo(
+    () =>
+      sortRowsByMultiColumns(effectiveTiers, tierSortRules, {
+        name: (t) => t.name,
+        discountPercent: (t) => t.discountPercent,
+        isActive: (t) => (t.isActive ? 1 : 0),
+      }),
+    [effectiveTiers, tierSortRules],
+  );
+
+  const sortedMatrixProducts = useMemo(
+    () =>
+      sortRowsByMultiColumns(matrixProducts, matrixSortRules, {
+        sku: (p) => p.sku,
+        name: (p) => p.name,
+        costPrice: (p) => p.costPrice ?? 0,
+        price: (p) => p.price,
+        discountedPrice: (p) =>
+          Math.max(
+            0,
+            Math.round(
+              p.price * (1 - (selectedMatrixTier?.discountPercent ?? 0) / 100),
+            ),
+          ),
+        fixedPrice: (p) =>
+          tierPriceMap.get(`${p.id}::${selectedMatrixTier?.id ?? ''}`) ?? null,
+      }),
+    [matrixProducts, matrixSortRules, selectedMatrixTier, tierPriceMap],
+  );
 
   const dirtyEntriesForMatrixTier = useMemo(() => {
     if (!selectedMatrixTier) return [];
@@ -1124,9 +1187,26 @@ export function WholesaleExportPanel({
                 {selectedCustomer ? (
                   <div className="flex items-center justify-between gap-2 min-h-[40px] px-3 py-1.5 bg-blue-50 border border-blue-200 rounded-lg text-xs">
                     <div className="min-w-0">
-                      <span className="font-semibold text-slate-900">
-                        {selectedCustomer.fullName || selectedCustomer.phone}
-                      </span>
+                      {onViewCustomerOrderHistory ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onViewCustomerOrderHistory({
+                              customerId: selectedCustomer.id,
+                              name: selectedCustomer.fullName,
+                              phone: selectedCustomer.phone,
+                            })
+                          }
+                          title="Xem lịch sử mua hàng của khách hàng này"
+                          className="font-semibold text-blue-800 hover:text-blue-900 hover:underline cursor-pointer"
+                        >
+                          {selectedCustomer.fullName || selectedCustomer.phone}
+                        </button>
+                      ) : (
+                        <span className="font-semibold text-slate-900">
+                          {selectedCustomer.fullName || selectedCustomer.phone}
+                        </span>
+                      )}
                       <span className="ml-2 font-mono text-slate-600">
                         {selectedCustomer.phone}
                       </span>
@@ -2286,16 +2366,52 @@ export function WholesaleExportPanel({
                           className="w-4 h-4 accent-blue-700 cursor-pointer"
                         />
                       </th>
-                      <th className="py-3 px-4">Mã phiếu / Bảng giá</th>
-                      <th className="py-3 px-4">Khách hàng</th>
-                      <th className="py-3 px-4">Mặt hàng</th>
-                      <th className="py-3 px-4 text-right">Tổng tiền / Nợ</th>
-                      <th className="py-3 px-4">Trạng thái</th>
+                      <SortableTableHeader
+                        columnKey="orderCode"
+                        label="Mã phiếu / Bảng giá"
+                        sortRules={historySortRules}
+                        onToggleSort={(key) =>
+                          setHistorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="customerName"
+                        label="Khách hàng"
+                        sortRules={historySortRules}
+                        onToggleSort={(key) =>
+                          setHistorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="itemCount"
+                        label="Mặt hàng"
+                        sortRules={historySortRules}
+                        onToggleSort={(key) =>
+                          setHistorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="total"
+                        label="Tổng tiền / Nợ"
+                        align="right"
+                        sortRules={historySortRules}
+                        onToggleSort={(key) =>
+                          setHistorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="status"
+                        label="Trạng thái"
+                        sortRules={historySortRules}
+                        onToggleSort={(key) =>
+                          setHistorySortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                       <th className="py-3 px-4 text-right">In phiếu</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredWholesaleOrders.map((order) => {
+                    {sortedWholesaleOrders.map((order) => {
                       const rowKey = getWholesaleKey(order);
                       const isChecked = selectedHistorySet.has(rowKey);
                       const paidAmt = getOrderPaidAmount(order);
@@ -2328,9 +2444,26 @@ export function WholesaleExportPanel({
                             </p>
                           </td>
                           <td className="py-3.5 px-4 text-xs">
-                            <p className="font-semibold text-slate-900">
-                              {order.customerName || 'Khách sỉ'}
-                            </p>
+                            {onViewCustomerOrderHistory ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onViewCustomerOrderHistory({
+                                    customerId: order.customerId ?? null,
+                                    name: order.customerName,
+                                    phone: order.phone,
+                                  })
+                                }
+                                title="Xem lịch sử mua hàng của khách hàng này"
+                                className="font-semibold text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
+                              >
+                                {order.customerName || 'Khách sỉ'}
+                              </button>
+                            ) : (
+                              <p className="font-semibold text-slate-900">
+                                {order.customerName || 'Khách sỉ'}
+                              </p>
+                            )}
                             {order.phone && (
                               <p className="font-mono text-slate-600 mt-0.5">
                                 {order.phone}
@@ -2493,14 +2626,37 @@ export function WholesaleExportPanel({
                 <table className="w-full text-left border-collapse text-xs sm:text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 text-xs font-semibold text-slate-600 bg-slate-50/50">
-                      <th className="py-2.5 px-3">Mã / Tên bảng giá</th>
-                      <th className="py-2.5 px-3 text-right">Giảm % mặc định</th>
-                      <th className="py-2.5 px-3 text-center">Trạng thái</th>
+                      <SortableTableHeader
+                        columnKey="name"
+                        label="Mã / Tên bảng giá"
+                        sortRules={tierSortRules}
+                        onToggleSort={(key) =>
+                          setTierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="discountPercent"
+                        label="Giảm % mặc định"
+                        align="right"
+                        sortRules={tierSortRules}
+                        onToggleSort={(key) =>
+                          setTierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="isActive"
+                        label="Trạng thái"
+                        align="center"
+                        sortRules={tierSortRules}
+                        onToggleSort={(key) =>
+                          setTierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                       <th className="py-2.5 px-3 text-right">Thao tác</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {effectiveTiers.map((tier) => (
+                    {sortedTiers.map((tier) => (
                       <tr key={tier.id} className="hover:bg-slate-50">
                         <td className="py-2.5 px-3">
                           <div className="flex items-center gap-2">
@@ -2788,20 +2944,63 @@ export function WholesaleExportPanel({
               <table className="w-full min-w-[760px] text-left border-collapse text-xs sm:text-sm">
                 <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                   <tr>
-                    <th className="py-2.5 px-3">SKU</th>
-                    <th className="py-2.5 px-3">Tên sản phẩm</th>
-                    <th className="py-2.5 px-3 text-right">Giá vốn</th>
-                    <th className="py-2.5 px-3 text-right">Giá bán lẻ</th>
-                    <th className="py-2.5 px-3 text-right">
-                      Giá theo % (-{selectedMatrixTier?.discountPercent ?? 0}%)
-                    </th>
-                    <th className="py-2.5 px-3 text-right w-44">
-                      Giá cố định (đ / ĐV gốc)
-                    </th>
+                    <SortableTableHeader
+                      columnKey="sku"
+                      label="SKU"
+                      sortRules={matrixSortRules}
+                      onToggleSort={(key) =>
+                        setMatrixSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="name"
+                      label="Tên sản phẩm"
+                      sortRules={matrixSortRules}
+                      onToggleSort={(key) =>
+                        setMatrixSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="costPrice"
+                      label="Giá vốn"
+                      align="right"
+                      sortRules={matrixSortRules}
+                      onToggleSort={(key) =>
+                        setMatrixSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="price"
+                      label="Giá bán lẻ"
+                      align="right"
+                      sortRules={matrixSortRules}
+                      onToggleSort={(key) =>
+                        setMatrixSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="discountedPrice"
+                      label={`Giá theo % (-${selectedMatrixTier?.discountPercent ?? 0}%)`}
+                      align="right"
+                      sortRules={matrixSortRules}
+                      onToggleSort={(key) =>
+                        setMatrixSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="fixedPrice"
+                      label="Giá cố định (đ / ĐV gốc)"
+                      align="right"
+                      className="w-44"
+                      sortRules={matrixSortRules}
+                      onToggleSort={(key) =>
+                        setMatrixSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {matrixProducts.map((p) => {
+                  {sortedMatrixProducts.map((p) => {
                     const tierId = selectedMatrixTier?.id ?? '';
                     const key = `${p.id}::${tierId}`;
                     const storedPrice = tierPriceMap.get(key);

@@ -351,6 +351,11 @@ export function buildOrderRecordFromWholesaleTab(
       0,
       Math.round((Number(item.unitPrice) || 0) - (Number(item.discountAmount) || 0)),
     );
+    const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
+    const snapshotCostPerSoldUnit = Math.max(
+      0,
+      Math.round((Number(item.costPrice) || 0) * conv),
+    );
     return {
       productId: item.productId,
       sku: item.sku,
@@ -359,8 +364,9 @@ export function buildOrderRecordFromWholesaleTab(
       unit: item.unitLabel,
       variant: item.variant || 'Tiêu chuẩn',
       unitPrice: netUnitPrice,
+      costPrice: snapshotCostPerSoldUnit,
       quantity: item.quantity,
-      conversionFactor: Math.max(0.01, Number(item.conversionFactor) || 1),
+      conversionFactor: conv,
       discountPercent: Math.max(0, Number(item.discountPercent) || 0),
       discountAmount: Math.max(0, Number(item.discountAmount) || 0),
       image: item.image,

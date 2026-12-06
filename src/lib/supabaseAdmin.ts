@@ -2638,6 +2638,10 @@ export async function createWholesaleOrderInSupabase(
       variant: item.variant,
       unit: item.unit,
       unit_price: item.unitPrice,
+      cost_price:
+        item.costPrice !== undefined && Number.isFinite(Number(item.costPrice))
+          ? Math.max(0, Number(item.costPrice))
+          : null,
       quantity: item.quantity,
       conversion_factor: Math.max(0.01, Number(item.conversionFactor ?? 1) || 1),
       discount_percent: Math.max(0, Number(item.discountPercent ?? 0) || 0),
@@ -3129,6 +3133,77 @@ export async function fetchProductStockMovements(productId: string): Promise<{
       movements: [],
       errorMessage:
         err instanceof Error ? err.message : 'Lỗi tải thẻ kho sản phẩm',
+    };
+  }
+}
+
+export async function recalculateShopMetricsInSupabase(): Promise<{
+  ok: boolean;
+  productsUpdated: number;
+  ordersUpdated: number;
+  customersUpdated: number;
+  purchaseOrdersUpdated: number;
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return {
+      ok: false,
+      productsUpdated: 0,
+      ordersUpdated: 0,
+      customersUpdated: 0,
+      purchaseOrdersUpdated: 0,
+      errorMessage: 'Chưa cấu hình Supabase.',
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) {
+      return {
+        ok: false,
+        productsUpdated: 0,
+        ordersUpdated: 0,
+        customersUpdated: 0,
+        purchaseOrdersUpdated: 0,
+        errorMessage: 'Phiên đăng nhập quản trị đã hết hạn.',
+      };
+    }
+
+    const { data, error } = await supabase.rpc('recalculate_shop_metrics');
+    if (error) {
+      return {
+        ok: false,
+        productsUpdated: 0,
+        ordersUpdated: 0,
+        customersUpdated: 0,
+        purchaseOrdersUpdated: 0,
+        errorMessage: /recalculate_shop_metrics|function|schema cache/i.test(
+          error.message,
+        )
+          ? 'Chưa có hàm recalculate_shop_metrics trên Supabase. Vui lòng chạy file db_creat/upgrade_schema_19.sql trong Supabase SQL Editor.'
+          : error.message,
+      };
+    }
+
+    const resObj = (data ?? {}) as Record<string, unknown>;
+    return {
+      ok: true,
+      productsUpdated: Number(resObj.products_updated ?? 0),
+      ordersUpdated: Number(resObj.orders_updated ?? 0),
+      customersUpdated: Number(resObj.customers_updated ?? 0),
+      purchaseOrdersUpdated: Number(resObj.purchase_orders_updated ?? 0),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      productsUpdated: 0,
+      ordersUpdated: 0,
+      customersUpdated: 0,
+      purchaseOrdersUpdated: 0,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi đối soát số liệu toàn hệ thống',
     };
   }
 }

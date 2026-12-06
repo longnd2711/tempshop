@@ -867,6 +867,7 @@ CREATE TABLE public.order_items (
     variant TEXT NOT NULL DEFAULT 'Tiêu chuẩn',
     unit TEXT NOT NULL DEFAULT 'Cái',
     unit_price NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+    cost_price NUMERIC(12, 2),
     quantity NUMERIC(12, 2) NOT NULL DEFAULT 1 CHECK (quantity > 0),
     conversion_factor NUMERIC(10, 2) NOT NULL DEFAULT 1 CHECK (conversion_factor > 0),
     discount_percent NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (discount_percent >= 0 AND discount_percent <= 100),
@@ -1705,9 +1706,12 @@ DECLARE
     v_clean_extra_fees JSONB := '[]'::jsonb;
     v_extra_fee_total NUMERIC(12, 2) := 0;
     v_product_id UUID;
+    v_prod_cost NUMERIC(12, 2) := 0;
     v_raw_product_id TEXT;
+    v_raw_cost TEXT;
     v_item_sku TEXT;
     v_unit_price NUMERIC(12, 2);
+    v_cost_price NUMERIC(12, 2);
     v_quantity NUMERIC(12, 2);
     v_conv NUMERIC(10, 2);
     v_disc_pct NUMERIC(5, 2);
@@ -1952,23 +1956,30 @@ BEGIN
         v_raw_product_id := NULLIF(TRIM(COALESCE(v_item->>'product_id', '')), '');
         v_item_sku := COALESCE(TRIM(v_item->>'sku'), '');
         v_product_id := NULL;
+        v_prod_cost := 0;
         IF v_raw_product_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
-            SELECT id INTO v_product_id FROM public.products WHERE id = v_raw_product_id::UUID;
+            SELECT id, COALESCE(cost_price, 0) INTO v_product_id, v_prod_cost FROM public.products WHERE id = v_raw_product_id::UUID;
         END IF;
         IF v_product_id IS NULL AND v_item_sku <> '' THEN
-            SELECT id INTO v_product_id FROM public.products WHERE UPPER(sku) = UPPER(v_item_sku) LIMIT 1;
+            SELECT id, COALESCE(cost_price, 0) INTO v_product_id, v_prod_cost FROM public.products WHERE UPPER(sku) = UPPER(v_item_sku) LIMIT 1;
         END IF;
 
         v_unit_price := GREATEST(COALESCE((v_item->>'unit_price')::NUMERIC(12, 2), 0), 0);
         v_quantity := COALESCE((v_item->>'quantity')::NUMERIC(12, 2), 1);
         v_conv := GREATEST(COALESCE((v_item->>'conversion_factor')::NUMERIC(10, 2), 1), 0.01);
+        v_raw_cost := NULLIF(TRIM(COALESCE(v_item->>'cost_price', '')), '');
+        IF v_raw_cost IS NOT NULL THEN
+            v_cost_price := GREATEST(v_raw_cost::NUMERIC(12, 2), 0);
+        ELSE
+            v_cost_price := GREATEST(ROUND(COALESCE(v_prod_cost, 0) * v_conv, 2), 0);
+        END IF;
         v_disc_pct := LEAST(GREATEST(COALESCE((v_item->>'discount_percent')::NUMERIC(5, 2), 0), 0), 100);
         v_disc_amt := GREATEST(COALESCE((v_item->>'discount_amount')::NUMERIC(12, 2), 0), 0);
         v_line_total := v_unit_price * v_quantity;
 
         INSERT INTO public.order_items (
             order_id, product_id, sku, product_name, variant, unit,
-            unit_price, quantity, conversion_factor, discount_percent, discount_amount,
+            unit_price, cost_price, quantity, conversion_factor, discount_percent, discount_amount,
             line_total, image_url
         )
         VALUES (
@@ -1979,6 +1990,7 @@ BEGIN
             COALESCE(NULLIF(TRIM(v_item->>'variant'), ''), 'Tiêu chuẩn'),
             COALESCE(NULLIF(TRIM(v_item->>'unit'), ''), 'Cái'),
             v_unit_price,
+            v_cost_price,
             v_quantity,
             v_conv,
             v_disc_pct,
@@ -2056,9 +2068,12 @@ DECLARE
     v_clean_extra_fees JSONB := '[]'::jsonb;
     v_extra_fee_total NUMERIC(12, 2) := 0;
     v_product_id UUID;
+    v_prod_cost NUMERIC(12, 2) := 0;
     v_raw_product_id TEXT;
+    v_raw_cost TEXT;
     v_item_sku TEXT;
     v_unit_price NUMERIC(12, 2);
+    v_cost_price NUMERIC(12, 2);
     v_quantity NUMERIC(12, 2);
     v_conv NUMERIC(10, 2);
     v_disc_pct NUMERIC(5, 2);
@@ -2315,23 +2330,30 @@ BEGIN
         v_raw_product_id := NULLIF(TRIM(COALESCE(v_item->>'product_id', '')), '');
         v_item_sku := COALESCE(TRIM(v_item->>'sku'), '');
         v_product_id := NULL;
+        v_prod_cost := 0;
         IF v_raw_product_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
-            SELECT id INTO v_product_id FROM public.products WHERE id = v_raw_product_id::UUID;
+            SELECT id, COALESCE(cost_price, 0) INTO v_product_id, v_prod_cost FROM public.products WHERE id = v_raw_product_id::UUID;
         END IF;
         IF v_product_id IS NULL AND v_item_sku <> '' THEN
-            SELECT id INTO v_product_id FROM public.products WHERE UPPER(sku) = UPPER(v_item_sku) LIMIT 1;
+            SELECT id, COALESCE(cost_price, 0) INTO v_product_id, v_prod_cost FROM public.products WHERE UPPER(sku) = UPPER(v_item_sku) LIMIT 1;
         END IF;
 
         v_unit_price := GREATEST(COALESCE((v_item->>'unit_price')::NUMERIC(12, 2), 0), 0);
         v_quantity := COALESCE((v_item->>'quantity')::NUMERIC(12, 2), 1);
         v_conv := GREATEST(COALESCE((v_item->>'conversion_factor')::NUMERIC(10, 2), 1), 0.01);
+        v_raw_cost := NULLIF(TRIM(COALESCE(v_item->>'cost_price', '')), '');
+        IF v_raw_cost IS NOT NULL THEN
+            v_cost_price := GREATEST(v_raw_cost::NUMERIC(12, 2), 0);
+        ELSE
+            v_cost_price := GREATEST(ROUND(COALESCE(v_prod_cost, 0) * v_conv, 2), 0);
+        END IF;
         v_disc_pct := LEAST(GREATEST(COALESCE((v_item->>'discount_percent')::NUMERIC(5, 2), 0), 0), 100);
         v_disc_amt := GREATEST(COALESCE((v_item->>'discount_amount')::NUMERIC(12, 2), 0), 0);
         v_line_total := v_unit_price * v_quantity;
 
         INSERT INTO public.order_items (
             order_id, product_id, sku, product_name, variant, unit,
-            unit_price, quantity, conversion_factor, discount_percent, discount_amount,
+            unit_price, cost_price, quantity, conversion_factor, discount_percent, discount_amount,
             line_total, image_url
         )
         VALUES (
@@ -2342,6 +2364,7 @@ BEGIN
             COALESCE(NULLIF(TRIM(v_item->>'variant'), ''), 'Tiêu chuẩn'),
             COALESCE(NULLIF(TRIM(v_item->>'unit'), ''), 'Cái'),
             v_unit_price,
+            v_cost_price,
             v_quantity,
             v_conv,
             v_disc_pct,
@@ -2416,9 +2439,12 @@ DECLARE
     v_clean_extra_fees JSONB := '[]'::jsonb;
     v_extra_fee_total NUMERIC(12, 2) := 0;
     v_product_id UUID;
+    v_prod_cost NUMERIC(12, 2) := 0;
     v_raw_product_id TEXT;
+    v_raw_cost TEXT;
     v_item_sku TEXT;
     v_unit_price NUMERIC(12, 2);
+    v_cost_price NUMERIC(12, 2);
     v_quantity NUMERIC(12, 2);
     v_conv NUMERIC(10, 2);
     v_disc_pct NUMERIC(5, 2);
@@ -2612,23 +2638,30 @@ BEGIN
         v_raw_product_id := NULLIF(TRIM(COALESCE(v_item->>'product_id', '')), '');
         v_item_sku := COALESCE(TRIM(v_item->>'sku'), '');
         v_product_id := NULL;
+        v_prod_cost := 0;
         IF v_raw_product_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
-            SELECT id INTO v_product_id FROM public.products WHERE id = v_raw_product_id::UUID;
+            SELECT id, COALESCE(cost_price, 0) INTO v_product_id, v_prod_cost FROM public.products WHERE id = v_raw_product_id::UUID;
         END IF;
         IF v_product_id IS NULL AND v_item_sku <> '' THEN
-            SELECT id INTO v_product_id FROM public.products WHERE UPPER(sku) = UPPER(v_item_sku) LIMIT 1;
+            SELECT id, COALESCE(cost_price, 0) INTO v_product_id, v_prod_cost FROM public.products WHERE UPPER(sku) = UPPER(v_item_sku) LIMIT 1;
         END IF;
 
         v_unit_price := GREATEST(COALESCE((v_item->>'unit_price')::NUMERIC(12, 2), 0), 0);
         v_quantity := COALESCE((v_item->>'quantity')::NUMERIC(12, 2), 1);
         v_conv := GREATEST(COALESCE((v_item->>'conversion_factor')::NUMERIC(10, 2), 1), 0.01);
+        v_raw_cost := NULLIF(TRIM(COALESCE(v_item->>'cost_price', '')), '');
+        IF v_raw_cost IS NOT NULL THEN
+            v_cost_price := GREATEST(v_raw_cost::NUMERIC(12, 2), 0);
+        ELSE
+            v_cost_price := GREATEST(ROUND(COALESCE(v_prod_cost, 0) * v_conv, 2), 0);
+        END IF;
         v_disc_pct := LEAST(GREATEST(COALESCE((v_item->>'discount_percent')::NUMERIC(5, 2), 0), 0), 100);
         v_disc_amt := GREATEST(COALESCE((v_item->>'discount_amount')::NUMERIC(12, 2), 0), 0);
         v_line_total := ROUND(v_unit_price * v_quantity, 0);
 
         INSERT INTO public.order_items (
             order_id, product_id, sku, product_name, variant, unit,
-            unit_price, quantity, conversion_factor, discount_percent, discount_amount,
+            unit_price, cost_price, quantity, conversion_factor, discount_percent, discount_amount,
             line_total, image_url
         )
         VALUES (
@@ -2639,6 +2672,7 @@ BEGIN
             COALESCE(NULLIF(TRIM(v_item->>'variant'), ''), 'Tiêu chuẩn'),
             COALESCE(NULLIF(TRIM(v_item->>'unit'), ''), 'Cái'),
             v_unit_price,
+            v_cost_price,
             v_quantity,
             v_conv,
             v_disc_pct,
@@ -4253,6 +4287,154 @@ $$;
 
 REVOKE ALL ON FUNCTION public.admin_bulk_delete_purchase_orders(UUID[], BOOLEAN, BOOLEAN) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.admin_bulk_delete_purchase_orders(UUID[], BOOLEAN, BOOLEAN) TO authenticated;
+
+-- ============================================================================
+-- 08A. RPC đối soát số liệu toàn hệ thống (recalculate_shop_metrics)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.recalculate_shop_metrics()
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_role TEXT;
+    v_products_updated INTEGER := 0;
+    v_orders_updated INTEGER := 0;
+    v_customers_updated INTEGER := 0;
+    v_purchase_orders_updated INTEGER := 0;
+BEGIN
+    v_role := public.current_app_role();
+    IF auth.uid() IS NULL OR v_role NOT IN ('manager', 'admin') THEN
+        RAISE EXCEPTION 'Chỉ tài khoản quản lý (manager/admin) mới được phép đối soát số liệu toàn hệ thống';
+    END IF;
+
+    WITH normalized_orders AS (
+        SELECT
+            id,
+            CASE
+                WHEN COALESCE(status, 'pending') = 'cancelled' THEN 0::NUMERIC(12, 2)
+                WHEN COALESCE(is_paid, false) = true THEN GREATEST(COALESCE(total_amount, 0), 0)
+                ELSE LEAST(GREATEST(COALESCE(paid_amount, 0), 0), GREATEST(COALESCE(total_amount, 0), 0))
+            END AS next_paid_amount,
+            CASE
+                WHEN COALESCE(status, 'pending') = 'cancelled' THEN false
+                WHEN COALESCE(is_paid, false) = true THEN true
+                WHEN COALESCE(total_amount, 0) > 0 AND LEAST(GREATEST(COALESCE(paid_amount, 0), 0), GREATEST(COALESCE(total_amount, 0), 0)) >= COALESCE(total_amount, 0) THEN true
+                ELSE false
+            END AS next_is_paid
+        FROM public.orders
+    )
+    UPDATE public.orders o
+    SET
+        paid_amount = n.next_paid_amount,
+        is_paid = n.next_is_paid,
+        status = CASE
+            WHEN COALESCE(o.status, 'pending') = 'cancelled' THEN 'cancelled'
+            WHEN COALESCE(o.is_confirmed, false) AND COALESCE(o.is_delivered, false) AND n.next_is_paid THEN 'completed'
+            WHEN COALESCE(o.status, 'pending') = 'completed' AND (NOT COALESCE(o.is_delivered, false) OR NOT n.next_is_paid) THEN
+                CASE WHEN COALESCE(o.is_confirmed, false) THEN 'confirmed' ELSE 'pending' END
+            ELSE o.status
+        END
+    FROM normalized_orders n
+    WHERE o.id = n.id
+      AND (
+          o.paid_amount IS DISTINCT FROM n.next_paid_amount
+          OR o.is_paid IS DISTINCT FROM n.next_is_paid
+          OR (
+              COALESCE(o.status, 'pending') <> 'cancelled'
+              AND (
+                  (COALESCE(o.is_confirmed, false) AND COALESCE(o.is_delivered, false) AND n.next_is_paid AND o.status <> 'completed')
+                  OR (o.status = 'completed' AND (NOT COALESCE(o.is_delivered, false) OR NOT n.next_is_paid))
+              )
+          )
+      );
+    GET DIAGNOSTICS v_orders_updated = ROW_COUNT;
+
+    WITH ordered_agg AS (
+        SELECT
+            COALESCE(oi.product_id, p.id) AS resolved_product_id,
+            GREATEST(
+                COALESCE(SUM(oi.quantity * GREATEST(COALESCE(oi.conversion_factor, 1), 0.01)), 0),
+                0
+            )::NUMERIC(12, 2) AS qty_ordered
+        FROM public.order_items oi
+        JOIN public.orders o ON o.id = oi.order_id
+        LEFT JOIN public.products p
+            ON oi.product_id IS NULL
+           AND NULLIF(TRIM(oi.sku), '') IS NOT NULL
+           AND UPPER(p.sku) = UPPER(TRIM(oi.sku))
+        WHERE COALESCE(o.is_delivered, false) = false
+          AND COALESCE(o.status, 'pending') NOT IN ('completed', 'cancelled')
+          AND COALESCE(oi.product_id, p.id) IS NOT NULL
+        GROUP BY COALESCE(oi.product_id, p.id)
+    )
+    UPDATE public.products pr
+    SET ordered_quantity = COALESCE(agg.qty_ordered, 0)
+    FROM (
+        SELECT p2.id, COALESCE(oa.qty_ordered, 0) AS qty_ordered
+        FROM public.products p2
+        LEFT JOIN ordered_agg oa ON oa.resolved_product_id = p2.id
+    ) agg
+    WHERE pr.id = agg.id
+      AND pr.ordered_quantity IS DISTINCT FROM agg.qty_ordered;
+    GET DIAGNOSTICS v_products_updated = ROW_COUNT;
+
+    WITH cust_agg AS (
+        SELECT
+            customer_id,
+            COUNT(*)::INTEGER AS cnt,
+            COALESCE(SUM(total_amount), 0)::NUMERIC(12, 2) AS spent,
+            MAX(created_at) AS last_at
+        FROM public.orders
+        WHERE customer_id IS NOT NULL
+          AND COALESCE(status, 'pending') <> 'cancelled'
+        GROUP BY customer_id
+    )
+    UPDATE public.customers c
+    SET
+        total_orders = COALESCE(ca.cnt, 0),
+        total_spent = COALESCE(ca.spent, 0),
+        last_order_at = ca.last_at
+    FROM (
+        SELECT c2.id, ca2.cnt, ca2.spent, ca2.last_at
+        FROM public.customers c2
+        LEFT JOIN cust_agg ca2 ON ca2.customer_id = c2.id
+    ) ca
+    WHERE c.id = ca.id
+      AND (
+          c.total_orders IS DISTINCT FROM COALESCE(ca.cnt, 0)
+          OR c.total_spent IS DISTINCT FROM COALESCE(ca.spent, 0)
+          OR c.last_order_at IS DISTINCT FROM ca.last_at
+      );
+    GET DIAGNOSTICS v_customers_updated = ROW_COUNT;
+
+    UPDATE public.purchase_orders
+    SET
+        paid_amount = LEAST(GREATEST(COALESCE(paid_amount, 0), 0), GREATEST(COALESCE(total_amount, 0), 0)),
+        is_paid = CASE
+            WHEN COALESCE(total_amount, 0) <= 0 THEN true
+            ELSE LEAST(GREATEST(COALESCE(paid_amount, 0), 0), GREATEST(COALESCE(total_amount, 0), 0)) >= COALESCE(total_amount, 0)
+        END
+    WHERE paid_amount IS DISTINCT FROM LEAST(GREATEST(COALESCE(paid_amount, 0), 0), GREATEST(COALESCE(total_amount, 0), 0))
+       OR is_paid IS DISTINCT FROM CASE
+            WHEN COALESCE(total_amount, 0) <= 0 THEN true
+            ELSE LEAST(GREATEST(COALESCE(paid_amount, 0), 0), GREATEST(COALESCE(total_amount, 0), 0)) >= COALESCE(total_amount, 0)
+        END;
+    GET DIAGNOSTICS v_purchase_orders_updated = ROW_COUNT;
+
+    RETURN jsonb_build_object(
+        'products_updated', v_products_updated,
+        'orders_updated', v_orders_updated,
+        'customers_updated', v_customers_updated,
+        'purchase_orders_updated', v_purchase_orders_updated,
+        'recalculated_at', NOW()
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.recalculate_shop_metrics() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.recalculate_shop_metrics() TO authenticated;
 
 -- ============================================================================
 -- 08B. Cài đặt thông tin cửa hàng & mẫu in (shop_settings)

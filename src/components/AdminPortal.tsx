@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
+  BarChart3,
   Briefcase,
   ClipboardList,
   Layers,
@@ -24,11 +25,14 @@ import type {
   CategoryNode,
   CustomerRecord,
   DeliveryMethod,
+  OrderNavigationRequest,
   OrderRecord,
   PaymentMethod,
   PriceTierRecord,
   Product,
+  ProductStockFilter,
   ProductTierPriceRecord,
+  PurchaseNavigationRequest,
   PurchaseOrderRecord,
   QuickVoucherDraft,
   ShopSettings,
@@ -39,6 +43,7 @@ import {
   canAccessAdminTab,
   canBulkManageShop,
   canManageInventory,
+  canManageOverview,
   canManageShopSettings,
   canManageUsers,
   canManageWholesale,
@@ -48,6 +53,7 @@ import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import { CashbookAdminPanel } from './CashbookAdminPanel';
 import { CustomersAdminPanel } from './CustomersAdminPanel';
 import { OrdersPage } from './OrdersPage';
+import { OverviewAdminPanel } from './OverviewAdminPanel';
 import { ProductsAdminPanel } from './ProductsAdminPanel';
 import { PurchasesAdminPanel } from './PurchasesAdminPanel';
 import { ShopBulkAdminPanel } from './ShopBulkAdminPanel';
@@ -146,6 +152,14 @@ interface AdminPortalProps {
   }>;
 
   onRefreshBulkData?: () => Promise<void>;
+  onRecalculateMetrics?: () => Promise<{
+    ok: boolean;
+    productsUpdated: number;
+    ordersUpdated: number;
+    customersUpdated: number;
+    purchaseOrdersUpdated: number;
+    errorMessage?: string;
+  }>;
 
   shopSettings?: ShopSettings;
   onSaveShopSettings?: (nextSettings: ShopSettings) => Promise<{
@@ -161,6 +175,7 @@ const TAB_CONFIG: Array<{
   label: string;
   icon: typeof ClipboardList;
 }> = [
+  { id: 'overview', label: 'Tổng quan', icon: BarChart3 },
   { id: 'orders', label: 'Quản lý đơn hàng', icon: ClipboardList },
   { id: 'wholesale', label: 'Xuất bán buôn', icon: Truck },
   { id: 'customers', label: 'Khách hàng', icon: Users },
@@ -226,6 +241,7 @@ export function AdminPortal({
   onRefreshPriceTiers,
   onCreateWholesaleOrder,
   onRefreshBulkData,
+  onRecalculateMetrics,
   shopSettings = DEFAULT_SHOP_SETTINGS,
   onSaveShopSettings,
 }: AdminPortalProps) {
@@ -235,9 +251,12 @@ export function AdminPortal({
   const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
   const [pendingVoucherDraft, setPendingVoucherDraft] =
     useState<QuickVoucherDraft | null>(null);
-  const [pendingOrderCustomerFilter, setPendingOrderCustomerFilter] = useState<{
-    query: string;
-    label: string;
+  const [pendingOrderNav, setPendingOrderNav] =
+    useState<OrderNavigationRequest | null>(null);
+  const [pendingPurchaseNav, setPendingPurchaseNav] =
+    useState<PurchaseNavigationRequest | null>(null);
+  const [pendingProductStockFilter, setPendingProductStockFilter] = useState<{
+    stockFilter: ProductStockFilter;
     nonce: number;
   } | null>(null);
 
@@ -246,17 +265,46 @@ export function AdminPortal({
     onSelectTab('cashbook');
   };
 
-  const handleViewCustomerOrderHistory = (customer: CustomerRecord) => {
-    const queryValue = customer.phone.trim() || customer.fullName.trim();
+  const handleViewCustomerOrderHistory = (
+    target:
+      | CustomerRecord
+      | { customerId?: string | null; name?: string; phone?: string },
+  ) => {
+    const customerId = 'id' in target ? target.id : (target.customerId ?? null);
+    const fullName = 'fullName' in target ? target.fullName : (target.name ?? '');
+    const phone = target.phone ?? '';
+    const queryValue = customerId ? '' : phone.trim() || fullName.trim();
     const labelValue =
-      [customer.fullName.trim(), customer.phone.trim()].filter(Boolean).join(' · ') ||
-      'Khách hàng';
-    setPendingOrderCustomerFilter({
+      [fullName.trim(), phone.trim()].filter(Boolean).join(' · ') || 'Khách hàng';
+    setPendingOrderNav({
+      customerId,
+      customerPhone: phone.trim(),
       query: queryValue,
       label: labelValue,
+      confirmFilter: 'all',
+      deliveryFilter: 'all',
+      payFilter: 'all',
+      resetDates: true,
       nonce: Date.now(),
     });
     onSelectTab('orders');
+  };
+
+  const handleNavigateOrders = (req: Omit<OrderNavigationRequest, 'nonce'>) => {
+    setPendingOrderNav({ ...req, nonce: Date.now() });
+    onSelectTab('orders');
+  };
+
+  const handleNavigatePurchases = (
+    req: Omit<PurchaseNavigationRequest, 'nonce'>,
+  ) => {
+    setPendingPurchaseNav({ ...req, nonce: Date.now() });
+    onSelectTab('purchases');
+  };
+
+  const handleNavigateProducts = (stockFilter: ProductStockFilter) => {
+    setPendingProductStockFilter({ stockFilter, nonce: Date.now() });
+    onSelectTab('products');
   };
 
   const handleLoginSubmit = async (e: FormEvent) => {
@@ -500,6 +548,7 @@ export function AdminPortal({
                 Tài khoản nhân viên (<strong>staff</strong>) chỉ có quyền truy cập{' '}
                 <strong>Quản lý đơn hàng</strong>, <strong>Khách hàng</strong> và{' '}
                 <strong>Thu Chi &amp; Công nợ</strong>. Các mục{' '}
+                <strong>Tổng quan</strong>,{' '}
                 <strong>Xuất bán buôn</strong>,{' '}
                 <strong>Quản lý hàng hóa</strong>, <strong>Nhập hàng</strong>,{' '}
                 <strong>Người dùng</strong>, <strong>Quản lý hàng loạt</strong> và{' '}
@@ -507,6 +556,30 @@ export function AdminPortal({
               </>
             )}
           </div>
+        )}
+
+        {activeTab === 'overview' && canManageOverview(adminUser.role) && (
+          <OverviewAdminPanel
+            orders={orders}
+            purchaseOrders={purchaseOrders}
+            cashVouchers={cashVouchers}
+            products={adminProducts.length > 0 ? adminProducts : posProducts}
+            customers={customers}
+            suppliers={suppliers}
+            isLoading={
+              isLoadingOrders ||
+              isLoadingPurchases ||
+              isLoadingCashbook ||
+              isLoadingAdminProducts ||
+              isLoadingCustomers
+            }
+            onRecalculateMetrics={onRecalculateMetrics}
+            onNavigateOrders={handleNavigateOrders}
+            onNavigatePurchases={handleNavigatePurchases}
+            onNavigateProducts={handleNavigateProducts}
+            onOpenCashVoucher={handleOpenCashVoucher}
+            onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
+          />
         )}
 
         {activeTab === 'orders' && (
@@ -532,10 +605,9 @@ export function AdminPortal({
             onBulkUpdateOrders={onBulkUpdateOrders}
             onBulkDeleteOrders={onBulkDeleteOrders}
             onOpenCashVoucher={handleOpenCashVoucher}
-            pendingCustomerFilter={pendingOrderCustomerFilter}
-            onClearPendingCustomerFilter={() =>
-              setPendingOrderCustomerFilter(null)
-            }
+            onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
+            pendingCustomerFilter={pendingOrderNav}
+            onClearPendingCustomerFilter={() => setPendingOrderNav(null)}
           />
         )}
 
@@ -556,6 +628,7 @@ export function AdminPortal({
             onRefreshOrders={onRefreshOrders}
             onRefreshPriceTiers={onRefreshPriceTiers}
             onRefreshProducts={onRefreshAdminProducts}
+            onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
           />
         )}
 
@@ -582,6 +655,10 @@ export function AdminPortal({
             notice={adminProductsNotice}
             pendingProductToEdit={pendingProductToEdit}
             onConsumePendingProductToEdit={onConsumePendingProductToEdit}
+            pendingStockFilter={pendingProductStockFilter}
+            onConsumePendingStockFilter={() =>
+              setPendingProductStockFilter(null)
+            }
             onRefresh={onRefreshAdminProducts}
           />
         )}
@@ -596,6 +673,8 @@ export function AdminPortal({
             userRole={adminUser.role}
             isLoading={isLoadingPurchases}
             notice={purchasesNotice}
+            pendingNavigation={pendingPurchaseNav}
+            onConsumePendingNavigation={() => setPendingPurchaseNav(null)}
             onRefresh={onRefreshPurchases}
             onRefreshProducts={onRefreshAdminProducts}
             onRefreshSuppliers={onRefreshSuppliers}
@@ -617,6 +696,7 @@ export function AdminPortal({
             initialDraft={pendingVoucherDraft}
             onConsumeInitialDraft={() => setPendingVoucherDraft(null)}
             onRefresh={onRefreshCashbook}
+            onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
           />
         )}
 
@@ -644,6 +724,7 @@ export function AdminPortal({
               isLoadingAdminProducts ||
               isLoadingCashbook
             }
+            onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
             onRefreshAll={async () => {
               if (onRefreshBulkData) {
                 await onRefreshBulkData();

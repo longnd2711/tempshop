@@ -100,6 +100,10 @@ export function normalizeOrderRecord(raw: Partial<OrderRecord>): OrderRecord {
     items: Array.isArray(raw.items)
       ? raw.items.map((item) => ({
           ...item,
+          costPrice:
+            item.costPrice !== undefined && item.costPrice !== null
+              ? Math.max(0, Number(item.costPrice) || 0)
+              : undefined,
           conversionFactor:
             item.conversionFactor !== undefined
               ? Math.max(0.01, Number(item.conversionFactor) || 1)
@@ -253,6 +257,12 @@ export function mapSupabaseOrderRow(
       unit: String(item.unit ?? 'Cái'),
       variant: String(item.variant ?? 'Tiêu chuẩn'),
       unitPrice: Number(item.unit_price ?? 0),
+      costPrice:
+        item.cost_price !== undefined &&
+        item.cost_price !== null &&
+        Number.isFinite(Number(item.cost_price))
+          ? Math.max(0, Number(item.cost_price))
+          : undefined,
       quantity: Number(item.quantity ?? 1),
       conversionFactor: Math.max(0.01, Number(item.conversion_factor ?? 1) || 1),
       discountPercent: Math.max(0, Number(item.discount_percent ?? 0) || 0),
@@ -346,6 +356,8 @@ export type LifecycleFilter = 'all' | OrderLifecycleStatus;
 
 export interface FilterOrdersOptions {
   query: string;
+  customerId?: string | null;
+  customerPhone?: string;
   confirmFilter: ConfirmFilter;
   deliveryFilter?: DeliveryFilter;
   payFilter: PayFilter;
@@ -356,11 +368,17 @@ export interface FilterOrdersOptions {
   referenceDate?: Date;
 }
 
+function normalizePhoneDigits(phone: string | undefined | null): string {
+  return String(phone ?? '').replace(/[^\d]/g, '');
+}
+
 export function filterOrders(
   orders: OrderRecord[],
   options: FilterOrdersOptions,
 ): OrderRecord[] {
   const normQuery = normalizeVietnameseText(options.query);
+  const targetCustomerId = (options.customerId ?? '').trim();
+  const targetCustomerPhone = normalizePhoneDigits(options.customerPhone);
   const effectiveFrom =
     options.userRole === 'staff' || options.dateFrom
       ? clampOrderFromDateForRole(
@@ -378,6 +396,16 @@ export function filterOrders(
 
   return orders
     .filter((order) => {
+      if (targetCustomerId) {
+        const idMatches = order.customerId === targetCustomerId;
+        const legacyPhoneMatches =
+          !order.customerId &&
+          Boolean(targetCustomerPhone) &&
+          normalizePhoneDigits(order.phone) === targetCustomerPhone;
+        if (!idMatches && !legacyPhoneMatches) {
+          return false;
+        }
+      }
       if (hasValidFrom || hasValidTo) {
         const ts = parseOrderTimestamp(order);
         if (ts === null) return false;
@@ -564,6 +592,10 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
       variant: item.variant,
       unit: item.unit,
       unit_price: item.unitPrice,
+      cost_price:
+        item.costPrice !== undefined && Number.isFinite(Number(item.costPrice))
+          ? Math.max(0, Number(item.costPrice))
+          : null,
       quantity: item.quantity,
       conversion_factor: Math.max(0.01, Number(item.conversionFactor ?? 1) || 1),
       discount_percent: Math.max(0, Number(item.discountPercent ?? 0) || 0),
@@ -947,6 +979,10 @@ export async function updateOrderInSupabase(order: OrderRecord): Promise<{
       variant: item.variant,
       unit: item.unit,
       unit_price: item.unitPrice,
+      cost_price:
+        item.costPrice !== undefined && Number.isFinite(Number(item.costPrice))
+          ? Math.max(0, Number(item.costPrice))
+          : null,
       quantity: item.quantity,
       conversion_factor: Math.max(0.01, Number(item.conversionFactor ?? 1) || 1),
       discount_percent: Math.max(0, Number(item.discountPercent ?? 0) || 0),

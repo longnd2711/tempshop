@@ -35,6 +35,12 @@ import {
 } from '../utils/adminLogic';
 import { isCashPaymentMethod } from '../utils/posLogic';
 import { formatVnd } from '../utils/shopLogic';
+import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type SortRule,
+} from '../utils/tableSort';
+import { SortableTableHeader } from './SortableTableHeader';
 
 interface ShopBulkAdminPanelProps {
   orders: OrderRecord[];
@@ -44,6 +50,11 @@ interface ShopBulkAdminPanelProps {
   cashVouchers: CashVoucherRecord[];
   isLoading: boolean;
   onRefreshAll: () => Promise<void>;
+  onViewCustomerOrderHistory?: (target: {
+    customerId?: string | null;
+    name?: string;
+    phone?: string;
+  }) => void;
 }
 
 type BulkEntityTab = 'orders' | 'purchases' | 'customers';
@@ -72,6 +83,7 @@ export function ShopBulkAdminPanel({
   cashVouchers,
   isLoading,
   onRefreshAll,
+  onViewCustomerOrderHistory,
 }: ShopBulkAdminPanelProps) {
   const [entityTab, setEntityTab] = useState<BulkEntityTab>('orders');
 
@@ -84,6 +96,7 @@ export function ShopBulkAdminPanel({
   const [orderFromDate, setOrderFromDate] = useState('');
   const [orderToDate, setOrderToDate] = useState('');
   const [selectedOrderKeys, setSelectedOrderKeys] = useState<string[]>([]);
+  const [orderSortRules, setOrderSortRules] = useState<SortRule[]>([]);
 
   // Purchase order filters & selection
   const [poQuery, setPoQuery] = useState('');
@@ -91,12 +104,14 @@ export function ShopBulkAdminPanel({
   const [poFromDate, setPoFromDate] = useState('');
   const [poToDate, setPoToDate] = useState('');
   const [selectedPoKeys, setSelectedPoKeys] = useState<string[]>([]);
+  const [poSortRules, setPoSortRules] = useState<SortRule[]>([]);
 
   // Customer filters & selection
   const [customerQuery, setCustomerQuery] = useState('');
   const [customerGroupFilter, setCustomerGroupFilter] = useState('all');
   const [onlyZeroOrders, setOnlyZeroOrders] = useState(false);
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
+  const [customerSortRules, setCustomerSortRules] = useState<SortRule[]>([]);
 
   // Bulk delete options
   const [adjustStock, setAdjustStock] = useState<boolean>(true);
@@ -141,6 +156,46 @@ export function ShopBulkAdminPanel({
         onlyZeroOrders,
       }),
     [customers, customerQuery, customerGroupFilter, onlyZeroOrders],
+  );
+
+  const sortedOrders = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredOrders, orderSortRules, {
+        orderCode: (o) =>
+          (o.createdAtIso ? Date.parse(o.createdAtIso) : NaN) || o.orderCode,
+        customerName: (o) => o.customerName || '',
+        status: (o) =>
+          `${o.status ?? (o.isConfirmed ? 'confirmed' : 'pending')}-${o.isPaid ? 1 : 0}`,
+        qty: (o) =>
+          o.items.reduce((s, item) => s + (Number(item.quantity) || 0), 0),
+        total: (o) => o.total ?? 0,
+      }),
+    [filteredOrders, orderSortRules],
+  );
+
+  const sortedPurchaseOrders = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredPurchaseOrders, poSortRules, {
+        poCode: (po) =>
+          (po.importedAtIso ? Date.parse(po.importedAtIso) : NaN) || po.poCode,
+        supplierName: (po) => po.supplierName || '',
+        isPaid: (po) => (po.isPaid !== false ? 1 : 0),
+        itemCount: (po) => po.itemCount || po.items.length,
+        totalAmount: (po) => po.totalAmount,
+      }),
+    [filteredPurchaseOrders, poSortRules],
+  );
+
+  const sortedCustomers = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredCustomers, customerSortRules, {
+        fullName: (c) => c.fullName || c.phone,
+        customerGroup: (c) => c.customerGroup || 'Khách lẻ',
+        defaultAddress: (c) => c.defaultAddress || '',
+        totalOrders: (c) => c.totalOrders,
+        totalSpent: (c) => c.totalSpent,
+      }),
+    [filteredCustomers, customerSortRules],
   );
 
   const selectedOrders = useMemo(() => {
@@ -759,22 +814,59 @@ export function ShopBulkAdminPanel({
                       className="w-4 h-4 accent-blue-700 cursor-pointer"
                     />
                   </th>
-                  <th className="py-2.5 px-3">Mã đơn & Ngày</th>
-                  <th className="py-2.5 px-3">Khách hàng</th>
-                  <th className="py-2.5 px-3">Trạng thái</th>
-                  <th className="py-2.5 px-3 text-right">SL SP</th>
-                  <th className="py-2.5 px-3 text-right">Tổng tiền</th>
+                  <SortableTableHeader
+                    columnKey="orderCode"
+                    label="Mã đơn & Ngày"
+                    sortRules={orderSortRules}
+                    onToggleSort={(key) =>
+                      setOrderSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="customerName"
+                    label="Khách hàng"
+                    sortRules={orderSortRules}
+                    onToggleSort={(key) =>
+                      setOrderSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="status"
+                    label="Trạng thái"
+                    sortRules={orderSortRules}
+                    onToggleSort={(key) =>
+                      setOrderSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="qty"
+                    label="SL SP"
+                    align="right"
+                    sortRules={orderSortRules}
+                    onToggleSort={(key) =>
+                      setOrderSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="total"
+                    label="Tổng tiền"
+                    align="right"
+                    sortRules={orderSortRules}
+                    onToggleSort={(key) =>
+                      setOrderSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-xs sm:text-sm">
-                {filteredOrders.length === 0 ? (
+                {sortedOrders.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 px-4 text-center text-slate-500">
                       Không có đơn hàng nào khớp bộ lọc.
                     </td>
                   </tr>
                 ) : (
-                  filteredOrders.map((order) => {
+                  sortedOrders.map((order) => {
                     const key = getOrderKey(order);
                     const checked = selectedOrderKeys.includes(key);
                     const statusKey =
@@ -820,9 +912,27 @@ export function ShopBulkAdminPanel({
                           <p className="text-[11px] text-slate-500">{order.createdAt}</p>
                         </td>
                         <td className="py-2.5 px-3">
-                          <p className="font-medium text-slate-900">
-                            {order.customerName || 'Khách lẻ'}
-                          </p>
+                          {onViewCustomerOrderHistory ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onViewCustomerOrderHistory({
+                                  customerId: order.customerId ?? null,
+                                  name: order.customerName,
+                                  phone: order.phone,
+                                });
+                              }}
+                              title="Xem lịch sử mua hàng của khách hàng này"
+                              className="font-medium text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
+                            >
+                              {order.customerName || 'Khách lẻ'}
+                            </button>
+                          ) : (
+                            <p className="font-medium text-slate-900">
+                              {order.customerName || 'Khách lẻ'}
+                            </p>
+                          )}
                           {order.phone && (
                             <p className="text-[11px] font-mono text-slate-500">
                               {order.phone}
@@ -878,22 +988,59 @@ export function ShopBulkAdminPanel({
                       className="w-4 h-4 accent-blue-700 cursor-pointer"
                     />
                   </th>
-                  <th className="py-2.5 px-3">Mã phiếu nhập & Ngày</th>
-                  <th className="py-2.5 px-3">Nhà cung cấp</th>
-                  <th className="py-2.5 px-3">Thanh toán</th>
-                  <th className="py-2.5 px-3 text-right">Dòng hàng</th>
-                  <th className="py-2.5 px-3 text-right">Tổng tiền</th>
+                  <SortableTableHeader
+                    columnKey="poCode"
+                    label="Mã phiếu nhập & Ngày"
+                    sortRules={poSortRules}
+                    onToggleSort={(key) =>
+                      setPoSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="supplierName"
+                    label="Nhà cung cấp"
+                    sortRules={poSortRules}
+                    onToggleSort={(key) =>
+                      setPoSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="isPaid"
+                    label="Thanh toán"
+                    sortRules={poSortRules}
+                    onToggleSort={(key) =>
+                      setPoSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="itemCount"
+                    label="Dòng hàng"
+                    align="right"
+                    sortRules={poSortRules}
+                    onToggleSort={(key) =>
+                      setPoSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="totalAmount"
+                    label="Tổng tiền"
+                    align="right"
+                    sortRules={poSortRules}
+                    onToggleSort={(key) =>
+                      setPoSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-xs sm:text-sm">
-                {filteredPurchaseOrders.length === 0 ? (
+                {sortedPurchaseOrders.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 px-4 text-center text-slate-500">
                       Không có phiếu nhập hàng nào khớp bộ lọc.
                     </td>
                   </tr>
                 ) : (
-                  filteredPurchaseOrders.map((po) => {
+                  sortedPurchaseOrders.map((po) => {
                     const key = getPoKey(po);
                     const checked = selectedPoKeys.includes(key);
                     const isPaid = po.isPaid !== false;
@@ -983,22 +1130,59 @@ export function ShopBulkAdminPanel({
                       className="w-4 h-4 accent-blue-700 cursor-pointer"
                     />
                   </th>
-                  <th className="py-2.5 px-3">Khách hàng & SĐT</th>
-                  <th className="py-2.5 px-3">Nhóm</th>
-                  <th className="py-2.5 px-3">Địa chỉ</th>
-                  <th className="py-2.5 px-3 text-right">Số đơn</th>
-                  <th className="py-2.5 px-3 text-right">Tổng chi tiêu</th>
+                  <SortableTableHeader
+                    columnKey="fullName"
+                    label="Khách hàng & SĐT"
+                    sortRules={customerSortRules}
+                    onToggleSort={(key) =>
+                      setCustomerSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="customerGroup"
+                    label="Nhóm"
+                    sortRules={customerSortRules}
+                    onToggleSort={(key) =>
+                      setCustomerSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="defaultAddress"
+                    label="Địa chỉ"
+                    sortRules={customerSortRules}
+                    onToggleSort={(key) =>
+                      setCustomerSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="totalOrders"
+                    label="Số đơn"
+                    align="right"
+                    sortRules={customerSortRules}
+                    onToggleSort={(key) =>
+                      setCustomerSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
+                  <SortableTableHeader
+                    columnKey="totalSpent"
+                    label="Tổng chi tiêu"
+                    align="right"
+                    sortRules={customerSortRules}
+                    onToggleSort={(key) =>
+                      setCustomerSortRules((prev) => toggleMultiSort(prev, key))
+                    }
+                  />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-xs sm:text-sm">
-                {filteredCustomers.length === 0 ? (
+                {sortedCustomers.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 px-4 text-center text-slate-500">
                       Không có khách hàng nào khớp bộ lọc.
                     </td>
                   </tr>
                 ) : (
-                  filteredCustomers.map((customer) => {
+                  sortedCustomers.map((customer) => {
                     const checked = selectedCustomerIds.includes(customer.id);
                     return (
                       <tr
@@ -1033,9 +1217,23 @@ export function ShopBulkAdminPanel({
                           />
                         </td>
                         <td className="py-2.5 px-3">
-                          <p className="font-medium text-slate-900">
-                            {customer.fullName || 'Chưa có tên'}
-                          </p>
+                          {onViewCustomerOrderHistory ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onViewCustomerOrderHistory(customer);
+                              }}
+                              title="Xem lịch sử mua hàng của khách hàng này"
+                              className="font-medium text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
+                            >
+                              {customer.fullName || 'Chưa có tên'}
+                            </button>
+                          ) : (
+                            <p className="font-medium text-slate-900">
+                              {customer.fullName || 'Chưa có tên'}
+                            </p>
+                          )}
                           <p className="text-[11px] font-mono text-slate-500">
                             {customer.phone}
                           </p>

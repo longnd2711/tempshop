@@ -42,7 +42,14 @@ import {
   normalizeVietnameseText,
   resolveCustomerNameAndPhone,
 } from '../utils/shopLogic';
+import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type ColumnAccessorMap,
+  type SortRule,
+} from '../utils/tableSort';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
+import { SortableTableHeader } from './SortableTableHeader';
 
 interface CustomersAdminPanelProps {
   customers: CustomerRecord[];
@@ -119,6 +126,11 @@ export function CustomersAdminPanel({
   const [areaFilter, setAreaFilter] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
   const [onlyWithDebt, setOnlyWithDebt] = useState(false);
+  const [sortRules, setSortRules] = useState<SortRule[]>([]);
+
+  const handleToggleSort = (columnKey: string) => {
+    setSortRules((prev) => toggleMultiSort(prev, columnKey));
+  };
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [isBulkDeleteConfirmOpen, setIsBulkDeleteConfirmOpen] = useState(false);
@@ -188,6 +200,28 @@ export function CustomersAdminPanel({
     });
   }, [customers, searchQuery, areaFilter, groupFilter, onlyWithDebt, customerDebtMap]);
 
+  const customerSortAccessors = useMemo<ColumnAccessorMap<CustomerRecord>>(
+    () => ({
+      fullName: (c) => c.fullName || '',
+      phone: (c) => c.phone || '',
+      defaultAddress: (c) => c.defaultAddress || '',
+      totalOrders: (c) => c.totalOrders ?? 0,
+      totalSpent: (c) => c.totalSpent ?? 0,
+      debtAmount: (c) => customerDebtMap.get(c.id)?.debtAmount ?? 0,
+    }),
+    [customerDebtMap],
+  );
+
+  const sortedCustomers = useMemo(
+    () =>
+      sortRowsByMultiColumns(
+        filteredCustomers,
+        sortRules,
+        customerSortAccessors,
+      ),
+    [filteredCustomers, sortRules, customerSortAccessors],
+  );
+
   const stats = useMemo(() => {
     const totalCustomers = customers.length;
     const totalDebt = Array.from(customerDebtMap.values()).reduce(
@@ -207,16 +241,16 @@ export function CustomersAdminPanel({
   );
 
   const allFilteredSelected =
-    filteredCustomers.length > 0 &&
-    filteredCustomers.every((c) => selectedIds.includes(c.id));
+    sortedCustomers.length > 0 &&
+    sortedCustomers.every((c) => selectedIds.includes(c.id));
 
   const toggleSelectAllFiltered = () => {
     if (allFilteredSelected) {
-      const filteredSet = new Set(filteredCustomers.map((c) => c.id));
+      const filteredSet = new Set(sortedCustomers.map((c) => c.id));
       setSelectedIds((prev) => prev.filter((id) => !filteredSet.has(id)));
     } else {
       const next = new Set(selectedIds);
-      for (const c of filteredCustomers) {
+      for (const c of sortedCustomers) {
         if (c.id) next.add(c.id);
       }
       setSelectedIds(Array.from(next));
@@ -233,6 +267,7 @@ export function CustomersAdminPanel({
 
   const openCreate = () => {
     setForm(EMPTY_CUSTOMER_FORM);
+    setConfirmDeleteId(null);
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -252,6 +287,7 @@ export function CustomersAdminPanel({
       email: customer.email ?? '',
       notes: customer.notes,
     });
+    setConfirmDeleteId(null);
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -311,9 +347,11 @@ export function CustomersAdminPanel({
     const res = await deleteAdminCustomer(customer.id);
     setConfirmDeleteId(null);
     if (res.errorMessage) {
+      setFormError(`Không thể xóa khách hàng: ${res.errorMessage}`);
       setFeedback(`Không thể xóa khách hàng: ${res.errorMessage}`);
       return;
     }
+    setIsFormOpen(false);
     setSelectedIds((prev) => prev.filter((id) => id !== customer.id));
     setFeedback(
       `Đã xóa khách hàng ${customer.fullName || customer.phone} (tên, SĐT, địa chỉ trên các đơn hàng cũ vẫn được giữ nguyên dưới dạng khách lẻ).`,
@@ -718,7 +756,7 @@ export function CustomersAdminPanel({
       )}
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-        {filteredCustomers.length === 0 ? (
+        {sortedCustomers.length === 0 ? (
           <div className="py-12 px-6 text-center">
             <Users className="w-9 h-9 text-slate-300 mx-auto mb-2.5" aria-hidden="true" />
             <p className="font-display text-base font-semibold text-slate-900">
@@ -732,7 +770,7 @@ export function CustomersAdminPanel({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[980px] text-left border-collapse">
+            <table className="w-full min-w-[880px] text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                   {canBulkModify && (
@@ -746,18 +784,49 @@ export function CustomersAdminPanel({
                       />
                     </th>
                   )}
-                  <th className="py-3 px-4">Số điện thoại</th>
-                  <th className="py-3 px-4">Tên &amp; Liên hệ</th>
-                  <th className="py-3 px-4">Khu vực / Nhóm</th>
-                  <th className="py-3 px-4">Địa chỉ &amp; Lưu ý</th>
-                  <th className="py-3 px-4 text-center">Số đơn</th>
-                  <th className="py-3 px-4 text-right">Tổng chi</th>
-                  <th className="py-3 px-4 text-right">Công nợ</th>
-                  <th className="py-3 px-4 text-right">Thao tác</th>
+                  <SortableTableHeader
+                    columnKey="fullName"
+                    label="Tên"
+                    sortRules={sortRules}
+                    onToggleSort={handleToggleSort}
+                  />
+                  <SortableTableHeader
+                    columnKey="phone"
+                    label="Số điện thoại"
+                    sortRules={sortRules}
+                    onToggleSort={handleToggleSort}
+                  />
+                  <SortableTableHeader
+                    columnKey="defaultAddress"
+                    label="Địa chỉ"
+                    sortRules={sortRules}
+                    onToggleSort={handleToggleSort}
+                  />
+                  <SortableTableHeader
+                    columnKey="totalOrders"
+                    label="Số đơn"
+                    align="center"
+                    sortRules={sortRules}
+                    onToggleSort={handleToggleSort}
+                  />
+                  <SortableTableHeader
+                    columnKey="totalSpent"
+                    label="Tổng chi"
+                    align="right"
+                    sortRules={sortRules}
+                    onToggleSort={handleToggleSort}
+                  />
+                  <SortableTableHeader
+                    columnKey="debtAmount"
+                    label="Công nợ"
+                    align="right"
+                    sortRules={sortRules}
+                    onToggleSort={handleToggleSort}
+                  />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-sm">
-                {filteredCustomers.map((c) => {
+                {sortedCustomers.map((c) => {
                   const isSelected = selectedIds.includes(c.id);
                   const debt = customerDebtMap.get(c.id);
                   const debtAmount = debt?.debtAmount ?? 0;
@@ -786,45 +855,43 @@ export function CustomersAdminPanel({
                           />
                         </td>
                       )}
+                      <td className="py-3.5 px-4">
+                        <p className="font-semibold text-slate-900">
+                          {c.fullName || 'Khách chưa rõ tên'}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px]">
+                          <span className="inline-block px-1.5 py-0.5 font-semibold rounded bg-slate-100 text-slate-700 border border-slate-200">
+                            {c.customerGroup || 'Khách lẻ'}
+                          </span>
+                          {c.defaultPriceTierId &&
+                            priceTierById.get(c.defaultPriceTierId) && (
+                              <span className="inline-block px-1.5 py-0.5 font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                Giá: {priceTierById.get(c.defaultPriceTierId)?.name}
+                              </span>
+                            )}
+                          {c.area && (
+                            <span className="text-slate-500">{c.area}</span>
+                          )}
+                        </div>
+                        {c.email && (
+                          <p className="text-xs text-slate-500 mt-0.5">{c.email}</p>
+                        )}
+                      </td>
                       <td className="py-3.5 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                        <p>{c.phone}</p>
+                        <p>{c.phone || '—'}</p>
                         {c.taxCode && (
                           <p className="mt-0.5 text-[11px] font-normal text-slate-500">
                             MST: {c.taxCode}
                           </p>
                         )}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <p className="font-medium text-slate-900">
-                          {c.fullName || 'Khách chưa rõ tên'}
-                        </p>
-                        {c.email && (
-                          <p className="text-xs text-slate-500 mt-0.5">{c.email}</p>
-                        )}
                         {(c.bankAccount || c.bankName) && (
-                          <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                          <p className="mt-0.5 text-[11px] font-normal text-slate-500">
                             {c.bankAccount || ''}
                             {c.bankName ? ` (${c.bankName})` : ''}
                           </p>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-xs whitespace-nowrap space-y-1">
-                        <span className="inline-block px-2 py-0.5 font-semibold rounded bg-slate-100 text-slate-800 border border-slate-200">
-                          {c.customerGroup || 'Khách lẻ'}
-                        </span>
-                        {c.defaultPriceTierId &&
-                          priceTierById.get(c.defaultPriceTierId) && (
-                            <p>
-                              <span className="inline-block px-2 py-0.5 font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
-                                Giá: {priceTierById.get(c.defaultPriceTierId)?.name}
-                              </span>
-                            </p>
-                          )}
-                        {c.area && (
-                          <p className="text-slate-600">{c.area}</p>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 max-w-[260px] space-y-1.5">
+                      <td className="py-3.5 px-4 max-w-[280px] space-y-1.5">
                         <p className="text-xs text-slate-600">
                           {c.defaultAddress || '—'}
                         </p>
@@ -854,68 +921,6 @@ export function CustomersAdminPanel({
                           </span>
                         ) : (
                           <span className="text-xs text-slate-400">0đ</span>
-                        )}
-                      </td>
-                      <td
-                        className="py-3.5 px-4 text-right whitespace-nowrap"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {confirmDeleteId === c.id ? (
-                          <div className="inline-flex flex-col items-end gap-1">
-                            <span className="text-[10px] text-slate-500">
-                              Đơn cũ giữ nguyên
-                            </span>
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => void handleDelete(c)}
-                                className="px-2.5 py-1 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
-                              >
-                                Xác nhận xóa
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="px-2 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                              >
-                                Hủy
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1.5">
-                            {debtAmount > 0 && onOpenCashVoucher && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onOpenCashVoucher({
-                                    voucherType: 'receipt',
-                                    category: 'customer_debt',
-                                    customerId: c.id,
-                                    counterpartyName: c.fullName || c.phone,
-                                    amount: debtAmount,
-                                    note: `Thu nợ khách ${c.fullName || c.phone}`,
-                                  })
-                                }
-                                title="Lập phiếu thu nợ khách này"
-                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer"
-                              >
-                                <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>Thu nợ</span>
-                              </button>
-                            )}
-                            {canBulkModify && (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(c.id)}
-                                aria-label={`Xóa khách ${c.fullName || c.phone}`}
-                                title="Xóa khách hàng (đơn cũ chuyển thành khách lẻ)"
-                                className="inline-flex items-center p-1.5 text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            )}
-                          </div>
                         )}
                       </td>
                     </tr>
@@ -1297,22 +1302,70 @@ export function CustomersAdminPanel({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setIsFormOpen(false)}
-                  className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSaving}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
-                >
-                  <Check className="w-4 h-4" aria-hidden="true" />
-                  <span>{isSaving ? 'Đang lưu...' : 'Lưu khách hàng'}</span>
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-200">
+                <div>
+                  {canBulkModify && form.id && (
+                    confirmDeleteId === form.id ? (
+                      <div className="inline-flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetCustomer = customers.find(
+                              (item) => item.id === form.id,
+                            ) ?? {
+                              id: form.id!,
+                              phone: form.phone,
+                              fullName: form.fullName,
+                              defaultAddress: form.defaultAddress,
+                              notes: form.notes,
+                              totalOrders: 0,
+                              totalSpent: 0,
+                              lastOrderAt: '',
+                            };
+                            void handleDelete(targetCustomer);
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg cursor-pointer"
+                        >
+                          Xác nhận xóa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                        >
+                          Hủy xóa
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(form.id!)}
+                        className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        <span>Xóa khách hàng</span>
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setIsFormOpen(false)}
+                    className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSaving}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    <Check className="w-4 h-4" aria-hidden="true" />
+                    <span>{isSaving ? 'Đang lưu...' : 'Lưu khách hàng'}</span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>

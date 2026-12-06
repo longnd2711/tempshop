@@ -75,6 +75,7 @@ export interface CartItem {
   unit: string;
   variant: string;
   unitPrice: number;
+  costPrice?: number;
   quantity: number;
   conversionFactor?: number;
   discountPercent?: number;
@@ -164,6 +165,7 @@ export interface PosDraftTab {
 export type UserRole = 'staff' | 'manager' | 'admin';
 
 export type AdminTab =
+  | 'overview'
   | 'orders'
   | 'wholesale'
   | 'customers'
@@ -173,6 +175,25 @@ export type AdminTab =
   | 'users'
   | 'bulk'
   | 'settings';
+
+export interface OrderNavigationRequest {
+  customerId?: string | null;
+  customerPhone?: string;
+  query: string;
+  label?: string;
+  confirmFilter?: 'all' | 'confirmed' | 'unconfirmed';
+  deliveryFilter?: 'all' | 'delivered' | 'undelivered';
+  payFilter?: 'all' | 'paid' | 'paid_cash' | 'paid_transfer' | 'unpaid';
+  resetDates?: boolean;
+  nonce: number;
+}
+
+export interface PurchaseNavigationRequest {
+  subTab?: 'history' | 'create' | 'need-import' | 'suppliers';
+  paymentFilter?: 'all' | 'unpaid' | 'paid';
+  query?: string;
+  nonce: number;
+}
 
 export type PrintPaperSize = 'K80' | 'A5' | 'A4';
 

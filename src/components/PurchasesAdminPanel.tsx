@@ -34,6 +34,7 @@ import type {
   CategoryNode,
   ExtraFeeItem,
   Product,
+  PurchaseNavigationRequest,
   PurchaseOrderItem,
   PurchaseOrderRecord,
   QuickVoucherDraft,
@@ -76,8 +77,14 @@ import {
   searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
+import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type SortRule,
+} from '../utils/tableSort';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { ProductImageUploader } from './ProductImageUploader';
+import { SortableTableHeader } from './SortableTableHeader';
 
 interface PurchasesAdminPanelProps {
   purchaseOrders: PurchaseOrderRecord[];
@@ -88,6 +95,8 @@ interface PurchasesAdminPanelProps {
   userRole?: UserRole;
   isLoading: boolean;
   notice?: string;
+  pendingNavigation?: PurchaseNavigationRequest | null;
+  onConsumePendingNavigation?: () => void;
   onRefresh: () => Promise<void>;
   onRefreshProducts?: () => Promise<void>;
   onRefreshSuppliers: () => Promise<void>;
@@ -161,6 +170,8 @@ export function PurchasesAdminPanel({
   userRole = 'manager',
   isLoading,
   notice,
+  pendingNavigation = null,
+  onConsumePendingNavigation,
   onRefresh,
   onRefreshProducts,
   onRefreshSuppliers,
@@ -168,6 +179,11 @@ export function PurchasesAdminPanel({
   onOpenCashVoucher,
 }: PurchasesAdminPanelProps) {
   const [subTab, setSubTab] = useState<PurchasesSubTab>('receipts');
+  const [poPaymentFilter, setPoPaymentFilter] = useState<'all' | 'unpaid' | 'paid'>('all');
+  const [poSearchQuery, setPoSearchQuery] = useState('');
+  const [poSortRules, setPoSortRules] = useState<SortRule[]>([]);
+  const [needImportSortRules, setNeedImportSortRules] = useState<SortRule[]>([]);
+  const [supplierSortRules, setSupplierSortRules] = useState<SortRule[]>([]);
 
   // Purchase order creation state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -366,24 +382,107 @@ export function PurchasesAdminPanel({
     });
   }, [products, productFilterText]);
 
+  const sortedNeedImportCandidates = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredNeedImportCandidates, needImportSortRules, {
+        sku: (c) => c.product.sku,
+        name: (c) => c.product.name,
+        stock: (c) => c.product.stock,
+        minStock: (c) => c.product.minStock ?? null,
+        maxStock: (c) => c.product.maxStock ?? null,
+        suggestedQty: (c) => c.suggestedQty,
+        lastImportPrice: (c) => c.lastImportPrice,
+        lineTotal: (c) => {
+          const rawQty = customNeedQtyMap[c.product.id];
+          const qty =
+            rawQty !== undefined && rawQty.trim() !== ''
+              ? Math.max(0, Number(rawQty) || 0)
+              : c.suggestedQty;
+          return Math.round(qty * c.lastImportPrice);
+        },
+      }),
+    [filteredNeedImportCandidates, needImportSortRules, customNeedQtyMap],
+  );
+
+  const sortedSuppliers = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredSuppliers, supplierSortRules, {
+        name: (s) => s.name,
+        phone: (s) => s.phone || '',
+        bankAccount: (s) => s.bankAccount || '',
+        supplyCategory: (s) => s.supplyCategory || s.area || '',
+        notes: (s) => s.notes || '',
+        debt: (s) => supplierDebtMap.get(s.id)?.debtAmount ?? 0,
+      }),
+    [filteredSuppliers, supplierSortRules, supplierDebtMap],
+  );
+
+  const filteredPurchaseOrders = useMemo(() => {
+    const norm = normalizeVietnameseText(poSearchQuery);
+    return purchaseOrders.filter((po) => {
+      const remaining = getPurchaseOrderRemainingDebt(po);
+      if (poPaymentFilter === 'unpaid' && remaining <= 0) return false;
+      if (poPaymentFilter === 'paid' && remaining > 0) return false;
+      if (!norm) return true;
+      return normalizeVietnameseText(
+        `${po.poCode} ${po.supplierName} ${po.note}`,
+      ).includes(norm);
+    });
+  }, [purchaseOrders, poPaymentFilter, poSearchQuery]);
+
+  const sortedPurchaseOrders = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredPurchaseOrders, poSortRules, {
+        poCode: (po) =>
+          (po.importedAtIso ? Date.parse(po.importedAtIso) : NaN) || po.poCode,
+        supplierName: (po) => po.supplierName || '',
+        note: (po) => po.note || '',
+        itemCount: (po) => po.itemCount,
+        totalAmount: (po) => po.totalAmount,
+        remainingDebt: (po) => getPurchaseOrderRemainingDebt(po),
+      }),
+    [filteredPurchaseOrders, poSortRules],
+  );
+
+  useEffect(() => {
+    if (!pendingNavigation) return;
+    if (pendingNavigation.subTab === 'need-import') {
+      setSubTab('need-import');
+    } else if (pendingNavigation.subTab === 'suppliers') {
+      setSubTab('suppliers');
+    } else if (pendingNavigation.subTab === 'create') {
+      setSubTab('receipts');
+      setIsCreateOpen(true);
+    } else {
+      setSubTab('receipts');
+    }
+    if (pendingNavigation.paymentFilter) {
+      setPoPaymentFilter(pendingNavigation.paymentFilter);
+    }
+    if (pendingNavigation.query !== undefined) {
+      setPoSearchQuery(pendingNavigation.query);
+    }
+    onConsumePendingNavigation?.();
+  }, [pendingNavigation, onConsumePendingNavigation]);
+
   const getPoKey = (po: PurchaseOrderRecord) => po.id ?? po.poCode;
   const selectedPoKeySet = useMemo(
     () => new Set(selectedPoKeys),
     [selectedPoKeys],
   );
   const selectedPurchaseOrders = useMemo(
-    () => purchaseOrders.filter((po) => selectedPoKeySet.has(getPoKey(po))),
-    [purchaseOrders, selectedPoKeySet],
+    () => filteredPurchaseOrders.filter((po) => selectedPoKeySet.has(getPoKey(po))),
+    [filteredPurchaseOrders, selectedPoKeySet],
   );
   const allPosSelected =
-    purchaseOrders.length > 0 &&
-    selectedPurchaseOrders.length === purchaseOrders.length;
+    filteredPurchaseOrders.length > 0 &&
+    selectedPurchaseOrders.length === filteredPurchaseOrders.length;
 
   const handleToggleAllPos = () => {
     if (allPosSelected) {
       setSelectedPoKeys([]);
     } else {
-      setSelectedPoKeys(purchaseOrders.map(getPoKey));
+      setSelectedPoKeys(filteredPurchaseOrders.map(getPoKey));
     }
   };
 
@@ -2743,14 +2842,61 @@ export function PurchasesAdminPanel({
             </div>
           )}
 
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative w-full sm:w-80">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={poSearchQuery}
+                onChange={(e) => setPoSearchQuery(e.target.value)}
+                placeholder="Tìm mã phiếu nhập, nhà cung cấp..."
+                className="w-full min-h-[38px] pl-9 pr-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Lọc trạng thái thanh toán phiếu nhập"
+                value={poPaymentFilter}
+                onChange={(e) =>
+                  setPoPaymentFilter(e.target.value as 'all' | 'unpaid' | 'paid')
+                }
+                className="min-h-[38px] px-3 py-1.5 text-xs sm:text-sm font-medium bg-white border border-slate-300 rounded-lg text-slate-800 cursor-pointer"
+              >
+                <option value="all">Tất cả thanh toán ({purchaseOrders.length})</option>
+                <option value="unpaid">Còn nợ NCC</option>
+                <option value="paid">Đã thanh toán đủ</option>
+              </select>
+              {(poPaymentFilter !== 'all' || poSearchQuery.trim()) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPoPaymentFilter('all');
+                    setPoSearchQuery('');
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                >
+                  Xóa lọc
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-            {purchaseOrders.length === 0 ? (
+            {sortedPurchaseOrders.length === 0 ? (
               <div className="py-12 px-6 text-center">
                 <p className="font-display text-base font-semibold text-slate-900">
-                  Chưa có đơn nhập hàng nào
+                  {purchaseOrders.length === 0
+                    ? 'Chưa có đơn nhập hàng nào'
+                    : 'Không tìm thấy phiếu nhập phù hợp bộ lọc'}
                 </p>
                 <p className="mt-1 text-sm text-slate-500">
-                  Nhấn &quot;Tạo đơn nhập hàng&quot; để lập phiếu nhập kho đầu tiên.
+                  {purchaseOrders.length === 0
+                    ? 'Nhấn "Tạo đơn nhập hàng" để lập phiếu nhập kho đầu tiên.'
+                    : 'Thử bỏ lọc trạng thái thanh toán hoặc từ khóa tìm kiếm.'}
                 </p>
               </div>
             ) : (
@@ -2767,17 +2913,62 @@ export function PurchasesAdminPanel({
                           className="w-4 h-4 accent-blue-700 cursor-pointer"
                         />
                       </th>
-                      <th className="py-3 px-4">Mã phiếu / Thời gian</th>
-                      <th className="py-3 px-4">Nhà cung cấp</th>
-                      <th className="py-3 px-4">Ghi chú</th>
-                      <th className="py-3 px-4 text-center">Số mặt hàng</th>
-                      <th className="py-3 px-4 text-right">Tổng tiền &amp; Phụ phí</th>
-                      <th className="py-3 px-4 text-right">Thanh toán / Nợ NCC</th>
+                      <SortableTableHeader
+                        columnKey="poCode"
+                        label="Mã phiếu / Thời gian"
+                        sortRules={poSortRules}
+                        onToggleSort={(key) =>
+                          setPoSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="supplierName"
+                        label="Nhà cung cấp"
+                        sortRules={poSortRules}
+                        onToggleSort={(key) =>
+                          setPoSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="note"
+                        label="Ghi chú"
+                        sortRules={poSortRules}
+                        onToggleSort={(key) =>
+                          setPoSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="itemCount"
+                        label="Số mặt hàng"
+                        align="center"
+                        sortRules={poSortRules}
+                        onToggleSort={(key) =>
+                          setPoSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="totalAmount"
+                        label="Tổng tiền & Phụ phí"
+                        align="right"
+                        sortRules={poSortRules}
+                        onToggleSort={(key) =>
+                          setPoSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="remainingDebt"
+                        label="Thanh toán / Nợ NCC"
+                        align="right"
+                        sortRules={poSortRules}
+                        onToggleSort={(key) =>
+                          setPoSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                       <th className="py-3 px-4 text-right">Chi tiết</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {purchaseOrders.map((po) => {
+                    {sortedPurchaseOrders.map((po) => {
                       const rowKey = getPoKey(po);
                       const isExpanded = expandedPoId === rowKey;
                       const isPoChecked = selectedPoKeySet.has(rowKey);
@@ -3117,18 +3308,80 @@ export function PurchasesAdminPanel({
                     <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                       <th className="py-3 px-3 text-center w-10">Chọn</th>
                       <th className="py-3 px-3 text-center w-12">STT</th>
-                      <th className="py-3 px-3">Mã hàng / Mã vạch</th>
-                      <th className="py-3 px-3">Tên hàng</th>
-                      <th className="py-3 px-3 text-right">Tồn / Đặt</th>
-                      <th className="py-3 px-3 text-right">Tồn nhỏ nhất</th>
-                      <th className="py-3 px-3 text-right">Tồn lớn nhất</th>
-                      <th className="py-3 px-3 text-right">Số lượng cần nhập</th>
-                      <th className="py-3 px-3 text-right">Giá nhập lần trước</th>
-                      <th className="py-3 px-3 text-right">Thành tiền</th>
+                      <SortableTableHeader
+                        columnKey="sku"
+                        label="Mã hàng / Mã vạch"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="name"
+                        label="Tên hàng"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="stock"
+                        label="Tồn / Đặt"
+                        align="right"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="minStock"
+                        label="Tồn nhỏ nhất"
+                        align="right"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="maxStock"
+                        label="Tồn lớn nhất"
+                        align="right"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="suggestedQty"
+                        label="Số lượng cần nhập"
+                        align="right"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="lastImportPrice"
+                        label="Giá nhập lần trước"
+                        align="right"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="lineTotal"
+                        label="Thành tiền"
+                        align="right"
+                        sortRules={needImportSortRules}
+                        onToggleSort={(key) =>
+                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredNeedImportCandidates.map((cand, idx) => {
+                    {sortedNeedImportCandidates.map((cand, idx) => {
                       const rowState = resolvedNeedRows.find(
                         (r) => r.product.id === cand.product.id,
                       );
@@ -3353,17 +3606,60 @@ export function PurchasesAdminPanel({
                 <table className="w-full min-w-[1040px] text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <th className="py-3 px-4">Nhà cung cấp / Viết tắt</th>
-                      <th className="py-3 px-4">Liên hệ &amp; MST</th>
-                      <th className="py-3 px-4">Tài khoản ngân hàng</th>
-                      <th className="py-3 px-4">Khu vực &amp; Điều khoản</th>
-                      <th className="py-3 px-4">Ghi chú</th>
-                      <th className="py-3 px-4 text-right">Còn nợ NCC</th>
+                      <SortableTableHeader
+                        columnKey="name"
+                        label="Nhà cung cấp / Viết tắt"
+                        sortRules={supplierSortRules}
+                        onToggleSort={(key) =>
+                          setSupplierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="phone"
+                        label="Liên hệ & MST"
+                        sortRules={supplierSortRules}
+                        onToggleSort={(key) =>
+                          setSupplierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="bankAccount"
+                        label="Tài khoản ngân hàng"
+                        sortRules={supplierSortRules}
+                        onToggleSort={(key) =>
+                          setSupplierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="supplyCategory"
+                        label="Khu vực & Điều khoản"
+                        sortRules={supplierSortRules}
+                        onToggleSort={(key) =>
+                          setSupplierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="notes"
+                        label="Ghi chú"
+                        sortRules={supplierSortRules}
+                        onToggleSort={(key) =>
+                          setSupplierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
+                      <SortableTableHeader
+                        columnKey="debt"
+                        label="Còn nợ NCC"
+                        align="right"
+                        sortRules={supplierSortRules}
+                        onToggleSort={(key) =>
+                          setSupplierSortRules((prev) => toggleMultiSort(prev, key))
+                        }
+                      />
                       <th className="py-3 px-4 text-right">Thao tác</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
-                    {filteredSuppliers.map((sup) => {
+                    {sortedSuppliers.map((sup) => {
                       const supDebt = supplierDebtMap.get(sup.id)?.debtAmount ?? 0;
                       return (
                         <tr

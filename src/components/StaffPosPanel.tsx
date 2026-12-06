@@ -11,6 +11,7 @@ import {
   Barcode,
   CheckCircle2,
   CornerDownLeft,
+  History,
   Minus,
   Percent,
   Plus,
@@ -103,6 +104,7 @@ interface StaffPosPanelProps {
   }>;
   onRefreshCustomers?: () => Promise<void> | void;
   onDraftTabCountChange?: (count: number) => void;
+  onViewCustomerOrderHistory?: (order: OrderRecord) => void;
 }
 
 export function StaffPosPanel({
@@ -116,6 +118,7 @@ export function StaffPosPanel({
   onUpdateOrder,
   onRefreshCustomers,
   onDraftTabCountChange,
+  onViewCustomerOrderHistory,
 }: StaffPosPanelProps) {
   const initialState = useMemo(() => loadPosTabsState(), []);
   const [tabs, setTabs] = useState<PosDraftTab[]>(initialState.tabs);
@@ -1663,13 +1666,69 @@ export function StaffPosPanel({
 
           {/* Merged Customer Name Combobox + Phone + Delivery Address + Payment */}
           <div className="space-y-3">
-            {selectedCustomerRecord && selectedCustomerRecord.notes && (
-              <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start gap-2">
-                <UserCheck className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
-                <div>
-                  <span className="font-semibold">Lưu ý khách hàng:</span>{' '}
-                  {selectedCustomerRecord.notes}
+            {(selectedCustomerRecord ||
+              (onViewCustomerOrderHistory &&
+                (activeTab.customerId ||
+                  activeTab.phone.trim() ||
+                  activeTab.customerName.trim()))) && (
+              <div className="px-3 py-2 bg-amber-50/70 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <UserCheck
+                    className="w-4 h-4 shrink-0 mt-0.5 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    {selectedCustomerRecord ? (
+                      <>
+                        <span className="font-semibold">
+                          Khách quen: {selectedCustomerRecord.fullName || selectedCustomerRecord.phone}
+                        </span>
+                        {selectedCustomerRecord.notes && (
+                          <span className="ml-1 text-amber-900">
+                            · Lưu ý: {selectedCustomerRecord.notes}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="font-medium">
+                        {activeTab.customerName.trim() || activeTab.phone.trim()}
+                      </span>
+                    )}
+                  </div>
                 </div>
+                {onViewCustomerOrderHistory && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onViewCustomerOrderHistory({
+                        orderCode: activeTab.orderCode,
+                        customerId:
+                          selectedCustomerRecord?.id ?? activeTab.customerId ?? null,
+                        customerName:
+                          selectedCustomerRecord?.fullName ??
+                          activeTab.customerName,
+                        phone:
+                          selectedCustomerRecord?.phone ?? activeTab.phone,
+                        address: activeTab.address,
+                        note: activeTab.note,
+                        deliveryMethod: activeTab.deliveryMethod,
+                        paymentMethod: activeTab.paymentMethod,
+                        items: activeTab.items,
+                        subtotal: 0,
+                        shippingFee: 0,
+                        total: 0,
+                        createdAt: '',
+                        isConfirmed: false,
+                        isDelivered: false,
+                        isPaid: false,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-white hover:bg-blue-50 border border-blue-200 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <History className="w-3 h-3" aria-hidden="true" />
+                    <span>Xem lịch sử mua hàng</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -2275,7 +2334,21 @@ export function StaffPosPanel({
                             {order.orderCode}
                           </span>
                           {' · '}
-                          <span>{order.customerName || 'Khách lẻ'}</span>
+                          {onViewCustomerOrderHistory ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onViewCustomerOrderHistory(order);
+                              }}
+                              title="Xem lịch sử mua hàng của khách hàng này"
+                              className="font-semibold text-blue-800 hover:text-blue-900 hover:underline cursor-pointer"
+                            >
+                              {order.customerName || 'Khách lẻ'}
+                            </button>
+                          ) : (
+                            <span>{order.customerName || 'Khách lẻ'}</span>
+                          )}
                           {order.phone ? ` · ${order.phone}` : ''}
                         </p>
                         <span className="font-mono text-xs font-bold text-slate-900 tabular-nums shrink-0">

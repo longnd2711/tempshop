@@ -51,7 +51,13 @@ import {
   getPurchaseOrderRemainingDebt,
 } from '../utils/adminLogic';
 import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  sortRowsByMultiColumns,
+  toggleMultiSort,
+  type SortRule,
+} from '../utils/tableSort';
 import { AdminExcelToolbar } from './AdminExcelToolbar';
+import { SortableTableHeader } from './SortableTableHeader';
 
 interface CashbookAdminPanelProps {
   vouchers: CashVoucherRecord[];
@@ -65,6 +71,11 @@ interface CashbookAdminPanelProps {
   initialDraft?: QuickVoucherDraft | null;
   onConsumeInitialDraft?: () => void;
   onRefresh: () => Promise<void>;
+  onViewCustomerOrderHistory?: (target: {
+    customerId?: string | null;
+    name?: string;
+    phone?: string;
+  }) => void;
 }
 
 type CashbookSubTab = 'vouchers' | 'customer-debt' | 'supplier-debt';
@@ -90,6 +101,7 @@ export function CashbookAdminPanel({
   initialDraft,
   onConsumeInitialDraft,
   onRefresh,
+  onViewCustomerOrderHistory,
 }: CashbookAdminPanelProps) {
   const isManagerOrAdmin = canManageInventory(userRole);
   const [subTab, setSubTab] = useState<CashbookSubTab>('vouchers');
@@ -100,6 +112,9 @@ export function CashbookAdminPanel({
   const [categoryFilter, setCategoryFilter] = useState<'all' | CashVoucherCategory>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [voucherSortRules, setVoucherSortRules] = useState<SortRule[]>([]);
+  const [customerDebtSortRules, setCustomerDebtSortRules] = useState<SortRule[]>([]);
+  const [supplierDebtSortRules, setSupplierDebtSortRules] = useState<SortRule[]>([]);
 
   // Modal create state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -309,6 +324,48 @@ export function CashbookAdminPanel({
       })
       .sort((a, b) => b.debt.debtAmount - a.debt.debtAmount);
   }, [suppliers, supplierDebtMap, searchQuery]);
+
+  const sortedVouchers = useMemo(
+    () =>
+      sortRowsByMultiColumns(filteredVouchers, voucherSortRules, {
+        voucherCode: (v) =>
+          (v.voucherDateIso ? Date.parse(v.voucherDateIso) : NaN) ||
+          v.voucherCode,
+        category: (v) => `${v.voucherType}-${v.category}`,
+        counterpartyName: (v) => v.counterpartyName || '',
+        paymentMethod: (v) => v.paymentMethod,
+        amount: (v) =>
+          v.voucherType === 'receipt' ? v.amount : -v.amount,
+        note: (v) => v.note || '',
+      }),
+    [filteredVouchers, voucherSortRules],
+  );
+
+  const sortedCustomerDebtRows = useMemo(
+    () =>
+      sortRowsByMultiColumns(customerDebtRows, customerDebtSortRules, {
+        customerName: (r) => r.customer.fullName || r.customer.phone,
+        area: (r) => r.customer.area || '',
+        unpaidOrderCount: (r) => r.debt.unpaidOrderCount,
+        totalOrderAmount: (r) => r.debt.totalOrderAmount,
+        totalPaidAmount: (r) => r.debt.totalPaidAmount,
+        debtAmount: (r) => r.debt.debtAmount,
+      }),
+    [customerDebtRows, customerDebtSortRules],
+  );
+
+  const sortedSupplierDebtRows = useMemo(
+    () =>
+      sortRowsByMultiColumns(supplierDebtRows, supplierDebtSortRules, {
+        supplierName: (r) => r.supplier.name,
+        area: (r) => r.supplier.area || '',
+        unpaidPoCount: (r) => r.debt.unpaidPoCount,
+        totalPurchaseAmount: (r) => r.debt.totalPurchaseAmount,
+        totalPaidAmount: (r) => r.debt.totalPaidAmount,
+        debtAmount: (r) => r.debt.debtAmount,
+      }),
+    [supplierDebtRows, supplierDebtSortRules],
+  );
 
   const handleSubmitVoucher = async (e: FormEvent) => {
     e.preventDefault();
@@ -797,22 +854,72 @@ export function CashbookAdminPanel({
                         />
                       </th>
                     )}
-                    <th className="py-3 px-4">Mã phiếu / Ngày</th>
-                    <th className="py-3 px-4">Loại / Hạng mục</th>
-                    <th className="py-3 px-4">Đối tượng / Mã liên quan</th>
-                    <th className="py-3 px-4">Hình thức</th>
-                    <th className="py-3 px-4 text-right">Số tiền</th>
-                    <th className="py-3 px-4">Ghi chú / Người lập</th>
+                    <SortableTableHeader
+                      columnKey="voucherCode"
+                      label="Mã phiếu / Ngày"
+                      sortRules={voucherSortRules}
+                      onToggleSort={(key) =>
+                        setVoucherSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="category"
+                      label="Loại / Hạng mục"
+                      sortRules={voucherSortRules}
+                      onToggleSort={(key) =>
+                        setVoucherSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="counterpartyName"
+                      label="Đối tượng / Mã liên quan"
+                      sortRules={voucherSortRules}
+                      onToggleSort={(key) =>
+                        setVoucherSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="paymentMethod"
+                      label="Hình thức"
+                      sortRules={voucherSortRules}
+                      onToggleSort={(key) =>
+                        setVoucherSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="amount"
+                      label="Số tiền"
+                      align="right"
+                      sortRules={voucherSortRules}
+                      onToggleSort={(key) =>
+                        setVoucherSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="note"
+                      label="Ghi chú / Người lập"
+                      sortRules={voucherSortRules}
+                      onToggleSort={(key) =>
+                        setVoucherSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
                     {isManagerOrAdmin && (
                       <th className="py-3 px-4 text-right">Thao tác</th>
                     )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-sm">
-                  {filteredVouchers.map((v) => {
+                  {sortedVouchers.map((v) => {
                     const isReceipt = v.voucherType === 'receipt';
                     const isSelectable = isValidUuid(v.id);
                     const isChecked = isSelectable && selectedVoucherSet.has(v.id);
+                    const isCustomerCounterparty =
+                      Boolean(onViewCustomerOrderHistory) &&
+                      Boolean(v.counterpartyName?.trim()) &&
+                      (Boolean(v.customerId) ||
+                        v.category === 'customer_debt' ||
+                        v.category === 'sales_income' ||
+                        v.category === 'customer_refund');
                     return (
                       <tr
                         key={v.id || v.voucherCode}
@@ -860,9 +967,25 @@ export function CashbookAdminPanel({
                           </p>
                         </td>
                         <td className="py-3.5 px-4 text-xs">
-                          <p className="font-semibold text-slate-900">
-                            {v.counterpartyName || '—'}
-                          </p>
+                          {isCustomerCounterparty ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onViewCustomerOrderHistory?.({
+                                  customerId: v.customerId ?? null,
+                                  name: v.counterpartyName,
+                                })
+                              }
+                              title="Xem lịch sử mua hàng của khách hàng này"
+                              className="font-semibold text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
+                            >
+                              {v.counterpartyName}
+                            </button>
+                          ) : (
+                            <p className="font-semibold text-slate-900">
+                              {v.counterpartyName || '—'}
+                            </p>
+                          )}
                           {v.relatedCode && (
                             <p className="font-mono text-blue-700 mt-0.5">
                               Mã đơn: {v.relatedCode}
@@ -942,22 +1065,85 @@ export function CashbookAdminPanel({
               <table className="w-full min-w-[840px] text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Khách hàng / Nhóm</th>
-                    <th className="py-3 px-4">Khu vực</th>
-                    <th className="py-3 px-4 text-center">Đơn chưa thanh toán</th>
-                    <th className="py-3 px-4 text-right">Tổng đã mua</th>
-                    <th className="py-3 px-4 text-right">Đã trả</th>
-                    <th className="py-3 px-4 text-right">Còn nợ</th>
+                    <SortableTableHeader
+                      columnKey="customerName"
+                      label="Khách hàng / Nhóm"
+                      sortRules={customerDebtSortRules}
+                      onToggleSort={(key) =>
+                        setCustomerDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="area"
+                      label="Khu vực"
+                      sortRules={customerDebtSortRules}
+                      onToggleSort={(key) =>
+                        setCustomerDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="unpaidOrderCount"
+                      label="Đơn chưa thanh toán"
+                      align="center"
+                      sortRules={customerDebtSortRules}
+                      onToggleSort={(key) =>
+                        setCustomerDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="totalOrderAmount"
+                      label="Tổng đã mua"
+                      align="right"
+                      sortRules={customerDebtSortRules}
+                      onToggleSort={(key) =>
+                        setCustomerDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="totalPaidAmount"
+                      label="Đã trả"
+                      align="right"
+                      sortRules={customerDebtSortRules}
+                      onToggleSort={(key) =>
+                        setCustomerDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="debtAmount"
+                      label="Còn nợ"
+                      align="right"
+                      sortRules={customerDebtSortRules}
+                      onToggleSort={(key) =>
+                        setCustomerDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
                     <th className="py-3 px-4 text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-sm">
-                  {customerDebtRows.map(({ customer, debt }) => (
+                  {sortedCustomerDebtRows.map(({ customer, debt }) => (
                     <tr key={customer.id} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-4">
-                        <p className="font-semibold text-slate-900">
-                          {customer.fullName || 'Khách hàng'}
-                        </p>
+                        {onViewCustomerOrderHistory ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onViewCustomerOrderHistory({
+                                customerId: customer.id,
+                                name: customer.fullName,
+                                phone: customer.phone,
+                              })
+                            }
+                            title="Xem lịch sử mua hàng của khách hàng này"
+                            className="font-semibold text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
+                          >
+                            {customer.fullName || 'Khách hàng'}
+                          </button>
+                        ) : (
+                          <p className="font-semibold text-slate-900">
+                            {customer.fullName || 'Khách hàng'}
+                          </p>
+                        )}
                         <p className="text-xs font-mono text-slate-600">
                           {customer.phone}
                           {customer.customerGroup
@@ -1019,17 +1205,63 @@ export function CashbookAdminPanel({
               <table className="w-full min-w-[840px] text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Nhà cung cấp</th>
-                    <th className="py-3 px-4">Khu vực / Điều khoản</th>
-                    <th className="py-3 px-4 text-center">Phiếu chưa trả hết</th>
-                    <th className="py-3 px-4 text-right">Tổng tiền nhập</th>
-                    <th className="py-3 px-4 text-right">Đã trả</th>
-                    <th className="py-3 px-4 text-right">Còn nợ NCC</th>
+                    <SortableTableHeader
+                      columnKey="supplierName"
+                      label="Nhà cung cấp"
+                      sortRules={supplierDebtSortRules}
+                      onToggleSort={(key) =>
+                        setSupplierDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="area"
+                      label="Khu vực / Điều khoản"
+                      sortRules={supplierDebtSortRules}
+                      onToggleSort={(key) =>
+                        setSupplierDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="unpaidPoCount"
+                      label="Phiếu chưa trả hết"
+                      align="center"
+                      sortRules={supplierDebtSortRules}
+                      onToggleSort={(key) =>
+                        setSupplierDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="totalPurchaseAmount"
+                      label="Tổng tiền nhập"
+                      align="right"
+                      sortRules={supplierDebtSortRules}
+                      onToggleSort={(key) =>
+                        setSupplierDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="totalPaidAmount"
+                      label="Đã trả"
+                      align="right"
+                      sortRules={supplierDebtSortRules}
+                      onToggleSort={(key) =>
+                        setSupplierDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="debtAmount"
+                      label="Còn nợ NCC"
+                      align="right"
+                      sortRules={supplierDebtSortRules}
+                      onToggleSort={(key) =>
+                        setSupplierDebtSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
                     <th className="py-3 px-4 text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-sm">
-                  {supplierDebtRows.map(({ supplier, debt }) => (
+                  {sortedSupplierDebtRows.map(({ supplier, debt }) => (
                     <tr key={supplier.id} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-4">
                         <p className="font-semibold text-slate-900">
