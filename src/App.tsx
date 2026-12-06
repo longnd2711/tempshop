@@ -74,6 +74,7 @@ import {
   canManageInventory,
   canManageUsers,
   parseAdminRouteFromHash,
+  resolveAllowedAdminTab,
 } from './utils/adminLogic';
 import { deriveOrderLifecycleStatus } from './utils/posLogic';
 import {
@@ -1286,17 +1287,17 @@ export default function App() {
         cartCount={cartSummary.itemCount}
         cartSubtotal={cartSummary.subtotal}
         isAuthenticated={isAuthenticated}
+        adminUser={adminUser}
+        currentPage={currentPage}
+        activeAdminTab={resolveAllowedAdminTab(adminUser?.role, adminTab)}
         shopSettings={shopSettings}
         onOpenCart={() => setIsCartOpen(true)}
         onSelectNavCategory={handleSelectNavCategory}
         onNavigateShop={handleNavigateShop}
         onOpenAdminPortal={() => handleOpenAdminPortal(defaultAdminPortalTab)}
-        onOpenPurchases={
-          canManageInventory(adminUser?.role)
-            ? () => handleOpenAdminPortal('purchases')
-            : undefined
-        }
+        onSelectAdminTab={(tab) => handleOpenAdminPortal(tab)}
         onOpenPos={handleOpenPos}
+        onSignOut={() => void handleAdminSignOut()}
       />
 
       <main className="flex-1">

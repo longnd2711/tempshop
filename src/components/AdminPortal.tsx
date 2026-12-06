@@ -438,10 +438,10 @@ export function AdminPortal({
   return (
     <section
       id="admin-portal"
-      className="py-8 sm:py-10 lg:py-12 min-h-[70vh]"
+      className="py-4 md:py-10 lg:py-12 min-h-[70vh]"
     >
-      <div className="max-w-[1200px] mx-auto px-4 sm:px-6 space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-200">
+      <div className="max-w-[1200px] mx-auto px-4 sm:px-6 space-y-4 md:space-y-6">
+        <div className="hidden md:flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-200">
           <div>
             <button
               type="button"
@@ -504,7 +504,7 @@ export function AdminPortal({
         <nav
           role="tablist"
           aria-label="Chức năng Trang quản lý"
-          className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3"
+          className="hidden md:flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3"
         >
           {TAB_CONFIG.filter((tab) =>
             canAccessAdminTab(adminUser.role, tab.id),

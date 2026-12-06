@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ImageDown,
   Minus,
   Plus,
   ShoppingBag,
@@ -30,6 +31,7 @@ import {
   validateCheckoutForm,
 } from '../utils/shopLogic';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
+import { downloadOrderReceiptImage } from '../utils/orderReceiptImage';
 import { BankTransferQR } from './BankTransferQR';
 import { SafeImage } from './SafeImage';
 
@@ -184,6 +186,11 @@ export function CartDrawer({
     const now = new Date();
     return generateOrderCode(now, getNextDailyOrderSequence(orders, now));
   });
+  const [isDownloadingImage, setIsDownloadingImage] = useState(false);
+  const [receiptImageNotice, setReceiptImageNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -217,6 +224,7 @@ export function CartDrawer({
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
     }
+    setReceiptImageNotice(null);
   }, [confirmedOrder, isOpen]);
 
   const matchedCustomer = useMemo(() => {
@@ -345,6 +353,73 @@ export function CartDrawer({
       deliveryMethod: 'delivery',
       paymentMethod: 'transfer',
     });
+  };
+
+  const handleDownloadOrderImage = async (targetOrder?: OrderRecord) => {
+    if (isDownloadingImage) return;
+    if (!targetOrder && items.length === 0) return;
+
+    setIsDownloadingImage(true);
+    setReceiptImageNotice(null);
+    try {
+      const now = new Date();
+      const orderForImage: OrderRecord =
+        targetOrder ?? {
+          orderCode: draftOrderCode,
+          createdAt: now.toLocaleString('vi-VN', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          createdAtIso: now.toISOString(),
+          customerName: form.customerName.trim() || 'Khách đặt hàng',
+          phone: form.phone.replace(/[\s.-]/g, '').trim(),
+          address: form.address.trim(),
+          note: form.note.trim(),
+          deliveryMethod: 'delivery',
+          paymentMethod: 'transfer',
+          items: [...items],
+          subtotal: summary.subtotal,
+          shippingFee: 0,
+          total: summary.total,
+          status: 'pending',
+          isConfirmed: false,
+          isDelivered: false,
+          isPaid: false,
+          confirmedAt: null,
+          deliveredAt: null,
+          paidAt: null,
+        };
+
+      const exportResult = await downloadOrderReceiptImage(
+        orderForImage,
+        shopSettings,
+        'order',
+      );
+      if (!exportResult.ok) {
+        setReceiptImageNotice({
+          type: 'error',
+          text: exportResult.errorMessage ?? 'Không thể tạo ảnh đơn hàng.',
+        });
+        return;
+      }
+      setReceiptImageNotice({
+        type: 'success',
+        text: `Đã tải ảnh đơn hàng ${orderForImage.orderCode} (${exportResult.fileName}, khổ 80mm kèm mã QR).`,
+      });
+    } catch (error) {
+      setReceiptImageNotice({
+        type: 'error',
+        text:
+          error instanceof Error
+            ? `Không thể tạo ảnh đơn hàng: ${error.message}`
+            : 'Không thể tạo ảnh đơn hàng.',
+      });
+    } finally {
+      setIsDownloadingImage(false);
+    }
   };
 
   return (
@@ -481,13 +556,42 @@ export function CartDrawer({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleStartNewShopping}
-                className="w-full py-3 px-4 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
-              >
-                Tiếp tục xem sản phẩm
-              </button>
+              {receiptImageNotice && (
+                <p
+                  role={receiptImageNotice.type === 'error' ? 'alert' : 'status'}
+                  className={`px-3 py-2 text-xs rounded-lg border ${
+                    receiptImageNotice.type === 'error'
+                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {receiptImageNotice.text}
+                </p>
+              )}
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={isDownloadingImage}
+                  onClick={() => void handleDownloadOrderImage(confirmedOrder)}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <ImageDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {isDownloadingImage
+                      ? 'Đang tạo ảnh đơn hàng...'
+                      : 'Tải ảnh đơn hàng'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleStartNewShopping}
+                  className="w-full py-3 px-4 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
+                >
+                  Tiếp tục xem sản phẩm
+                </button>
+              </div>
             </div>
           ) : items.length === 0 ? (
             <div className="py-16 text-center">
@@ -720,13 +824,40 @@ export function CartDrawer({
         </div>
 
         {!confirmedOrder && items.length > 0 && (
-          <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 space-y-3">
+          <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 space-y-2.5">
             <div className="flex justify-between text-base font-bold text-slate-900">
               <span>Tổng thanh toán</span>
               <span className="text-blue-700 tabular-nums">
                 {formatVnd(summary.total)}
               </span>
             </div>
+
+            {receiptImageNotice && (
+              <p
+                role={receiptImageNotice.type === 'error' ? 'alert' : 'status'}
+                className={`px-3 py-2 text-xs rounded-lg border ${
+                  receiptImageNotice.type === 'error'
+                    ? 'bg-rose-50 text-rose-800 border-rose-200'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                }`}
+              >
+                {receiptImageNotice.text}
+              </p>
+            )}
+
+            <button
+              type="button"
+              disabled={isDownloadingImage}
+              onClick={() => void handleDownloadOrderImage()}
+              className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <ImageDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                {isDownloadingImage
+                  ? 'Đang tạo ảnh đơn hàng...'
+                  : 'Tải ảnh đơn hàng'}
+              </span>
+            </button>
 
             <button
               type="submit"

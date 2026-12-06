@@ -462,10 +462,10 @@ export function OrdersPage({
     <div id="orders-management" className="space-y-6">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+          <h2 className="font-display text-lg md:text-2xl font-bold tracking-tight text-slate-900">
             Quản lý đơn hàng
           </h2>
-          <p className="mt-0.5 text-sm text-slate-600">
+          <p className="hidden md:block mt-0.5 text-sm text-slate-600">
             Lên đơn nhanh nhiều tab cho nhân viên, bấm vào chi tiết mặt hàng để chuyển đơn sang xử lý, theo dõi xác nhận &amp; giao hàng.
           </p>
         </div>
@@ -515,7 +515,7 @@ export function OrdersPage({
               <button
                 type="button"
                 onClick={() => setViewMode('pos')}
-                className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="hidden md:inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
                 <span>+ Thêm đơn</span>

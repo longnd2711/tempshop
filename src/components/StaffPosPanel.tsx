@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   CornerDownLeft,
   History,
+  ImageDown,
   Minus,
   Percent,
   Plus,
@@ -79,6 +80,7 @@ import {
   DEFAULT_SHOP_SETTINGS,
   printOrderDocument,
 } from '../utils/shopSettings';
+import { downloadOrderReceiptImage } from '../utils/orderReceiptImage';
 import { BankTransferQR } from './BankTransferQR';
 import { SafeImage } from './SafeImage';
 
@@ -150,6 +152,7 @@ export function StaffPosPanel({
   const [customFeeAmount, setCustomFeeAmount] = useState('');
   const [errors, setErrors] = useState<CheckoutErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isExportingImage, setIsExportingImage] = useState(false);
   const [submitMessage, setSubmitMessage] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -771,6 +774,59 @@ export function StaffPosPanel({
     }
   };
 
+  const handleDownloadPosOrderImage = async () => {
+    if (isExportingImage || isSubmitting) return;
+    if (activeTab.items.length === 0) {
+      setSubmitMessage({
+        type: 'error',
+        text: 'Đơn hàng đang trống. Vui lòng chọn ít nhất 1 sản phẩm trước khi tải ảnh.',
+      });
+      return;
+    }
+
+    setIsExportingImage(true);
+    setSubmitMessage(null);
+    try {
+      const draftOrder = buildOrderRecordFromPosTab(activeTab, {
+        markConfirmedAndPaid: false,
+      });
+      const orderForImage: OrderRecord = {
+        ...draftOrder,
+        paidAmount: draftOrder.isPaid
+          ? draftOrder.total
+          : activeSourceOrder
+            ? Math.min(draftOrder.total, getOrderPaidAmount(activeSourceOrder))
+            : 0,
+      };
+      const exportResult = await downloadOrderReceiptImage(
+        orderForImage,
+        shopSettings,
+        'order',
+      );
+      if (!exportResult.ok) {
+        setSubmitMessage({
+          type: 'error',
+          text: exportResult.errorMessage ?? 'Không thể tạo ảnh đơn hàng.',
+        });
+        return;
+      }
+      setSubmitMessage({
+        type: 'success',
+        text: `Đã tải ảnh đơn hàng ${orderForImage.orderCode} (${exportResult.fileName}, khổ bill nhiệt 80mm kèm mã QR).`,
+      });
+    } catch (error) {
+      setSubmitMessage({
+        type: 'error',
+        text:
+          error instanceof Error
+            ? `Không thể tạo ảnh đơn hàng: ${error.message}`
+            : 'Không thể tạo ảnh đơn hàng.',
+      });
+    } finally {
+      setIsExportingImage(false);
+    }
+  };
+
   const handleSubmitTabOrder = async (
     markConfirmedAndPaid: boolean,
     e?: FormEvent,
@@ -1292,15 +1348,23 @@ export function StaffPosPanel({
                           />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate leading-tight">
-                            {product.name}
+                          <p className="md:hidden flex items-baseline gap-1 min-w-0 text-xs font-semibold text-slate-900 leading-tight">
+                            <span className="truncate">{product.name}</span>
+                            <span className="shrink-0 font-mono tabular-nums text-slate-600">
+                              ({product.stock})
+                            </span>
                           </p>
-                          <p className="text-[11px] text-slate-500 truncate tabular-nums leading-tight mt-0.5">
-                            <span className="font-mono">{product.sku}</span>
-                            {product.barcode ? ` · ${product.barcode}` : ''}
-                            {' · '}
-                            Tồn: {product.stock} {product.unit}
-                          </p>
+                          <div className="hidden md:block">
+                            <p className="text-sm font-semibold text-slate-900 truncate leading-tight">
+                              {product.name}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate tabular-nums leading-tight mt-0.5">
+                              <span className="font-mono">{product.sku}</span>
+                              {product.barcode ? ` · ${product.barcode}` : ''}
+                              {' · '}
+                              Tồn: {product.stock} {product.unit}
+                            </p>
+                          </div>
                         </div>
                         <div className="text-right shrink-0">
                           <p className="text-xs sm:text-sm font-bold text-blue-700 tabular-nums leading-tight">
@@ -2160,8 +2224,8 @@ export function StaffPosPanel({
             })()}
           </div>
 
-          {/* Print & auto-save confirmed unpaid debt buttons */}
-          <div className="pt-2 border-t border-slate-200 grid grid-cols-2 gap-2">
+          {/* Print & receipt image download buttons */}
+          <div className="pt-2 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-3 gap-2">
             <button
               type="button"
               disabled={isSubmitting || activeTab.items.length === 0}
@@ -2179,6 +2243,21 @@ export function StaffPosPanel({
             >
               <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>In hóa đơn</span>
+            </button>
+            <button
+              type="button"
+              disabled={
+                isSubmitting ||
+                isExportingImage ||
+                activeTab.items.length === 0
+              }
+              onClick={() => void handleDownloadPosOrderImage()}
+              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <ImageDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {isExportingImage ? 'Đang tạo ảnh...' : 'Tải ảnh đơn hàng'}
+              </span>
             </button>
           </div>
 

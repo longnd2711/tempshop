@@ -67,6 +67,32 @@ export function getAllowedAdminTabs(
   return [];
 }
 
+export interface AdminTabMeta {
+  id: AdminTab;
+  label: string;
+  hash: string;
+}
+
+export const ADMIN_TAB_ITEMS: AdminTabMeta[] = [
+  { id: 'overview', label: 'Tổng quan', hash: '#/admin/overview' },
+  { id: 'orders', label: 'Quản lý đơn hàng', hash: '#/admin/orders' },
+  { id: 'wholesale', label: 'Xuất bán buôn', hash: '#/admin/wholesale' },
+  { id: 'customers', label: 'Khách hàng', hash: '#/admin/customers' },
+  { id: 'products', label: 'Quản lý hàng hóa', hash: '#/admin/products' },
+  { id: 'purchases', label: 'Nhập hàng', hash: '#/admin/purchases' },
+  { id: 'cashbook', label: 'Thu Chi & Công nợ', hash: '#/admin/cashbook' },
+  { id: 'users', label: 'Người dùng', hash: '#/admin/users' },
+  { id: 'bulk', label: 'Quản lý hàng loạt', hash: '#/admin/bulk' },
+  { id: 'settings', label: 'Cài đặt shop', hash: '#/admin/settings' },
+];
+
+export function getQuickAdminNavItems(
+  role: UserRole | null | undefined,
+): AdminTabMeta[] {
+  const allowed = new Set(getAllowedAdminTabs(role));
+  return ADMIN_TAB_ITEMS.filter((item) => allowed.has(item.id));
+}
+
 export function canManageUsers(role: UserRole | null | undefined): boolean {
   return role === 'admin';
 }
