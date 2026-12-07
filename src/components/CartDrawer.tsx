@@ -309,6 +309,7 @@ export function CartDrawer({
       confirmedAt: null,
       deliveredAt: null,
       paidAt: null,
+      orderSource: isAuthenticated ? 'pos' : 'storefront',
     };
 
     if (!isAuthenticated) {

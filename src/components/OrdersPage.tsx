@@ -2,14 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
-  ClipboardList,
   Clock,
   Pencil,
   Plus,
-  PlusSquare,
   Printer,
   RefreshCw,
   Search,
+  ShoppingBag,
   Trash2,
   Truck,
   Wallet,
@@ -24,7 +23,6 @@ import {
 } from '../lib/supabaseOrders';
 import type {
   CategoryNode,
-  CustomerRecord,
   DeliveryMethod,
   OrderNavigationRequest,
   OrderRecord,
@@ -43,6 +41,7 @@ import {
   canManageInventory,
   canViewRevenueChart,
   clampOrderFromDateForRole,
+  doesOrderCountTowardDebt,
   getOrderDefaultDateRangePreset,
   getOrderPaidAmount,
   getOrderRemainingDebt,
@@ -52,7 +51,8 @@ import {
 import {
   getPaymentMethodLabel,
   isCashPaymentMethod,
-  loadPosTabsState,
+  isStorefrontSelfOrder,
+  resolveOrderDocumentMode,
 } from '../utils/posLogic';
 import { formatVnd } from '../utils/shopLogic';
 import {
@@ -68,22 +68,19 @@ import {
 import { AdminExcelToolbar } from './AdminExcelToolbar';
 import { RevenueChartCard } from './RevenueChartCard';
 import { SortableTableHeader } from './SortableTableHeader';
-import { StaffPosPanel } from './StaffPosPanel';
 
 interface OrdersPageProps {
   orders: OrderRecord[];
   products: Product[];
   categories?: CategoryNode[];
-  customers: CustomerRecord[];
   userRole?: UserRole;
   shopSettings?: ShopSettings;
   isLoading: boolean;
   notice?: string;
-  loginNonce?: number;
-  posOpenNonce?: number;
   onRefresh: () => void;
-  onRefreshCustomers?: () => Promise<void> | void;
   onBackToShop: () => void;
+  onOpenPos?: () => void;
+  onOpenOrderInPos?: (order: OrderRecord) => void;
   onToggleConfirm: (order: OrderRecord) => void;
   onToggleDelivered: (order: OrderRecord) => void;
   onTogglePaid: (order: OrderRecord) => void;
@@ -96,11 +93,6 @@ interface OrdersPageProps {
   pendingCustomerFilter?: OrderNavigationRequest | null;
   onClearPendingCustomerFilter?: () => void;
   onCreateOrder: (order: OrderRecord) => Promise<{
-    synced: boolean;
-    order?: OrderRecord;
-    errorMessage?: string;
-  }>;
-  onUpdateOrder: (order: OrderRecord) => Promise<{
     synced: boolean;
     order?: OrderRecord;
     errorMessage?: string;
@@ -128,16 +120,14 @@ export function OrdersPage({
   orders,
   products,
   categories = [],
-  customers,
   userRole,
   shopSettings = DEFAULT_SHOP_SETTINGS,
   isLoading,
   notice,
-  loginNonce = 0,
-  posOpenNonce = 0,
   onRefresh,
-  onRefreshCustomers,
   onBackToShop,
+  onOpenPos,
+  onOpenOrderInPos,
   onToggleConfirm,
   onToggleDelivered,
   onTogglePaid,
@@ -146,18 +136,9 @@ export function OrdersPage({
   pendingCustomerFilter = null,
   onClearPendingCustomerFilter,
   onCreateOrder,
-  onUpdateOrder,
   onBulkUpdateOrders,
   onBulkDeleteOrders,
 }: OrdersPageProps) {
-  const [viewMode, setViewMode] = useState<'list' | 'pos'>('pos');
-  const [draftTabCount, setDraftTabCount] = useState<number>(
-    () => loadPosTabsState().tabs.length,
-  );
-  const [orderToOpenInPos, setOrderToOpenInPos] = useState<{
-    order: OrderRecord;
-    nonce: number;
-  } | null>(null);
   const [query, setQuery] = useState('');
   const [selectedOrderKeys, setSelectedOrderKeys] = useState<string[]>([]);
   const [isBulkMetaOpen, setIsBulkMetaOpen] = useState(false);
@@ -167,12 +148,6 @@ export function OrdersPage({
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [isBulkSubmitting, setIsBulkSubmitting] = useState(false);
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (loginNonce > 0 || posOpenNonce > 0) {
-      setViewMode('pos');
-    }
-  }, [loginNonce, posOpenNonce]);
 
   const defaultDateRange = useMemo(() => getOrderDefaultDateRangePreset(), []);
   const staffMinDateTime = useMemo(() => getStaffMinOrderDateTime(), []);
@@ -196,7 +171,6 @@ export function OrdersPage({
 
   useEffect(() => {
     if (!pendingCustomerFilter || !pendingCustomerFilter.nonce) return;
-    setViewMode('list');
     setCustomerIdFilter(pendingCustomerFilter.customerId ?? null);
     setCustomerPhoneFilter(pendingCustomerFilter.customerPhone ?? '');
     setQuery(pendingCustomerFilter.query ?? '');
@@ -209,7 +183,13 @@ export function OrdersPage({
     }
     setDateClampNotice(null);
     setActiveCustomerFilterLabel(pendingCustomerFilter.label ?? null);
-  }, [pendingCustomerFilter, userRole, staffMinDateTime]);
+    onClearPendingCustomerFilter?.();
+  }, [
+    pendingCustomerFilter,
+    userRole,
+    staffMinDateTime,
+    onClearPendingCustomerFilter,
+  ]);
 
   useEffect(() => {
     if (userRole === 'staff') {
@@ -263,7 +243,6 @@ export function OrdersPage({
       [order.customerName.trim(), order.phone.trim()]
         .filter(Boolean)
         .join(' · ') || 'Khách hàng';
-    setViewMode('list');
     setCustomerIdFilter(order.customerId ?? null);
     setCustomerPhoneFilter(order.phone.trim());
     setQuery(order.customerId ? '' : order.phone.trim() || order.customerName.trim());
@@ -308,9 +287,9 @@ export function OrdersPage({
       orderCode: (o) => parseOrderTimestamp(o) ?? o.orderCode,
       customerName: (o) => o.customerName || '',
       total: (o) => o.total ?? 0,
-      isConfirmed: (o) => (o.isConfirmed ? 1 : 0),
-      isDelivered: (o) => (o.isDelivered ? 1 : 0),
-      isPaid: (o) => (o.isPaid ? 1 : 0),
+      debt: (o) => getOrderRemainingDebt(o),
+      status: (o) =>
+        (o.isConfirmed ? 1 : 0) + (o.isDelivered ? 2 : 0) + (o.isPaid ? 4 : 0),
     }),
     [],
   );
@@ -345,7 +324,7 @@ export function OrdersPage({
 
   useEffect(() => {
     setConfirmBulkDelete(false);
-  }, [selectedOrderKeys.length, viewMode]);
+  }, [selectedOrderKeys.length]);
 
   const handleToggleSelectAllVisible = () => {
     if (allVisibleSelected) {
@@ -451,11 +430,7 @@ export function OrdersPage({
   };
 
   const handleOpenOrderInPos = (order: OrderRecord) => {
-    setOrderToOpenInPos((prev) => ({
-      order,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
-    setViewMode('pos');
+    onOpenOrderInPos?.(order);
   };
 
   return (
@@ -463,97 +438,43 @@ export function OrdersPage({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-lg md:text-2xl font-bold tracking-tight text-slate-900">
-            Quản lý đơn hàng
+            {showRevenueChart
+              ? 'Danh sách đơn & doanh thu'
+              : 'Danh sách đơn hàng'}
           </h2>
           <p className="hidden md:block mt-0.5 text-sm text-slate-600">
-            Lên đơn nhanh nhiều tab cho nhân viên, bấm vào chi tiết mặt hàng để chuyển đơn sang xử lý, theo dõi xác nhận &amp; giao hàng.
+            Theo dõi xác nhận, giao hàng, thanh toán và bấm vào chi tiết mặt hàng để mở đơn sang tab bán hàng.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div
-            role="tablist"
-            aria-label="Chế độ trang đơn hàng"
-            className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-lg max-w-full"
-          >
+          {onOpenPos && (
             <button
               type="button"
-              role="tab"
-              aria-selected={viewMode === 'pos'}
-              onClick={() => setViewMode('pos')}
-              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-sm font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                viewMode === 'pos'
-                  ? 'bg-blue-700 text-white shadow-xs'
-                  : 'text-slate-700 hover:text-slate-900'
-              }`}
+              onClick={onOpenPos}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <PlusSquare className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Bán hàng nhiều tab ({draftTabCount})</span>
+              <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Bán hàng nhiều tab</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'list'}
-              onClick={() => setViewMode('list')}
-              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs sm:text-sm font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                viewMode === 'list'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <ClipboardList className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>
-                {showRevenueChart
-                  ? 'Danh sách đơn & Doanh thu'
-                  : 'Danh sách đơn hàng'}
-              </span>
-            </button>
-          </div>
-
-          {viewMode === 'list' && (
-            <>
-              <button
-                type="button"
-                onClick={() => setViewMode('pos')}
-                className="hidden md:inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>+ Thêm đơn</span>
-              </button>
-              <button
-                type="button"
-                onClick={onRefresh}
-                disabled={isLoading}
-                className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-              >
-                <RefreshCw
-                  className={`w-4 h-4 shrink-0 ${isLoading ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{isLoading ? 'Đang tải...' : 'Làm mới đơn hàng'}</span>
-              </button>
-            </>
           )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={isLoading}
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw
+              className={`w-4 h-4 shrink-0 ${isLoading ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{isLoading ? 'Đang tải...' : 'Làm mới đơn hàng'}</span>
+          </button>
         </div>
       </div>
 
-      {viewMode === 'pos' ? (
-        <StaffPosPanel
-          products={products}
-          categories={categories}
-          customers={customers}
-          orders={orders}
-          shopSettings={shopSettings}
-          pendingOrderToLoad={orderToOpenInPos}
-          onCreateOrder={onCreateOrder}
-          onUpdateOrder={onUpdateOrder}
-          onRefreshCustomers={onRefreshCustomers}
-          onDraftTabCountChange={setDraftTabCount}
-          onViewCustomerOrderHistory={handleInspectOrderCustomer}
-        />
-      ) : (
-        <>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+      <>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             <div className="p-4 bg-white border border-slate-200 rounded-xl">
               <p className="text-xs font-medium text-slate-500">Tổng số đơn</p>
               <p className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
@@ -1059,7 +980,7 @@ export function OrdersPage({
               <div className="overflow-x-auto">
                 <table
                   data-testid="orders-table"
-                  className="w-full min-w-[1020px] text-left border-collapse"
+                  className="w-full min-w-[880px] text-left border-collapse"
                 >
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
@@ -1074,10 +995,9 @@ export function OrdersPage({
                       </th>
                       <SortableTableHeader
                         columnKey="orderCode"
-                        label="Mã đơn / Thời gian"
+                        label="Mã đơn / Thời gian / Tổng tiền / Công nợ"
                         sortRules={sortRules}
                         onToggleSort={handleToggleSort}
-                        className="whitespace-nowrap"
                       />
                       <SortableTableHeader
                         columnKey="customerName"
@@ -1087,46 +1007,49 @@ export function OrdersPage({
                       />
                       <th className="py-3.5 px-4">Chi tiết mặt hàng</th>
                       <SortableTableHeader
-                        columnKey="total"
-                        label="Tổng tiền"
-                        align="right"
+                        columnKey="status"
+                        label="Tình trạng"
                         sortRules={sortRules}
                         onToggleSort={handleToggleSort}
                         className="whitespace-nowrap"
                       />
-                      <SortableTableHeader
-                        columnKey="isConfirmed"
-                        label="Xác nhận"
-                        sortRules={sortRules}
-                        onToggleSort={handleToggleSort}
-                        className="whitespace-nowrap"
-                      />
-                      <SortableTableHeader
-                        columnKey="isDelivered"
-                        label="Giao hàng"
-                        sortRules={sortRules}
-                        onToggleSort={handleToggleSort}
-                        className="whitespace-nowrap"
-                      />
-                      <SortableTableHeader
-                        columnKey="isPaid"
-                        label="Thanh toán"
-                        sortRules={sortRules}
-                        onToggleSort={handleToggleSort}
-                        className="whitespace-nowrap"
-                      />
-                      <th className="py-3.5 px-4 text-right whitespace-nowrap">In phiếu</th>
+                      <th className="py-3.5 px-4 text-right whitespace-nowrap">
+                        Người thao tác / In đơn
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
                     {sortedOrders.map((order) => {
                       const orderKey = getOrderKey(order);
                       const isSelected = selectedKeySet.has(orderKey);
+                      const isStorefront = isStorefrontSelfOrder(order);
+                      const isUrgentStorefront =
+                        isStorefront &&
+                        !order.isConfirmed &&
+                        order.status !== 'cancelled';
+                      const paidAmount = getOrderPaidAmount(order);
+                      const remainingDebt = getOrderRemainingDebt(order);
+                      const countsTowardDebt = doesOrderCountTowardDebt(order);
+                      const visibleItems = order.items.slice(0, 3);
+                      const hiddenItemCount = Math.max(0, order.items.length - 3);
+                      const hasActors = Boolean(
+                        order.confirmedByEmail ||
+                          order.deliveredByEmail ||
+                          order.paidByEmail,
+                      );
+
                       return (
                       <tr
                         key={orderKey}
-                        className={`hover:bg-slate-50/70 align-top ${
-                          isSelected ? 'bg-blue-50/40' : ''
+                        data-storefront-order={isStorefront ? 'true' : 'false'}
+                        className={`align-top transition-colors ${
+                          isUrgentStorefront
+                            ? 'border-l-4 border-l-orange-500 bg-orange-50/75 hover:bg-orange-100/60'
+                            : isStorefront
+                              ? 'border-l-4 border-l-orange-300 bg-orange-50/25 hover:bg-orange-50/60'
+                              : isSelected
+                                ? 'bg-blue-50/40 hover:bg-slate-50/70'
+                                : 'hover:bg-slate-50/70'
                         }`}
                       >
                         <td
@@ -1141,26 +1064,84 @@ export function OrdersPage({
                             className="w-4 h-4 accent-blue-700 cursor-pointer"
                           />
                         </td>
-                        <td className="py-4 px-4 whitespace-nowrap">
-                          <p className="font-mono font-semibold text-slate-900">
-                            {order.orderCode}
-                          </p>
-                          {order.status === 'cancelled' && (
-                            <span className="mt-1 mr-1 inline-block px-2 py-0.5 text-[10px] font-semibold bg-rose-50 text-rose-800 border border-rose-200 rounded">
-                              Đã hủy
-                            </span>
-                          )}
-                          {order.orderType === 'wholesale' && (
-                            <span className="mt-1 inline-block px-2 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
-                              Bán buôn · {order.priceTierName || 'Giá sỉ'}
-                            </span>
-                          )}
+
+                        <td className="py-4 px-4 whitespace-nowrap min-w-[185px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-mono font-semibold text-slate-900">
+                              {order.orderCode}
+                            </p>
+                            {isStorefront && (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold rounded shadow-xs ${
+                                  isUrgentStorefront
+                                    ? 'bg-orange-600 text-white'
+                                    : 'bg-orange-100 text-orange-900 border border-orange-300'
+                                }`}
+                              >
+                                <ShoppingBag className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {isUrgentStorefront
+                                    ? 'Khách tự đặt · Mới'
+                                    : 'Khách tự đặt'}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 mt-1">
+                            {order.status === 'cancelled' && (
+                              <span className="inline-block px-2 py-0.5 text-[10px] font-semibold bg-rose-50 text-rose-800 border border-rose-200 rounded">
+                                Đã hủy
+                              </span>
+                            )}
+                            {order.orderType === 'wholesale' && (
+                              <span className="inline-block px-2 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                                Bán buôn · {order.priceTierName || 'Giá sỉ'}
+                              </span>
+                            )}
+                          </div>
                           <p className="mt-1 text-xs text-slate-500 tabular-nums">
                             {order.createdAt || 'Vừa đặt'}
                           </p>
+                          <div className="mt-2 pt-1.5 border-t border-slate-200/70 space-y-0.5">
+                            <p className="text-sm font-bold text-slate-900 tabular-nums">
+                              Tổng: {formatVnd(order.total)}
+                            </p>
+                            {(order.discountAmount ?? 0) > 0 && (
+                              <p className="text-[11px] text-emerald-700 tabular-nums">
+                                Giảm: -{formatVnd(order.discountAmount ?? 0)}
+                              </p>
+                            )}
+                            {(order.extraFeeTotal ?? 0) > 0 && (
+                              <p className="text-[11px] text-amber-700 tabular-nums">
+                                Phụ phí: +{formatVnd(order.extraFeeTotal ?? 0)}
+                              </p>
+                            )}
+                            {order.status === 'cancelled' ? (
+                              <p className="text-[11px] text-slate-400">
+                                Công nợ: 0đ (Đã hủy)
+                              </p>
+                            ) : order.isPaid ? (
+                              <p className="text-[11px] font-medium text-emerald-700">
+                                Công nợ: 0đ
+                              </p>
+                            ) : !countsTowardDebt ? (
+                              <p className="text-[11px] text-slate-500">
+                                Công nợ: Chưa tính (đã đặt)
+                              </p>
+                            ) : paidAmount > 0 ? (
+                              <p className="text-[11px] font-semibold text-rose-700 tabular-nums">
+                                Đã trả {formatVnd(paidAmount)} · Nợ{' '}
+                                {formatVnd(remainingDebt)}
+                              </p>
+                            ) : (
+                              <p className="text-[11px] font-semibold text-rose-700 tabular-nums">
+                                Công nợ: {formatVnd(remainingDebt)}
+                              </p>
+                            )}
+                          </div>
                         </td>
 
-                        <td className="py-4 px-4 max-w-[240px]">
+                        <td className="py-4 px-4 max-w-[230px]">
                           <button
                             type="button"
                             onClick={() => handleInspectOrderCustomer(order)}
@@ -1188,7 +1169,7 @@ export function OrdersPage({
                           )}
                         </td>
 
-                        <td className="py-3 px-3 max-w-[280px]">
+                        <td className="py-3 px-3 max-w-[270px]">
                           <button
                             type="button"
                             data-testid="order-items-to-pos"
@@ -1202,25 +1183,32 @@ export function OrdersPage({
                                 Chưa có chi tiết mặt hàng
                               </span>
                             ) : (
-                              <ul className="space-y-1 text-xs text-slate-700">
-                                {order.items.map((item, idx) => (
-                                  <li
-                                    key={`${item.productId}-${item.variant}-${idx}`}
-                                    className="flex items-start justify-between gap-2"
-                                  >
-                                    <span className="leading-snug group-hover:text-blue-900">
-                                      {item.name}
-                                      {item.variant &&
-                                      item.variant !== 'Tiêu chuẩn'
-                                        ? ` (${item.variant})`
-                                        : ''}
-                                    </span>
-                                    <span className="font-mono text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
-                                      x{item.quantity}
-                                    </span>
-                                  </li>
-                                ))}
-                              </ul>
+                              <>
+                                <ul className="space-y-1 text-xs text-slate-700">
+                                  {visibleItems.map((item, idx) => (
+                                    <li
+                                      key={`${item.productId}-${item.variant}-${idx}`}
+                                      className="flex items-start justify-between gap-2"
+                                    >
+                                      <span className="leading-snug group-hover:text-blue-900">
+                                        {item.name}
+                                        {item.variant &&
+                                        item.variant !== 'Tiêu chuẩn'
+                                          ? ` (${item.variant})`
+                                          : ''}
+                                      </span>
+                                      <span className="font-mono text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
+                                        x{item.quantity}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                                {hiddenItemCount > 0 && (
+                                  <p className="mt-1 text-[11px] font-medium text-slate-500">
+                                    + {hiddenItemCount} mặt hàng khác...
+                                  </p>
+                                )}
+                              </>
                             )}
                             <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 opacity-80 group-hover:opacity-100">
                               <span>Xử lý ở tab bán hàng</span>
@@ -1229,105 +1217,68 @@ export function OrdersPage({
                           </button>
                         </td>
 
-                        <td className="py-4 px-4 text-right whitespace-nowrap">
-                          <span className="font-bold text-slate-900 tabular-nums">
-                            {formatVnd(order.total)}
-                          </span>
-                          {(order.discountAmount ?? 0) > 0 && (
-                            <p className="mt-0.5 text-[11px] text-emerald-700 tabular-nums">
-                              Giảm: -{formatVnd(order.discountAmount ?? 0)}
-                            </p>
-                          )}
-                          {(order.extraFeeTotal ?? 0) > 0 && (
-                            <p className="mt-0.5 text-[11px] text-amber-700 tabular-nums">
-                              Phụ phí: +{formatVnd(order.extraFeeTotal ?? 0)}
-                            </p>
-                          )}
-                          {order.status !== 'cancelled' &&
-                            !order.isPaid &&
-                            getOrderPaidAmount(order) > 0 && (
-                              <p className="mt-0.5 text-[11px] text-rose-700 tabular-nums">
-                                Đã trả {formatVnd(getOrderPaidAmount(order))} · Còn nợ{' '}
-                                {formatVnd(getOrderRemainingDebt(order))}
-                              </p>
-                            )}
-                        </td>
-
                         <td className="py-4 px-4 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onToggleConfirm(order)}
-                            aria-pressed={order.isConfirmed}
-                            className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                              order.isConfirmed
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                            }`}
-                          >
-                            {order.isConfirmed ? (
-                              <>
-                                <CheckCircle2
-                                  className="w-3.5 h-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                                <span>Đã xác nhận</span>
-                              </>
-                            ) : (
-                              <>
-                                <Clock
-                                  className="w-3.5 h-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                                <span>Chưa xác nhận</span>
-                              </>
-                            )}
-                          </button>
-                          {order.confirmedByEmail && (
-                            <p
-                              title={`Xác nhận bởi: ${order.confirmedByEmail}`}
-                              className="mt-1 text-[11px] text-slate-500 max-w-[150px] truncate"
+                          <div className="flex flex-col items-start gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onToggleConfirm(order)}
+                              aria-pressed={order.isConfirmed}
+                              className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                order.isConfirmed
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                  : isUrgentStorefront
+                                    ? 'bg-orange-600 text-white border-orange-600 hover:bg-orange-700'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                              }`}
                             >
-                              {order.confirmedByEmail}
-                            </p>
-                          )}
-                        </td>
+                              {order.isConfirmed ? (
+                                <>
+                                  <CheckCircle2
+                                    className="w-3.5 h-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Đã xác nhận</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Clock
+                                    className="w-3.5 h-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Chưa xác nhận</span>
+                                </>
+                              )}
+                            </button>
 
-                        <td className="py-4 px-4 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onToggleDelivered(order)}
-                            aria-pressed={order.isDelivered}
-                            className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                              order.isDelivered
-                                ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
-                                : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-                            }`}
-                          >
-                            <Truck
-                              className="w-3.5 h-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                            <span>
-                              {order.isDelivered ? 'Đã giao' : 'Chưa giao'}
-                            </span>
-                          </button>
-                          {order.deliveredByEmail && (
-                            <p
-                              title={`Giao hàng bởi: ${order.deliveredByEmail}`}
-                              className="mt-1 text-[11px] text-slate-500 max-w-[150px] truncate"
+                            <button
+                              type="button"
+                              onClick={() => onToggleDelivered(order)}
+                              aria-pressed={order.isDelivered}
+                              className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                order.isDelivered
+                                  ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                                  : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+                              }`}
                             >
-                              {order.deliveredByEmail}
-                            </p>
-                          )}
-                        </td>
+                              <Truck
+                                className="w-3.5 h-3.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {order.isDelivered ? 'Đã giao' : 'Chưa giao'}
+                              </span>
+                            </button>
 
-                        <td className="py-4 px-4 whitespace-nowrap">
-                          <div className="flex flex-col items-start gap-1">
                             <button
                               type="button"
                               onClick={() => onTogglePaid(order)}
                               aria-pressed={order.isPaid}
-                              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                              title={
+                                order.isPaid
+                                  ? 'Bấm để hủy thanh toán (cộng lại vào công nợ khách)'
+                                  : 'Bấm để xác nhận đã thanh toán'
+                              }
+                              className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                                 order.isPaid
                                   ? isCashPaymentMethod(order.paymentMethod)
                                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
@@ -1347,21 +1298,15 @@ export function OrdersPage({
                                   : 'Chưa thanh toán'}
                               </span>
                             </button>
+
                             {!order.isPaid && (
                               <span className="text-[11px] text-slate-500">
-                                Hình thức: {getPaymentMethodLabel(order.paymentMethod)}
+                                {getPaymentMethodLabel(order.paymentMethod)}
                               </span>
                             )}
-                            {order.paidByEmail && (
-                              <p
-                                title={`Thu tiền bởi: ${order.paidByEmail}`}
-                                className="text-[11px] text-slate-500 max-w-[160px] truncate"
-                              >
-                                {order.paidByEmail}
-                              </p>
-                            )}
                             {!order.isPaid &&
-                              order.status !== 'cancelled' &&
+                              countsTowardDebt &&
+                              remainingDebt > 0 &&
                               onOpenCashVoucher && (
                                 <button
                                   type="button"
@@ -1374,7 +1319,7 @@ export function OrdersPage({
                                       relatedCode: order.orderCode,
                                       counterpartyName:
                                         order.customerName || order.phone,
-                                      amount: getOrderRemainingDebt(order),
+                                      amount: remainingDebt,
                                       note: `Thu tiền đơn ${order.orderCode}`,
                                     })
                                   }
@@ -1387,29 +1332,63 @@ export function OrdersPage({
                         </td>
 
                         <td className="py-4 px-4 whitespace-nowrap text-right">
-                          <div className="inline-flex flex-col items-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                printOrderDocument(order, shopSettings, 'order')
-                              }
-                              title="In phiếu đặt hàng"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>In đặt</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                printOrderDocument(order, shopSettings, 'invoice')
-                              }
-                              title="In hóa đơn bán hàng"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>In HĐ</span>
-                            </button>
+                          <div className="flex flex-col items-end gap-2">
+                            {hasActors ? (
+                              <div className="space-y-0.5 text-[11px] text-slate-600 text-right max-w-[180px]">
+                                {order.confirmedByEmail && (
+                                  <p
+                                    title={`Xác nhận bởi: ${order.confirmedByEmail}`}
+                                    className="truncate"
+                                  >
+                                    <span className="text-slate-400">XN:</span>{' '}
+                                    {order.confirmedByEmail}
+                                  </p>
+                                )}
+                                {order.deliveredByEmail && (
+                                  <p
+                                    title={`Giao hàng bởi: ${order.deliveredByEmail}`}
+                                    className="truncate"
+                                  >
+                                    <span className="text-slate-400">Giao:</span>{' '}
+                                    {order.deliveredByEmail}
+                                  </p>
+                                )}
+                                {order.paidByEmail && (
+                                  <p
+                                    title={`Thu tiền bởi: ${order.paidByEmail}`}
+                                    className="truncate"
+                                  >
+                                    <span className="text-slate-400">Thu:</span>{' '}
+                                    {order.paidByEmail}
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">
+                                Chưa có người thao tác
+                              </span>
+                            )}
+
+                            {(() => {
+                              const printMode = resolveOrderDocumentMode(order.isDelivered);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    printOrderDocument(order, shopSettings, printMode)
+                                  }
+                                  title={
+                                    printMode === 'invoice'
+                                      ? 'Đã giao hàng: In hóa đơn bán hàng'
+                                      : 'Chưa giao hàng: In đơn đặt hàng'
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                                >
+                                  <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  <span>In đơn hàng</span>
+                                </button>
+                              );
+                            })()}
                           </div>
                         </td>
                       </tr>
@@ -1430,7 +1409,6 @@ export function OrdersPage({
             />
           )}
         </>
-      )}
     </div>
   );
 }

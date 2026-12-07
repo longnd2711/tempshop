@@ -14,6 +14,7 @@ import type {
   ProductStockFilter,
   PurchaseOrderItem,
   PurchaseOrderRecord,
+  PurchaseOrderStatus,
   PurchasePackOption,
   RevenueChartBucket,
   RevenueChartSummary,
@@ -32,7 +33,7 @@ export function canAccessAdminTab(
   if (!role) return false;
   if (role === 'admin') return true;
   if (role === 'manager') return tab !== 'users' && tab !== 'bulk' && tab !== 'settings';
-  return tab === 'orders' || tab === 'customers' || tab === 'cashbook';
+  return tab === 'pos' || tab === 'orders' || tab === 'customers' || tab === 'cashbook';
 }
 
 export function getAllowedAdminTabs(
@@ -41,6 +42,7 @@ export function getAllowedAdminTabs(
   if (role === 'admin') {
     return [
       'overview',
+      'pos',
       'orders',
       'wholesale',
       'customers',
@@ -55,6 +57,7 @@ export function getAllowedAdminTabs(
   if (role === 'manager') {
     return [
       'overview',
+      'pos',
       'orders',
       'wholesale',
       'customers',
@@ -63,7 +66,7 @@ export function getAllowedAdminTabs(
       'cashbook',
     ];
   }
-  if (role === 'staff') return ['orders', 'customers', 'cashbook'];
+  if (role === 'staff') return ['pos', 'orders', 'customers', 'cashbook'];
   return [];
 }
 
@@ -75,7 +78,8 @@ export interface AdminTabMeta {
 
 export const ADMIN_TAB_ITEMS: AdminTabMeta[] = [
   { id: 'overview', label: 'Tổng quan', hash: '#/admin/overview' },
-  { id: 'orders', label: 'Quản lý đơn hàng', hash: '#/admin/orders' },
+  { id: 'pos', label: 'Bán hàng nhiều tab', hash: '#/admin/pos' },
+  { id: 'orders', label: 'Danh sách đơn & doanh thu', hash: '#/admin/orders' },
   { id: 'wholesale', label: 'Xuất bán buôn', hash: '#/admin/wholesale' },
   { id: 'customers', label: 'Khách hàng', hash: '#/admin/customers' },
   { id: 'products', label: 'Quản lý hàng hóa', hash: '#/admin/products' },
@@ -109,7 +113,7 @@ export function getAdminNavGroups(
     {
       id: 'sales',
       label: 'Bán hàng & Đơn',
-      tabIds: ['orders', 'wholesale'],
+      tabIds: ['pos', 'orders', 'wholesale'],
     },
     {
       id: 'inventory',
@@ -184,6 +188,12 @@ export function parseAdminRouteFromHash(hash: string): {
   const normalized = hash.trim().toLowerCase();
   if (normalized.startsWith('#/admin/overview')) {
     return { page: 'admin', tab: 'overview' };
+  }
+  if (normalized.startsWith('#/admin/pos')) {
+    return { page: 'admin', tab: 'pos' };
+  }
+  if (normalized.startsWith('#/admin/orders')) {
+    return { page: 'admin', tab: 'orders' };
   }
   if (normalized.startsWith('#/admin/wholesale')) {
     return { page: 'admin', tab: 'wholesale' };
@@ -1547,18 +1557,77 @@ export function getOrderPaidAmount(order: Pick<OrderRecord, 'total' | 'paidAmoun
   return order.isPaid ? total : 0;
 }
 
+export function doesOrderCountTowardDebt(
+  order: Pick<
+    OrderRecord,
+    'status' | 'isConfirmed' | 'isDelivered' | 'isPaid' | 'paidAmount'
+  >,
+): boolean {
+  if (order.status === 'cancelled') return false;
+  if (order.isConfirmed || order.isDelivered || order.isPaid) return true;
+  if ((Number(order.paidAmount) || 0) > 0) return true;
+  if (order.status && order.status !== 'pending') return true;
+  return false;
+}
+
 export function getOrderRemainingDebt(
-  order: Pick<OrderRecord, 'total' | 'paidAmount' | 'isPaid' | 'status'>,
+  order: Pick<
+    OrderRecord,
+    'total' | 'paidAmount' | 'isPaid' | 'status' | 'isConfirmed' | 'isDelivered'
+  >,
 ): number {
-  if (order.status === 'cancelled') return 0;
+  if (!doesOrderCountTowardDebt(order)) return 0;
   const total = Math.max(0, Math.round(Number(order.total) || 0));
   if (order.isPaid) return 0;
   return Math.max(0, total - getOrderPaidAmount(order));
 }
 
+export function derivePurchaseOrderStatus(params: {
+  isConfirmed?: boolean;
+  isDelivered?: boolean;
+  isPaid?: boolean;
+  currentStatus?: PurchaseOrderStatus;
+}): PurchaseOrderStatus {
+  if (params.currentStatus === 'cancelled') return 'cancelled';
+  const confirmed = Boolean(params.isConfirmed);
+  const delivered = Boolean(params.isDelivered);
+  const paid = Boolean(params.isPaid);
+  if (confirmed && delivered && paid) return 'completed';
+  if (confirmed || delivered || paid) return 'confirmed';
+  return 'pending';
+}
+
+export function doesPurchaseOrderCountTowardDebt(
+  po: Pick<
+    PurchaseOrderRecord,
+    'status' | 'isConfirmed' | 'isDelivered' | 'isPaid' | 'paidAmount'
+  >,
+): boolean {
+  if (po.status === 'cancelled') return false;
+  const hasPaidAmount = (Number(po.paidAmount) || 0) > 0;
+  if (
+    po.isConfirmed === true ||
+    po.isDelivered === true ||
+    po.isPaid === true ||
+    hasPaidAmount
+  ) {
+    return true;
+  }
+  // Đã đặt hàng (pending, chưa xác nhận & chưa giao) hoặc cả isConfirmed & isDelivered = false => chưa tính công nợ NCC
+  if (
+    po.status === 'pending' ||
+    (po.isConfirmed === false && po.isDelivered === false)
+  ) {
+    return false;
+  }
+  // Tương thích ngược với dữ liệu cũ chỉ truyền totalAmount/paidAmount/isPaid
+  return true;
+}
+
 export function getPurchaseOrderPaidAmount(
-  po: Pick<PurchaseOrderRecord, 'totalAmount' | 'paidAmount' | 'isPaid'>,
+  po: Pick<PurchaseOrderRecord, 'totalAmount' | 'paidAmount' | 'isPaid' | 'status'>,
 ): number {
+  if (po.status === 'cancelled') return 0;
   const total = Math.max(0, Math.round(Number(po.totalAmount) || 0));
   if (po.paidAmount !== undefined && po.paidAmount !== null && Number.isFinite(Number(po.paidAmount))) {
     const rawPaid = Math.max(0, Math.round(Number(po.paidAmount) || 0));
@@ -1567,12 +1636,17 @@ export function getPurchaseOrderPaidAmount(
     }
     return Math.min(total, rawPaid);
   }
+  if (po.status === 'pending' && po.isPaid !== true) return 0;
   return po.isPaid === false ? 0 : total;
 }
 
 export function getPurchaseOrderRemainingDebt(
-  po: Pick<PurchaseOrderRecord, 'totalAmount' | 'paidAmount' | 'isPaid'>,
+  po: Pick<
+    PurchaseOrderRecord,
+    'totalAmount' | 'paidAmount' | 'isPaid' | 'status' | 'isConfirmed' | 'isDelivered'
+  >,
 ): number {
+  if (!doesPurchaseOrderCountTowardDebt(po)) return 0;
   const total = Math.max(0, Math.round(Number(po.totalAmount) || 0));
   if (po.isPaid === true) return 0;
   return Math.max(0, total - getPurchaseOrderPaidAmount(po));
@@ -1607,7 +1681,7 @@ export function calculateCustomerDebtMap(
   }
 
   for (const order of orders) {
-    if (!order.customerId || order.status === 'cancelled') continue;
+    if (!order.customerId || !doesOrderCountTowardDebt(order)) continue;
     const entry = ensureEntry(order.customerId);
     const total = Math.max(0, Math.round(Number(order.total) || 0));
     const paid = getOrderPaidAmount(order);
@@ -1647,7 +1721,7 @@ export function calculateSupplierDebtMap(
   }
 
   for (const po of purchaseOrders) {
-    if (!po.supplierId) continue;
+    if (!po.supplierId || !doesPurchaseOrderCountTowardDebt(po)) continue;
     const entry = ensureEntry(po.supplierId);
     const total = Math.max(0, Math.round(Number(po.totalAmount) || 0));
     const paid = getPurchaseOrderPaidAmount(po);
@@ -1697,7 +1771,9 @@ export function calculateCashbookSummary(
   let poExtraFeeTotal = 0;
   for (const po of purchaseOrders) {
     totalPayable += getPurchaseOrderRemainingDebt(po);
-    poExtraFeeTotal += Math.max(0, Math.round(Number(po.extraFeeTotal) || 0));
+    if (po.status !== 'cancelled') {
+      poExtraFeeTotal += Math.max(0, Math.round(Number(po.extraFeeTotal) || 0));
+    }
   }
 
   return {
@@ -1893,6 +1969,7 @@ export function calculatePurchaseBulkStockDelta(
   >();
 
   for (const po of selectedPurchaseOrders) {
+    if (po.status === 'cancelled' || po.stockAdded === false) continue;
     const docKey = po.id || po.poCode;
     for (const item of po.items) {
       const matched = resolveMatchedProductForBulk(

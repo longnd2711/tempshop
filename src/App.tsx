@@ -139,8 +139,6 @@ export default function App() {
 
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [loginNonce, setLoginNonce] = useState(0);
-  const [posOpenNonce, setPosOpenNonce] = useState(0);
 
   const [orders, setOrders] = useState<OrderRecord[]>(loadStoredOrders);
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
@@ -775,6 +773,8 @@ export default function App() {
       setOrdersNotice(
         `Đã cập nhật trên máy nhưng chưa lưu lên Supabase (${res.errorMessage}).`,
       );
+    } else if (adminUser) {
+      void syncCustomers();
     }
   };
 
@@ -816,6 +816,7 @@ export default function App() {
       );
     } else if (adminUser) {
       void syncCashVouchers();
+      void syncCustomers();
     }
   };
 
@@ -856,6 +857,7 @@ export default function App() {
       );
     } else if (adminUser) {
       void syncCatalog(false);
+      void syncCustomers();
       if (canManageInventory(adminUser.role)) {
         void syncAdminInventory();
       }
@@ -1101,11 +1103,10 @@ export default function App() {
     const landingTab: AdminTab =
       res.user.role === 'admin' || res.user.role === 'manager'
         ? 'overview'
-        : 'orders';
+        : 'pos';
     setAdminTab(landingTab);
-    setLoginNonce((n) => n + 1);
     const targetHash =
-      landingTab === 'overview' ? '#/admin/overview' : '#/admin';
+      landingTab === 'overview' ? '#/admin/overview' : '#/admin/pos';
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }
@@ -1141,7 +1142,7 @@ export default function App() {
 
   const handleOpenAdminPortal = (tab: AdminTab = 'orders') => {
     setActiveProduct(null);
-    const targetHash = tab === 'orders' ? '#/admin' : `#/admin/${tab}`;
+    const targetHash = `#/admin/${tab}`;
     window.location.hash = targetHash;
     setCurrentPage('admin');
     setAdminTab(tab);
@@ -1153,10 +1154,9 @@ export default function App() {
 
   const handleOpenPos = () => {
     setActiveProduct(null);
-    window.location.hash = '#/admin';
+    window.location.hash = '#/admin/pos';
     setCurrentPage('admin');
-    setAdminTab('orders');
-    setPosOpenNonce((n) => n + 1);
+    setAdminTab('pos');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     if (adminUser) {
       void syncAuthorizedDataForUser(adminUser);
@@ -1164,7 +1164,7 @@ export default function App() {
   };
 
   const handleSelectAdminTab = (tab: AdminTab) => {
-    const targetHash = tab === 'orders' ? '#/admin' : `#/admin/${tab}`;
+    const targetHash = `#/admin/${tab}`;
     window.location.hash = targetHash;
     setAdminTab(tab);
   };
@@ -1318,8 +1318,6 @@ export default function App() {
             }
             isLoadingOrders={isLoadingOrders}
             ordersNotice={ordersNotice}
-            loginNonce={loginNonce}
-            posOpenNonce={posOpenNonce}
             onRefreshOrders={() => void syncOrders()}
             onToggleOrderConfirm={(o) => void handleToggleConfirm(o)}
             onToggleOrderDelivered={(o) => void handleToggleDelivered(o)}
