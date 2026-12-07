@@ -3,6 +3,8 @@ import {
   Briefcase,
   Check,
   Info,
+  KeyRound,
+  Lock,
   Pencil,
   RefreshCw,
   Search,
@@ -11,7 +13,7 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { updateAdminUserProfile } from '../lib/supabaseAdmin';
+import { updateAdminUserPassword, updateAdminUserProfile } from '../lib/supabaseAdmin';
 import type { AdminUser, UserProfileRecord, UserRole } from '../types/shop';
 import { canManageUsers } from '../utils/adminLogic';
 import {
@@ -49,6 +51,52 @@ export function UsersAdminPanel({
   const [formError, setFormError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [passwordNotice, setPasswordNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+
+  const handlePasswordChange = async (e: FormEvent) => {
+    e.preventDefault();
+    if (newPasswordInput.length < 6) {
+      setPasswordNotice({
+        type: 'error',
+        text: 'Mật khẩu mới cần có ít nhất 6 ký tự.',
+      });
+      return;
+    }
+    if (newPasswordInput !== confirmPasswordInput) {
+      setPasswordNotice({
+        type: 'error',
+        text: 'Mật khẩu xác nhận không khớp.',
+      });
+      return;
+    }
+
+    setIsChangingPassword(true);
+    setPasswordNotice(null);
+    try {
+      const res = await updateAdminUserPassword(newPasswordInput);
+      if (!res.success) {
+        setPasswordNotice({
+          type: 'error',
+          text: res.errorMessage ?? 'Không thể đổi mật khẩu.',
+        });
+        return;
+      }
+      setPasswordNotice({
+        type: 'success',
+        text: `Đã cập nhật mật khẩu mới thành công cho tài khoản ${currentUser.email}.`,
+      });
+      setNewPasswordInput('');
+      setConfirmPasswordInput('');
+    } finally {
+      setIsChangingPassword(false);
+    }
+  };
 
   const filteredUsers = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
@@ -197,6 +245,90 @@ export function UsersAdminPanel({
           <strong>Supabase Dashboard → Authentication → Users</strong> (hồ sơ mặc định là{' '}
           <strong>staff</strong>), sau đó bấm <strong>Làm mới danh sách</strong> tại đây để cập nhật số điện thoại, ghi chú và nâng quyền nếu cần.
         </p>
+      </div>
+
+      {/* Password Change Card */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 shadow-xs">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-700 shrink-0">
+            <Lock className="w-4 h-4" aria-hidden="true" />
+          </div>
+          <div>
+            <h3 className="font-display text-base font-bold text-slate-900">
+              Đổi mật khẩu tài khoản đăng nhập
+            </h3>
+            <p className="text-xs text-slate-500">
+              Cập nhật mật khẩu mới qua hệ thống xác thực Supabase Auth cho tài khoản hiện tại ({currentUser.email}).
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handlePasswordChange} className="space-y-3.5 max-w-xl">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label
+                htmlFor="new-password-input"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Mật khẩu mới (ít nhất 6 ký tự)
+              </label>
+              <input
+                id="new-password-input"
+                type="password"
+                required
+                minLength={6}
+                value={newPasswordInput}
+                onChange={(e) => setNewPasswordInput(e.target.value)}
+                placeholder="Nhập mật khẩu mới..."
+                className="w-full min-h-[40px] px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="confirm-password-input"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Xác nhận mật khẩu mới
+              </label>
+              <input
+                id="confirm-password-input"
+                type="password"
+                required
+                minLength={6}
+                value={confirmPasswordInput}
+                onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                placeholder="Nhập lại mật khẩu..."
+                className="w-full min-h-[40px] px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
+              />
+            </div>
+          </div>
+
+          {passwordNotice && (
+            <div
+              role={passwordNotice.type === 'error' ? 'alert' : 'status'}
+              className={`px-3.5 py-2.5 text-xs font-semibold rounded-lg border ${
+                passwordNotice.type === 'error'
+                  ? 'bg-rose-50 text-rose-800 border-rose-200'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              }`}
+            >
+              {passwordNotice.text}
+            </div>
+          )}
+
+          <div>
+            <button
+              type="submit"
+              disabled={isChangingPassword}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                {isChangingPassword ? 'Đang cập nhật mật khẩu...' : 'Cập nhật mật khẩu'}
+              </span>
+            </button>
+          </div>
+        </form>
       </div>
 
       {(notice || feedback) && (

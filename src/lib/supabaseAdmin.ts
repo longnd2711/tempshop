@@ -231,6 +231,29 @@ export async function signOutAdminUser(): Promise<void> {
   }
 }
 
+export async function updateAdminUserPassword(
+  newPassword: string,
+): Promise<{ success: boolean; errorMessage?: string }> {
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { success: false, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      return { success: false, errorMessage: error.message };
+    }
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      errorMessage:
+        err instanceof Error ? err.message : 'Không thể đổi mật khẩu.',
+    };
+  }
+}
+
 export function mapSupabaseCustomerRow(row: Record<string, unknown>): CustomerRecord {
   const lastOrderIso =
     typeof row.last_order_at === 'string'

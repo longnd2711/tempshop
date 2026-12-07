@@ -171,6 +171,7 @@ export type AdminTab =
   | 'customers'
   | 'products'
   | 'purchases'
+  | 'suppliers'
   | 'cashbook'
   | 'users'
   | 'bulk'

@@ -1,7 +1,20 @@
 import { useState } from 'react';
-import { LogOut, Menu, PlusSquare, ShoppingBag, Store, X } from 'lucide-react';
-import type { AdminTab, AdminUser, CategoryId, ShopSettings } from '../types/shop';
-import { getQuickAdminNavItems } from '../utils/adminLogic';
+import {
+  ChevronDown,
+  LogOut,
+  Menu,
+  PlusSquare,
+  ShoppingBag,
+  Store,
+  X,
+} from 'lucide-react';
+import type {
+  AdminTab,
+  AdminUser,
+  CategoryId,
+  ShopSettings,
+} from '../types/shop';
+import { getAdminNavGroups, getQuickAdminNavItems } from '../utils/adminLogic';
 import { formatVnd } from '../utils/shopLogic';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 
@@ -47,7 +60,10 @@ export function Header({
   onSignOut,
 }: HeaderProps) {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [openAdminGroup, setOpenAdminGroup] = useState<string | null>(null);
 
+  const adminNavGroups =
+    isAuthenticated && adminUser ? getAdminNavGroups(adminUser.role) : [];
   const quickAdminItems =
     isAuthenticated && adminUser ? getQuickAdminNavItems(adminUser.role) : [];
 
@@ -58,6 +74,7 @@ export function Header({
 
   const handleAdminNavClick = (tab: AdminTab) => {
     setIsMobileMenuOpen(false);
+    setOpenAdminGroup(null);
     if (onSelectAdminTab) {
       onSelectAdminTab(tab);
     } else {
@@ -82,29 +99,74 @@ export function Header({
 
         {isAuthenticated && adminUser ? (
           <nav
-            aria-label="Chức năng quản lý nhanh"
-            className="hidden md:flex items-center gap-4 lg:gap-5 text-xs lg:text-sm font-medium text-slate-600 overflow-x-auto no-scrollbar min-w-0 flex-1"
+            aria-label="Nhóm chức năng quản lý"
+            className="hidden md:flex items-center gap-2 lg:gap-3 text-xs lg:text-sm font-medium text-slate-700"
           >
-            {quickAdminItems.map((item) => {
-              const isActive =
-                currentPage === 'admin' && activeAdminTab === item.id;
+            {adminNavGroups.map((group) => {
+              const isGroupActive = group.items.some(
+                (item) => currentPage === 'admin' && activeAdminTab === item.id,
+              );
+              const isOpen = openAdminGroup === group.id;
               return (
-                <a
-                  key={item.id}
-                  href={item.hash}
-                  aria-current={isActive ? 'page' : undefined}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    handleAdminNavClick(item.id);
-                  }}
-                  className={`transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-700 rounded-sm underline-offset-4 ${
-                    isActive
-                      ? 'text-blue-700 font-semibold underline'
-                      : 'hover:text-slate-900 hover:underline'
-                  }`}
+                <div
+                  key={group.id}
+                  className="relative"
+                  onMouseEnter={() => setOpenAdminGroup(group.id)}
+                  onMouseLeave={() => setOpenAdminGroup(null)}
                 >
-                  {item.label}
-                </a>
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() =>
+                      setOpenAdminGroup(isOpen ? null : group.id)
+                    }
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg transition-colors cursor-pointer select-none ${
+                      isGroupActive
+                        ? 'text-blue-700 bg-blue-50/80 font-semibold'
+                        : 'text-slate-700 hover:text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>{group.label}</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                        isOpen ? 'rotate-180' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {isOpen && (
+                    <div className="absolute left-0 mt-1 w-52 bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-50 space-y-0.5">
+                      {group.items.map((item) => {
+                        const isActive =
+                          currentPage === 'admin' && activeAdminTab === item.id;
+                        return (
+                          <a
+                            key={item.id}
+                            href={item.hash}
+                            aria-current={isActive ? 'page' : undefined}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              handleAdminNavClick(item.id);
+                            }}
+                            className={`flex items-center justify-between px-3.5 py-2 text-xs sm:text-sm transition-colors ${
+                              isActive
+                                ? 'bg-blue-50 text-blue-700 font-semibold'
+                                : 'text-slate-700 hover:bg-slate-50 hover:text-slate-900 font-medium'
+                            }`}
+                          >
+                            <span>{item.label}</span>
+                            {isActive && (
+                              <span className="text-[11px] text-blue-700">
+                                Đang mở
+                              </span>
+                            )}
+                          </a>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </nav>
@@ -238,38 +300,49 @@ export function Header({
                 </button>
               )}
 
-              <ul className="divide-y divide-slate-100">
-                {quickAdminItems.map((item) => {
-                  const isActive =
-                    currentPage === 'admin' && activeAdminTab === item.id;
-                  return (
-                    <li key={item.id}>
-                      <a
-                        href={item.hash}
-                        aria-current={isActive ? 'page' : undefined}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          handleAdminNavClick(item.id);
-                        }}
-                        className={`flex items-center justify-between min-h-[44px] py-2 px-1 text-sm rounded-md transition-colors ${
-                          isActive
-                            ? 'font-bold text-blue-700'
-                            : 'font-medium text-slate-800 hover:text-blue-700 active:bg-slate-50'
-                        }`}
-                      >
-                        <span>{item.label}</span>
-                        <span
-                          className={`text-xs ${
-                            isActive ? 'text-blue-700 font-semibold' : 'text-slate-400'
-                          }`}
-                        >
-                          {isActive ? 'Đang mở' : 'Mở'}
-                        </span>
-                      </a>
-                    </li>
-                  );
-                })}
-              </ul>
+              <div className="space-y-4">
+                {adminNavGroups.map((group) => (
+                  <div key={group.id} className="space-y-1">
+                    <p className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
+                      {group.label}
+                    </p>
+                    <ul className="divide-y divide-slate-100 bg-slate-50/60 rounded-xl p-1.5 border border-slate-200">
+                      {group.items.map((item) => {
+                        const isActive =
+                          currentPage === 'admin' && activeAdminTab === item.id;
+                        return (
+                          <li key={item.id}>
+                            <a
+                              href={item.hash}
+                              aria-current={isActive ? 'page' : undefined}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                handleAdminNavClick(item.id);
+                              }}
+                              className={`flex items-center justify-between min-h-[42px] py-2 px-2.5 text-sm rounded-lg transition-colors ${
+                                isActive
+                                  ? 'font-bold text-blue-700 bg-white shadow-xs'
+                                  : 'font-medium text-slate-800 hover:text-blue-700 hover:bg-white/60'
+                              }`}
+                            >
+                              <span>{item.label}</span>
+                              <span
+                                className={`text-xs ${
+                                  isActive
+                                    ? 'text-blue-700 font-semibold'
+                                    : 'text-slate-400'
+                                }`}
+                              >
+                                {isActive ? 'Đang mở' : 'Mở'}
+                              </span>
+                            </a>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </div>
 
               <div className="pt-2.5 border-t border-slate-200 grid grid-cols-2 gap-2">
                 <button

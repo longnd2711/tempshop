@@ -80,6 +80,7 @@ export const ADMIN_TAB_ITEMS: AdminTabMeta[] = [
   { id: 'customers', label: 'Khách hàng', hash: '#/admin/customers' },
   { id: 'products', label: 'Quản lý hàng hóa', hash: '#/admin/products' },
   { id: 'purchases', label: 'Nhập hàng', hash: '#/admin/purchases' },
+  { id: 'suppliers', label: 'Nhà cung cấp', hash: '#/admin/suppliers' },
   { id: 'cashbook', label: 'Thu Chi & Công nợ', hash: '#/admin/cashbook' },
   { id: 'users', label: 'Người dùng', hash: '#/admin/users' },
   { id: 'bulk', label: 'Quản lý hàng loạt', hash: '#/admin/bulk' },
@@ -91,6 +92,51 @@ export function getQuickAdminNavItems(
 ): AdminTabMeta[] {
   const allowed = new Set(getAllowedAdminTabs(role));
   return ADMIN_TAB_ITEMS.filter((item) => allowed.has(item.id));
+}
+
+export interface AdminNavGroup {
+  id: string;
+  label: string;
+  items: AdminTabMeta[];
+}
+
+export function getAdminNavGroups(
+  role: UserRole | null | undefined,
+): AdminNavGroup[] {
+  const allowedItems = getQuickAdminNavItems(role);
+
+  const allGroups: { id: string; label: string; tabIds: AdminTab[] }[] = [
+    {
+      id: 'sales',
+      label: 'Bán hàng & Đơn',
+      tabIds: ['orders', 'wholesale'],
+    },
+    {
+      id: 'inventory',
+      label: 'Hàng hóa & Kho',
+      tabIds: ['products', 'purchases'],
+    },
+    {
+      id: 'management',
+      label: 'Quản lý',
+      tabIds: ['overview', 'customers', 'cashbook', 'suppliers'],
+    },
+    {
+      id: 'system',
+      label: 'Hệ thống & Cài đặt',
+      tabIds: ['users', 'bulk', 'settings'],
+    },
+  ];
+
+  return allGroups
+    .map((group) => ({
+      id: group.id,
+      label: group.label,
+      items: group.tabIds
+        .map((tabId) => allowedItems.find((item) => item.id === tabId))
+        .filter((item): item is AdminTabMeta => item !== undefined),
+    }))
+    .filter((group) => group.items.length > 0);
 }
 
 export function canManageUsers(role: UserRole | null | undefined): boolean {

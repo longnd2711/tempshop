@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   BarChart3,
   Briefcase,
+  Building2,
   ClipboardList,
   Layers,
   Lock,
@@ -181,6 +182,7 @@ const TAB_CONFIG: Array<{
   { id: 'customers', label: 'Khách hàng', icon: Users },
   { id: 'products', label: 'Quản lý hàng hóa', icon: Package },
   { id: 'purchases', label: 'Nhập hàng', icon: PackagePlus },
+  { id: 'suppliers', label: 'Nhà cung cấp', icon: Building2 },
   { id: 'cashbook', label: 'Thu Chi & Công nợ', icon: Wallet },
   { id: 'users', label: 'Người dùng', icon: UserCog },
   { id: 'bulk', label: 'Quản lý hàng loạt', icon: Layers },
@@ -675,6 +677,26 @@ export function AdminPortal({
             notice={purchasesNotice}
             pendingNavigation={pendingPurchaseNav}
             onConsumePendingNavigation={() => setPendingPurchaseNav(null)}
+            onRefresh={onRefreshPurchases}
+            onRefreshProducts={onRefreshAdminProducts}
+            onRefreshSuppliers={onRefreshSuppliers}
+            onRefreshCashbook={onRefreshCashbook}
+            onOpenCashVoucher={handleOpenCashVoucher}
+          />
+        )}
+
+        {activeTab === 'suppliers' && canManageInventory(adminUser.role) && (
+          <PurchasesAdminPanel
+            purchaseOrders={purchaseOrders}
+            suppliers={suppliers}
+            products={adminProducts}
+            categories={adminCategories}
+            cashVouchers={cashVouchers}
+            userRole={adminUser.role}
+            isLoading={isLoadingPurchases}
+            notice={purchasesNotice}
+            pendingNavigation={{ subTab: 'suppliers', nonce: 1 }}
+            onConsumePendingNavigation={() => {}}
             onRefresh={onRefreshPurchases}
             onRefreshProducts={onRefreshAdminProducts}
             onRefreshSuppliers={onRefreshSuppliers}
