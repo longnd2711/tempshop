@@ -430,9 +430,9 @@ test('computeOverviewMetrics computes revenue split, snapshot COGS, expenses, ca
   assert.equal(confirmedMetrics.allTimeTotalFund, 75000);
   assert.equal(confirmedMetrics.periodNetCashflow, 75000);
 
-  // Receivable = o2 (200,000) + o3 (50,000) = 250,000
-  assert.equal(confirmedMetrics.totalReceivable, 250000);
-  assert.equal(confirmedMetrics.indebtedCustomerCount, 2);
+  // Receivable = o2 (200,000; pending o3 excluded) = 200,000
+  assert.equal(confirmedMetrics.totalReceivable, 200000);
+  assert.equal(confirmedMetrics.indebtedCustomerCount, 1);
   assert.equal(confirmedMetrics.topCustomerDebtors[0].customerId, 'c2');
   assert.equal(confirmedMetrics.topCustomerDebtors[0].debtAmount, 200000);
 

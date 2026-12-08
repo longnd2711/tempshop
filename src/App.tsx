@@ -32,7 +32,6 @@ import {
   bulkUpdateOrdersInSupabase,
   createOrderInSupabase,
   fetchOrdersFromSupabase,
-  hasSupabaseOrderConfig,
   loadStoredOrders,
   saveStoredOrders,
   updateOrderInSupabase,
@@ -140,12 +139,8 @@ export default function App() {
 
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [loginNonce, setLoginNonce] = useState(0);
-  const [posOpenNonce, setPosOpenNonce] = useState(0);
 
-  const [orders, setOrders] = useState<OrderRecord[]>(() =>
-    hasSupabaseOrderConfig() ? [] : loadStoredOrders(),
-  );
+  const [orders, setOrders] = useState<OrderRecord[]>(loadStoredOrders);
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
   const [ordersNotice, setOrdersNotice] = useState<string | undefined>(
     undefined,
@@ -400,9 +395,6 @@ export default function App() {
   const syncAuthorizedDataForUser = useCallback(
     async (user: AdminUser | null) => {
       if (!user) {
-        if (hasSupabaseOrderConfig()) {
-          setOrders([]);
-        }
         setCustomers([]);
         setAdminCategories([]);
         setAdminProducts([]);
@@ -640,41 +632,35 @@ export default function App() {
   const handleOrderConfirmed = async (
     order: OrderRecord,
   ): Promise<{ synced: boolean; order?: OrderRecord; errorMessage?: string }> => {
-    const supabaseConfigured = hasSupabaseOrderConfig();
-    const result = await createOrderInSupabase(order);
-
-    if (supabaseConfigured && !result.synced) {
-      return {
-        synced: false,
-        order,
-        errorMessage:
-          result.errorMessage ?? 'Không thể lưu đơn hàng lên Supabase.',
-      };
-    }
-
-    const persistedOrder = result.synced ? result.order : order;
-    setLastOrder(persistedOrder);
+    setLastOrder(order);
     setOrders((prev) => {
-      const next = [
-        persistedOrder,
-        ...prev.filter((o) => o.orderCode !== persistedOrder.orderCode),
-      ];
+      const next = [order, ...prev.filter((o) => o.orderCode !== order.orderCode)];
       saveStoredOrders(next);
       return next;
     });
 
-    if (result.synced && adminUser) {
-      void syncOrders();
-      void syncCustomers();
-      void syncCashVouchers();
-      void syncCatalog(false);
-      if (canManageInventory(adminUser.role)) {
-        void syncAdminInventory();
+    const result = await createOrderInSupabase(order);
+    if (result.synced) {
+      setOrders((prev) => {
+        const next = prev.map((o) =>
+          o.orderCode === order.orderCode ? result.order : o,
+        );
+        saveStoredOrders(next);
+        return next;
+      });
+      if (adminUser) {
+        void syncOrders();
+        void syncCustomers();
+        void syncCashVouchers();
+        void syncCatalog(false);
+        if (canManageInventory(adminUser.role)) {
+          void syncAdminInventory();
+        }
       }
     }
     return {
       synced: result.synced,
-      order: persistedOrder,
+      order: result.order,
       errorMessage: result.errorMessage,
     };
   };
@@ -682,49 +668,44 @@ export default function App() {
   const handleUpdateOrder = async (
     order: OrderRecord,
   ): Promise<{ synced: boolean; order?: OrderRecord; errorMessage?: string }> => {
-    const supabaseConfigured = hasSupabaseOrderConfig();
-    const result = await updateOrderInSupabase(order);
-
-    if (supabaseConfigured && !result.synced) {
-      return {
-        synced: false,
-        order,
-        errorMessage:
-          result.errorMessage ?? 'Không thể cập nhật đơn hàng trên Supabase.',
-      };
-    }
-
-    const updatedOrder = result.synced ? result.order : order;
     setOrders((prev) => {
       const exists = prev.some(
         (o) =>
-          (updatedOrder.id && o.id === updatedOrder.id) ||
-          o.orderCode === updatedOrder.orderCode,
+          (order.id && o.id === order.id) || o.orderCode === order.orderCode,
       );
       const next = exists
         ? prev.map((o) =>
-            (updatedOrder.id && o.id === updatedOrder.id) ||
-            o.orderCode === updatedOrder.orderCode
-              ? { ...o, ...updatedOrder }
+            (order.id && o.id === order.id) || o.orderCode === order.orderCode
+              ? { ...o, ...order }
               : o,
           )
-        : [updatedOrder, ...prev];
+        : [order, ...prev];
       saveStoredOrders(next);
       return next;
     });
 
-    if (result.synced && adminUser) {
-      void syncOrders();
-      void syncCustomers();
-      void syncCashVouchers();
-      void syncCatalog(false);
-      if (canManageInventory(adminUser.role)) {
-        void syncAdminInventory();
+    const result = await updateOrderInSupabase(order);
+    if (result.synced) {
+      setOrders((prev) => {
+        const next = prev.map((o) =>
+          o.orderCode === order.orderCode ? result.order : o,
+        );
+        saveStoredOrders(next);
+        return next;
+      });
+      if (adminUser) {
+        void syncOrders();
+        void syncCustomers();
+        void syncCashVouchers();
+        void syncCatalog(false);
+        if (canManageInventory(adminUser.role)) {
+          void syncAdminInventory();
+        }
       }
     }
     return {
       synced: result.synced,
-      order: updatedOrder,
+      order: result.order,
       errorMessage: result.errorMessage,
     };
   };
@@ -792,6 +773,8 @@ export default function App() {
       setOrdersNotice(
         `Đã cập nhật trên máy nhưng chưa lưu lên Supabase (${res.errorMessage}).`,
       );
+    } else if (adminUser) {
+      void syncCustomers();
     }
   };
 
@@ -833,6 +816,7 @@ export default function App() {
       );
     } else if (adminUser) {
       void syncCashVouchers();
+      void syncCustomers();
     }
   };
 
@@ -873,6 +857,7 @@ export default function App() {
       );
     } else if (adminUser) {
       void syncCatalog(false);
+      void syncCustomers();
       if (canManageInventory(adminUser.role)) {
         void syncAdminInventory();
       }
@@ -1118,11 +1103,10 @@ export default function App() {
     const landingTab: AdminTab =
       res.user.role === 'admin' || res.user.role === 'manager'
         ? 'overview'
-        : 'orders';
+        : 'pos';
     setAdminTab(landingTab);
-    setLoginNonce((n) => n + 1);
     const targetHash =
-      landingTab === 'overview' ? '#/admin/overview' : '#/admin';
+      landingTab === 'overview' ? '#/admin/overview' : '#/admin/pos';
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }
@@ -1133,9 +1117,6 @@ export default function App() {
   const handleAdminSignOut = async () => {
     await signOutAdminUser();
     setAdminUser(null);
-    if (hasSupabaseOrderConfig()) {
-      setOrders([]);
-    }
     setCustomers([]);
     setAdminCategories([]);
     setAdminProducts([]);
@@ -1161,7 +1142,7 @@ export default function App() {
 
   const handleOpenAdminPortal = (tab: AdminTab = 'orders') => {
     setActiveProduct(null);
-    const targetHash = tab === 'orders' ? '#/admin' : `#/admin/${tab}`;
+    const targetHash = `#/admin/${tab}`;
     window.location.hash = targetHash;
     setCurrentPage('admin');
     setAdminTab(tab);
@@ -1173,10 +1154,9 @@ export default function App() {
 
   const handleOpenPos = () => {
     setActiveProduct(null);
-    window.location.hash = '#/admin';
+    window.location.hash = '#/admin/pos';
     setCurrentPage('admin');
-    setAdminTab('orders');
-    setPosOpenNonce((n) => n + 1);
+    setAdminTab('pos');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     if (adminUser) {
       void syncAuthorizedDataForUser(adminUser);
@@ -1184,7 +1164,7 @@ export default function App() {
   };
 
   const handleSelectAdminTab = (tab: AdminTab) => {
-    const targetHash = tab === 'orders' ? '#/admin' : `#/admin/${tab}`;
+    const targetHash = `#/admin/${tab}`;
     window.location.hash = targetHash;
     setAdminTab(tab);
   };
@@ -1338,8 +1318,6 @@ export default function App() {
             }
             isLoadingOrders={isLoadingOrders}
             ordersNotice={ordersNotice}
-            loginNonce={loginNonce}
-            posOpenNonce={posOpenNonce}
             onRefreshOrders={() => void syncOrders()}
             onToggleOrderConfirm={(o) => void handleToggleConfirm(o)}
             onToggleOrderDelivered={(o) => void handleToggleDelivered(o)}
@@ -1485,7 +1463,7 @@ export default function App() {
         onSetQuantity={handleSetCartItemQuantity}
         onRemoveItem={handleRemoveItem}
         onClearCart={() => setCartItems([])}
-        onOrderConfirmed={handleOrderConfirmed}
+        onOrderConfirmed={(order) => void handleOrderConfirmed(order)}
       />
     </div>
   );

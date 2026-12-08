@@ -3,6 +3,7 @@ import { getSupabaseClient } from './supabaseClient';
 import { isValidUuid, removeOrdersFromStoredCache } from './supabaseOrders';
 import { mapSupabaseRowToCategory, mapSupabaseRowToProduct } from './supabaseProducts';
 import {
+  derivePurchaseOrderStatus,
   generateVoucherCode,
   getPurchaseOrderRemainingDebt,
   normalizeExtraFees,
@@ -30,6 +31,7 @@ import type {
   ProductTierPriceRecord,
   PurchaseOrderItem,
   PurchaseOrderRecord,
+  PurchaseOrderStatus,
   PurchasePackOption,
   StockMovementRecord,
   StockMovementType,
@@ -1360,14 +1362,50 @@ export function mapSupabasePurchaseOrderRow(
       ? Math.max(0, Math.round(Number(row.extra_fee_total) || 0))
       : sumExtraFees(extraFees);
   const totalAmount = Number(row.total_amount ?? 0);
+  const rawStatus =
+    typeof row.status === 'string' ? row.status.trim() : undefined;
+  const validStatuses: ReadonlySet<PurchaseOrderStatus> = new Set([
+    'pending',
+    'confirmed',
+    'completed',
+    'cancelled',
+  ]);
   const isPaid =
     typeof row.is_paid === 'boolean' ? row.is_paid : true;
+  const isConfirmed =
+    typeof row.is_confirmed === 'boolean'
+      ? row.is_confirmed
+      : rawStatus
+        ? rawStatus !== 'pending'
+        : true;
+  const isDelivered =
+    typeof row.is_delivered === 'boolean'
+      ? row.is_delivered
+      : rawStatus
+        ? rawStatus !== 'pending'
+        : true;
+  const stockAdded =
+    typeof row.stock_added === 'boolean' ? row.stock_added : isDelivered;
+  const status: PurchaseOrderStatus =
+    rawStatus && validStatuses.has(rawStatus as PurchaseOrderStatus)
+      ? (rawStatus as PurchaseOrderStatus)
+      : derivePurchaseOrderStatus({
+          isConfirmed,
+          isDelivered,
+          isPaid,
+        });
+  const paymentMethod =
+    typeof row.payment_method === 'string' && row.payment_method.trim()
+      ? row.payment_method.trim()
+      : 'cash';
   const paidAmount =
     row.paid_amount !== undefined && row.paid_amount !== null
       ? Math.max(0, Math.round(Number(row.paid_amount) || 0))
-      : isPaid
-        ? totalAmount
-        : 0;
+      : status === 'cancelled'
+        ? 0
+        : isPaid
+          ? totalAmount
+          : 0;
 
   return {
     id: poId || undefined,
@@ -1382,6 +1420,11 @@ export function mapSupabasePurchaseOrderRow(
     extraFeeTotal,
     paidAmount,
     isPaid,
+    status,
+    isConfirmed,
+    isDelivered,
+    stockAdded,
+    paymentMethod,
     totalAmount,
     itemCount: Number(row.item_count ?? items.length),
     createdByEmail: String(row.created_by_email ?? ''),
@@ -1676,6 +1719,9 @@ export interface CreatePurchaseOrderInput {
   paidAmount?: number | null;
   autoCreateVoucher?: boolean;
   paymentMethod?: CashVoucherPaymentMethod;
+  status?: PurchaseOrderStatus;
+  isConfirmed?: boolean;
+  isDelivered?: boolean;
 }
 
 export async function createPurchaseOrderInSupabase(
@@ -1740,6 +1786,17 @@ export async function createPurchaseOrderInSupabase(
     const normalizedPaymentMethod =
       input.paymentMethod === 'transfer' ? 'transfer' : 'cash';
     const autoCreateVoucher = input.autoCreateVoucher ?? true;
+    const resolvedIsConfirmed =
+      input.isConfirmed ?? (input.status !== 'pending');
+    const resolvedIsDelivered =
+      input.isDelivered ?? (input.status !== 'pending');
+    const resolvedStatus: PurchaseOrderStatus =
+      input.status ??
+      derivePurchaseOrderStatus({
+        isConfirmed: resolvedIsConfirmed,
+        isDelivered: resolvedIsDelivered,
+        isPaid: false,
+      });
 
     let usedAtomicVoucherRpc = true;
     let rpcRes = await supabase.rpc('create_purchase_order', {
@@ -1749,7 +1806,34 @@ export async function createPurchaseOrderInSupabase(
       p_paid_amount: hasPaidParam ? Math.max(0, Number(input.paidAmount)) : null,
       p_auto_create_voucher: autoCreateVoucher,
       p_payment_method: normalizedPaymentMethod,
+      p_status: resolvedStatus,
+      p_is_confirmed: resolvedIsConfirmed,
+      p_is_delivered: resolvedIsDelivered,
     });
+
+    // Tương thích ngược với DB 10 tham số (chưa chạy upgrade_schema_19.sql)
+    if (
+      rpcRes.error &&
+      /function|parameter|create_purchase_order|p_status|p_is_confirmed|p_is_delivered/i.test(
+        rpcRes.error.message,
+      )
+    ) {
+      if (resolvedStatus === 'pending' || !resolvedIsDelivered) {
+        return {
+          ok: false,
+          errorMessage:
+            'Cơ sở dữ liệu chưa có cột trạng thái đơn nhập hàng (Đã đặt hàng / Chưa giao). Vui lòng chạy db_creat/upgrade_schema_19.sql trong Supabase SQL Editor.',
+        };
+      }
+      rpcRes = await supabase.rpc('create_purchase_order', {
+        ...basePayload,
+        p_supplier_id: input.supplierId || null,
+        p_extra_fees: normalizedFees,
+        p_paid_amount: hasPaidParam ? Math.max(0, Number(input.paidAmount)) : null,
+        p_auto_create_voucher: autoCreateVoucher,
+        p_payment_method: normalizedPaymentMethod,
+      });
+    }
 
     // Tương thích ngược với DB 8 tham số (chưa chạy upgrade_schema_16.sql)
     if (
@@ -1810,6 +1894,102 @@ export async function createPurchaseOrderInSupabase(
       ok: false,
       errorMessage:
         err instanceof Error ? err.message : 'Lỗi tạo đơn nhập hàng',
+    };
+  }
+}
+
+export interface UpdatePurchaseOrderStatusPatch {
+  isConfirmed?: boolean;
+  isDelivered?: boolean;
+  isPaid?: boolean;
+  paymentMethod?: CashVoucherPaymentMethod;
+  status?: PurchaseOrderStatus;
+}
+
+export async function updatePurchaseOrderStatusInSupabase(
+  po: PurchaseOrderRecord,
+  patch: UpdatePurchaseOrderStatusPatch,
+): Promise<{
+  ok: boolean;
+  purchaseOrder?: Partial<PurchaseOrderRecord>;
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { ok: false, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+  if (!po.id || !isValidUuid(po.id)) {
+    return {
+      ok: false,
+      errorMessage: 'Phiếu nhập hàng chưa đồng bộ UUID từ Supabase.',
+    };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const rpcRes = await supabase.rpc('update_purchase_order_status', {
+      p_po_id: po.id,
+      p_is_confirmed: patch.isConfirmed ?? null,
+      p_is_delivered: patch.isDelivered ?? null,
+      p_is_paid: patch.isPaid ?? null,
+      p_payment_method: patch.paymentMethod ?? null,
+      p_status: patch.status ?? null,
+    });
+
+    if (rpcRes.error) {
+      if (
+        /function|update_purchase_order_status|does not exist|schema cache/i.test(
+          rpcRes.error.message,
+        )
+      ) {
+        return {
+          ok: false,
+          errorMessage:
+            'Cơ sở dữ liệu chưa có hàm cập nhật trạng thái đơn nhập (update_purchase_order_status). Vui lòng chạy db_creat/upgrade_schema_19.sql trong Supabase SQL Editor.',
+        };
+      }
+      return { ok: false, errorMessage: rpcRes.error.message };
+    }
+
+    const data = (rpcRes.data ?? {}) as Record<string, unknown>;
+    return {
+      ok: true,
+      purchaseOrder: {
+        id: typeof data.id === 'string' ? data.id : po.id,
+        status: (typeof data.status === 'string'
+          ? data.status
+          : po.status) as PurchaseOrderStatus | undefined,
+        isConfirmed:
+          typeof data.is_confirmed === 'boolean'
+            ? data.is_confirmed
+            : po.isConfirmed,
+        isDelivered:
+          typeof data.is_delivered === 'boolean'
+            ? data.is_delivered
+            : po.isDelivered,
+        isPaid:
+          typeof data.is_paid === 'boolean' ? data.is_paid : po.isPaid,
+        paidAmount:
+          data.paid_amount !== undefined && data.paid_amount !== null
+            ? Number(data.paid_amount)
+            : po.paidAmount,
+        stockAdded:
+          typeof data.stock_added === 'boolean'
+            ? data.stock_added
+            : po.stockAdded,
+        paymentMethod:
+          typeof data.payment_method === 'string'
+            ? data.payment_method
+            : po.paymentMethod,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : 'Lỗi cập nhật trạng thái phiếu nhập hàng',
     };
   }
 }

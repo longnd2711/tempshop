@@ -120,12 +120,13 @@ test('getQuickAdminNavItems filters quick header admin links by role', () => {
   assert.deepEqual(getQuickAdminNavItems(null), []);
   assert.deepEqual(
     getQuickAdminNavItems('staff').map((item) => item.id),
-    ['orders', 'customers', 'cashbook'],
+    ['pos', 'orders', 'customers', 'cashbook'],
   );
   assert.deepEqual(
     getQuickAdminNavItems('manager').map((item) => item.id),
     [
       'overview',
+      'pos',
       'orders',
       'wholesale',
       'customers',
@@ -134,6 +135,6 @@ test('getQuickAdminNavItems filters quick header admin links by role', () => {
       'cashbook',
     ],
   );
-  assert.equal(getQuickAdminNavItems('admin').length, 10);
+  assert.equal(getQuickAdminNavItems('admin').length, 11);
   assert.equal(getQuickAdminNavItems('admin')[0].label, 'Tổng quan');
 });

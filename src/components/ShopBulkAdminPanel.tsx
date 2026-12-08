@@ -29,6 +29,7 @@ import {
   calculateOrderBulkStockDelta,
   calculatePurchaseBulkStockDelta,
   CUSTOMER_GROUP_OPTIONS,
+  doesPurchaseOrderCountTowardDebt,
   filterCustomersForBulk,
   filterOrdersForBulk,
   filterPurchaseOrdersForBulk,
@@ -1044,6 +1045,7 @@ export function ShopBulkAdminPanel({
                     const key = getPoKey(po);
                     const checked = selectedPoKeys.includes(key);
                     const isPaid = po.isPaid !== false;
+                    const countsDebt = doesPurchaseOrderCountTowardDebt(po);
                     return (
                       <tr
                         key={key}
@@ -1092,13 +1094,21 @@ export function ShopBulkAdminPanel({
                         </td>
                         <td className="py-2.5 px-3">
                           <span
-                            className={`inline-block px-2 py-0.5 text-[11px] font-semibold rounded ${
-                              isPaid
-                                ? 'bg-emerald-50 text-emerald-700'
-                                : 'bg-amber-50 text-amber-800'
+                            className={`text-[11px] font-semibold ${
+                              po.status === 'cancelled' || !countsDebt
+                                ? 'text-slate-500'
+                                : isPaid
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-800'
                             }`}
                           >
-                            {isPaid ? 'Đã chi đủ' : 'Còn nợ NCC'}
+                            {po.status === 'cancelled'
+                              ? 'Đã hủy'
+                              : !countsDebt
+                                ? 'Đã đặt (chưa tính nợ)'
+                                : isPaid
+                                  ? 'Đã chi đủ'
+                                  : 'Còn nợ NCC'}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
