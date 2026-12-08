@@ -135,7 +135,6 @@ export interface OrderRecord {
   paidByEmail?: string;
   syncedToSupabase?: boolean;
   orderType?: 'retail' | 'wholesale';
-  orderSource?: 'storefront' | 'pos' | 'wholesale';
   priceTierId?: string | null;
   priceTierName?: string;
 }
@@ -167,7 +166,6 @@ export type UserRole = 'staff' | 'manager' | 'admin';
 
 export type AdminTab =
   | 'overview'
-  | 'pos'
   | 'orders'
   | 'wholesale'
   | 'customers'
@@ -440,12 +438,6 @@ export interface PurchaseOrderItem {
   newProductVatPercent?: number | null;
 }
 
-export type PurchaseOrderStatus =
-  | 'pending'
-  | 'confirmed'
-  | 'completed'
-  | 'cancelled';
-
 export interface PurchaseOrderRecord {
   id?: string;
   poCode: string;
@@ -456,11 +448,6 @@ export interface PurchaseOrderRecord {
   extraFeeTotal?: number;
   paidAmount?: number;
   isPaid?: boolean;
-  status?: PurchaseOrderStatus;
-  isConfirmed?: boolean;
-  isDelivered?: boolean;
-  stockAdded?: boolean;
-  paymentMethod?: CashVoucherPaymentMethod | string;
   totalAmount: number;
   itemCount: number;
   createdByEmail: string;

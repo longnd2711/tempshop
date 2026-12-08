@@ -31,6 +31,7 @@ import {
   validateCheckoutForm,
 } from '../utils/shopLogic';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
+import { hasSupabaseOrderConfig } from '../lib/supabaseOrders';
 import { downloadOrderReceiptImage } from '../utils/orderReceiptImage';
 import { BankTransferQR } from './BankTransferQR';
 import { SafeImage } from './SafeImage';
@@ -47,7 +48,11 @@ interface CartDrawerProps {
   onSetQuantity: (productId: string, variant: string, quantity: number) => void;
   onRemoveItem: (productId: string, variant: string) => void;
   onClearCart: () => void;
-  onOrderConfirmed: (order: OrderRecord) => void;
+  onOrderConfirmed: (
+    order: OrderRecord,
+  ) =>
+    | Promise<{ synced: boolean; order?: OrderRecord; errorMessage?: string } | void>
+    | void;
 }
 
 function CartItemQuantityStepper({
@@ -187,10 +192,13 @@ export function CartDrawer({
     return generateOrderCode(now, getNextDailyOrderSequence(orders, now));
   });
   const [isDownloadingImage, setIsDownloadingImage] = useState(false);
+  const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [receiptImageNotice, setReceiptImageNotice] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const isSubmittingRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -225,6 +233,7 @@ export function CartDrawer({
       scrollContainerRef.current.scrollTop = 0;
     }
     setReceiptImageNotice(null);
+    setSubmitError(null);
   }, [confirmedOrder, isOpen]);
 
   const matchedCustomer = useMemo(() => {
@@ -247,6 +256,7 @@ export function CartDrawer({
     value: CheckoutFormData[K],
   ) => {
     setIsFormDirty(true);
+    setSubmitError(null);
     setForm((prev) => ({ ...prev, [key]: value }));
     if (key in errors) {
       setErrors((prev) => ({ ...prev, [key]: undefined }));
@@ -256,6 +266,7 @@ export function CartDrawer({
   const handleApplyMatchedCustomer = () => {
     if (!matchedCustomer) return;
     setIsFormDirty(true);
+    setSubmitError(null);
     setForm((prev) => ({
       ...prev,
       customerName: matchedCustomer.fullName || prev.customerName,
@@ -264,9 +275,11 @@ export function CartDrawer({
     setErrors((prev) => ({ ...prev, address: undefined }));
   };
 
-  const handleSubmitOrder = (event: React.FormEvent) => {
+  const handleSubmitOrder = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (items.length === 0) return;
+    if (isSubmittingRef.current || isSubmittingOrder || items.length === 0) {
+      return;
+    }
 
     const checkoutForm: CheckoutFormData = {
       ...form,
@@ -309,28 +322,59 @@ export function CartDrawer({
       confirmedAt: null,
       deliveredAt: null,
       paidAt: null,
-      orderSource: isAuthenticated ? 'pos' : 'storefront',
     };
 
-    if (!isAuthenticated) {
-      saveGuestCheckout({
-        customerName: order.customerName,
-        deliveryMethod: 'delivery',
-        phone: order.phone,
-        address: form.address.trim(),
-      });
-      setHasSavedGuestInfo(true);
-    }
+    isSubmittingRef.current = true;
+    setIsSubmittingOrder(true);
+    setSubmitError(null);
 
-    setConfirmedOrder(order);
-    onOrderConfirmed(order);
-    onClearCart();
-    setIsFormDirty(false);
-    setForm(buildInitialCheckoutForm(isAuthenticated));
-    setErrors({});
-    setDraftOrderCode(
-      generateOrderCode(now, getNextDailyOrderSequence(orders, now, [order.orderCode])),
-    );
+    try {
+      const result = await onOrderConfirmed(order);
+      if (
+        result &&
+        !result.synced &&
+        (hasSupabaseOrderConfig() || result.errorMessage)
+      ) {
+        setSubmitError(
+          result.errorMessage ||
+            'Không thể gửi đơn hàng lên hệ thống. Vui lòng kiểm tra kết nối và thử lại.',
+        );
+        return;
+      }
+
+      const finalOrder = result?.order ?? order;
+
+      if (!isAuthenticated) {
+        saveGuestCheckout({
+          customerName: finalOrder.customerName,
+          deliveryMethod: 'delivery',
+          phone: finalOrder.phone,
+          address: form.address.trim(),
+        });
+        setHasSavedGuestInfo(true);
+      }
+
+      setConfirmedOrder(finalOrder);
+      onClearCart();
+      setIsFormDirty(false);
+      setForm(buildInitialCheckoutForm(isAuthenticated));
+      setErrors({});
+      setDraftOrderCode(
+        generateOrderCode(
+          now,
+          getNextDailyOrderSequence(orders, now, [finalOrder.orderCode]),
+        ),
+      );
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể gửi đơn hàng lên hệ thống. Vui lòng thử lại.',
+      );
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmittingOrder(false);
+    }
   };
 
   const handleStartNewShopping = () => {
@@ -669,7 +713,7 @@ export function CartDrawer({
 
               <form
                 id="fast-checkout-form"
-                onSubmit={handleSubmitOrder}
+                onSubmit={(e) => void handleSubmitOrder(e)}
                 noValidate
                 className="space-y-4"
               >
@@ -846,9 +890,18 @@ export function CartDrawer({
               </p>
             )}
 
+            {submitError && (
+              <p
+                role="alert"
+                className="px-3 py-2 text-xs rounded-lg border bg-rose-50 text-rose-800 border-rose-200"
+              >
+                {submitError}
+              </p>
+            )}
+
             <button
               type="button"
-              disabled={isDownloadingImage}
+              disabled={isDownloadingImage || isSubmittingOrder}
               onClick={() => void handleDownloadOrderImage()}
               className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
             >
@@ -863,9 +916,12 @@ export function CartDrawer({
             <button
               type="submit"
               form="fast-checkout-form"
-              className="w-full py-3 px-4 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+              disabled={isSubmittingOrder}
+              className="w-full py-3 px-4 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:opacity-60"
             >
-              Xác nhận đặt hàng · {formatVnd(summary.total)}
+              {isSubmittingOrder
+                ? 'Đang gửi đơn hàng...'
+                : `Xác nhận đặt hàng · ${formatVnd(summary.total)}`}
             </button>
           </div>
         )}

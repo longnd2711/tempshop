@@ -10,8 +10,6 @@ import {
   LogOut,
   Package,
   PackagePlus,
-  PlusSquare,
-  RefreshCw,
   Settings,
   ShieldCheck,
   Truck,
@@ -52,7 +50,6 @@ import {
   canManageWholesale,
   resolveAllowedAdminTab,
 } from '../utils/adminLogic';
-import { loadPosTabsState } from '../utils/posLogic';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import { CashbookAdminPanel } from './CashbookAdminPanel';
 import { CustomersAdminPanel } from './CustomersAdminPanel';
@@ -62,7 +59,6 @@ import { ProductsAdminPanel } from './ProductsAdminPanel';
 import { PurchasesAdminPanel } from './PurchasesAdminPanel';
 import { ShopBulkAdminPanel } from './ShopBulkAdminPanel';
 import { ShopSettingsAdminPanel } from './ShopSettingsAdminPanel';
-import { StaffPosPanel } from './StaffPosPanel';
 import { UsersAdminPanel } from './UsersAdminPanel';
 import { WholesaleExportPanel } from './WholesaleExportPanel';
 
@@ -82,6 +78,8 @@ interface AdminPortalProps {
   posProducts: Product[];
   isLoadingOrders: boolean;
   ordersNotice?: string;
+  loginNonce?: number;
+  posOpenNonce?: number;
   onRefreshOrders: () => void;
   onToggleOrderConfirm: (order: OrderRecord) => void;
   onToggleOrderDelivered: (order: OrderRecord) => void;
@@ -179,8 +177,7 @@ const TAB_CONFIG: Array<{
   icon: typeof ClipboardList;
 }> = [
   { id: 'overview', label: 'Tổng quan', icon: BarChart3 },
-  { id: 'pos', label: 'Bán hàng nhiều tab', icon: PlusSquare },
-  { id: 'orders', label: 'Danh sách đơn & doanh thu', icon: ClipboardList },
+  { id: 'orders', label: 'Quản lý đơn hàng', icon: ClipboardList },
   { id: 'wholesale', label: 'Xuất bán buôn', icon: Truck },
   { id: 'customers', label: 'Khách hàng', icon: Users },
   { id: 'products', label: 'Quản lý hàng hóa', icon: Package },
@@ -204,6 +201,8 @@ export function AdminPortal({
   posProducts,
   isLoadingOrders,
   ordersNotice,
+  loginNonce = 0,
+  posOpenNonce = 0,
   onRefreshOrders,
   onToggleOrderConfirm,
   onToggleOrderDelivered,
@@ -262,21 +261,6 @@ export function AdminPortal({
     stockFilter: ProductStockFilter;
     nonce: number;
   } | null>(null);
-  const [posDraftTabCount, setPosDraftTabCount] = useState<number>(
-    () => loadPosTabsState().tabs.length,
-  );
-  const [pendingOrderToLoadForPos, setPendingOrderToLoadForPos] = useState<{
-    order: OrderRecord;
-    nonce: number;
-  } | null>(null);
-
-  const handleOpenOrderInPos = (order: OrderRecord) => {
-    setPendingOrderToLoadForPos((prev) => ({
-      order,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
-    onSelectTab('pos');
-  };
 
   const handleOpenCashVoucher = (draft: QuickVoucherDraft) => {
     setPendingVoucherDraft(draft);
@@ -564,9 +548,8 @@ export function AdminPortal({
             ) : (
               <>
                 Tài khoản nhân viên (<strong>staff</strong>) chỉ có quyền truy cập{' '}
-                <strong>Bán hàng nhiều tab</strong>,{' '}
-                <strong>Danh sách đơn &amp; doanh thu</strong>,{' '}
-                <strong>Khách hàng</strong> và <strong>Thu Chi &amp; Công nợ</strong>. Các mục{' '}
+                <strong>Quản lý đơn hàng</strong>, <strong>Khách hàng</strong> và{' '}
+                <strong>Thu Chi &amp; Công nợ</strong>. Các mục{' '}
                 <strong>Tổng quan</strong>,{' '}
                 <strong>Xuất bán buôn</strong>,{' '}
                 <strong>Quản lý hàng hóa</strong>, <strong>Nhập hàng</strong>,{' '}
@@ -601,85 +584,26 @@ export function AdminPortal({
           />
         )}
 
-        {activeTab === 'pos' && (
-          <div id="pos-management" className="md:space-y-4">
-            <div className="hidden md:flex md:items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-                  Bán hàng nhiều tab ({posDraftTabCount})
-                </h2>
-                <p className="mt-0.5 text-sm text-slate-600">
-                  Lên đơn nhanh nhiều tab song song, quét mã vạch và xử lý danh sách đơn hàng chưa hoàn tất ở ngay bên dưới.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onSelectTab('orders')}
-                  className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <ClipboardList className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>Danh sách đơn &amp; doanh thu</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onRefreshOrders}
-                  disabled={isLoadingOrders}
-                  className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-                >
-                  <RefreshCw
-                    className={`w-4 h-4 shrink-0 ${isLoadingOrders ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>{isLoadingOrders ? 'Đang tải...' : 'Làm mới đơn'}</span>
-                </button>
-              </div>
-            </div>
-
-            <StaffPosPanel
-              products={posProducts}
-              categories={adminCategories}
-              customers={customers}
-              orders={orders}
-              userRole={adminUser.role}
-              shopSettings={shopSettings}
-              pendingOrderToLoad={pendingOrderToLoadForPos}
-              onConsumePendingOrderToLoad={() => setPendingOrderToLoadForPos(null)}
-              onCreateOrder={onCreateOrder}
-              onUpdateOrder={onUpdateOrder}
-              onDeleteOrder={
-                onBulkDeleteOrders
-                  ? (targetOrder) => onBulkDeleteOrders([targetOrder])
-                  : undefined
-              }
-              onRefreshOrders={onRefreshOrders}
-              isRefreshingOrders={isLoadingOrders}
-              onRefreshCustomers={onRefreshCustomers}
-              onDraftTabCountChange={setPosDraftTabCount}
-              onViewCustomerOrderHistory={(order) =>
-                handleViewCustomerOrderHistory(order)
-              }
-            />
-          </div>
-        )}
-
         {activeTab === 'orders' && (
           <OrdersPage
             orders={orders}
             products={posProducts}
             categories={adminCategories}
+            customers={customers}
             userRole={adminUser.role}
             shopSettings={shopSettings}
             isLoading={isLoadingOrders}
             notice={ordersNotice}
+            loginNonce={loginNonce}
+            posOpenNonce={posOpenNonce}
             onRefresh={onRefreshOrders}
+            onRefreshCustomers={onRefreshCustomers}
             onBackToShop={onBackToShop}
-            onOpenPos={() => onSelectTab('pos')}
-            onOpenOrderInPos={handleOpenOrderInPos}
             onToggleConfirm={onToggleOrderConfirm}
             onToggleDelivered={onToggleOrderDelivered}
             onTogglePaid={onToggleOrderPaid}
             onCreateOrder={onCreateOrder}
+            onUpdateOrder={onUpdateOrder}
             onBulkUpdateOrders={onBulkUpdateOrders}
             onBulkDeleteOrders={onBulkDeleteOrders}
             onOpenCashVoucher={handleOpenCashVoucher}

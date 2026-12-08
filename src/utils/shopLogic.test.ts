@@ -174,7 +174,6 @@ import {
   isCashPaymentMethod,
   isOrderCompleted,
   isPosTabBlank,
-  isStorefrontSelfOrder,
   loadPosTabsState,
   mergeCustomerAddresses,
   normalizePaymentMethod,
@@ -182,7 +181,6 @@ import {
   openOrderInPosTabs,
   POS_TABS_STORAGE_KEY,
   rankCustomerMatchesForQuery,
-  resolveOrderDocumentMode,
   resolvePosQtyInputCommit,
   savePosTabsState,
   searchPosProducts,
@@ -718,10 +716,8 @@ test('multi-level categoryTree filters parent category to include child categori
 
 test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesale+overview without users, and staff orders+customers+cashbook only', () => {
   assert.equal(canAccessAdminTab(null, 'overview'), false);
-  assert.equal(canAccessAdminTab(null, 'pos'), false);
   assert.equal(canAccessAdminTab(null, 'orders'), false);
   assert.equal(canAccessAdminTab('staff', 'overview'), false);
-  assert.equal(canAccessAdminTab('staff', 'pos'), true);
   assert.equal(canAccessAdminTab('staff', 'orders'), true);
   assert.equal(canAccessAdminTab('staff', 'wholesale'), false);
   assert.equal(canAccessAdminTab('staff', 'customers'), true);
@@ -731,7 +727,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(canAccessAdminTab('staff', 'bulk'), false);
 
   assert.equal(canAccessAdminTab('manager', 'overview'), true);
-  assert.equal(canAccessAdminTab('manager', 'pos'), true);
   assert.equal(canAccessAdminTab('manager', 'orders'), true);
   assert.equal(canAccessAdminTab('manager', 'wholesale'), true);
   assert.equal(canAccessAdminTab('manager', 'customers'), true);
@@ -741,7 +736,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(canAccessAdminTab('manager', 'bulk'), false);
 
   assert.equal(canAccessAdminTab('admin', 'overview'), true);
-  assert.equal(canAccessAdminTab('admin', 'pos'), true);
   assert.equal(canAccessAdminTab('admin', 'orders'), true);
   assert.equal(canAccessAdminTab('admin', 'wholesale'), true);
   assert.equal(canAccessAdminTab('admin', 'customers'), true);
@@ -767,14 +761,12 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(canBulkManageShop('admin'), true);
 
   assert.deepEqual(getAllowedAdminTabs('staff'), [
-    'pos',
     'orders',
     'customers',
     'cashbook',
   ]);
   assert.deepEqual(getAllowedAdminTabs('manager'), [
     'overview',
-    'pos',
     'orders',
     'wholesale',
     'customers',
@@ -784,7 +776,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   ]);
   assert.deepEqual(getAllowedAdminTabs('admin'), [
     'overview',
-    'pos',
     'orders',
     'wholesale',
     'customers',
@@ -797,7 +788,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   ]);
 
   assert.equal(resolveAllowedAdminTab('staff', 'overview'), 'orders');
-  assert.equal(resolveAllowedAdminTab('staff', 'pos'), 'pos');
   assert.equal(resolveAllowedAdminTab('staff', 'wholesale'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'products'), 'orders');
   assert.equal(resolveAllowedAdminTab('staff', 'purchases'), 'orders');
@@ -806,7 +796,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(resolveAllowedAdminTab('staff', 'customers'), 'customers');
   assert.equal(resolveAllowedAdminTab('staff', 'cashbook'), 'cashbook');
   assert.equal(resolveAllowedAdminTab('manager', 'overview'), 'overview');
-  assert.equal(resolveAllowedAdminTab('manager', 'pos'), 'pos');
   assert.equal(resolveAllowedAdminTab('manager', 'wholesale'), 'wholesale');
   assert.equal(resolveAllowedAdminTab('manager', 'products'), 'products');
   assert.equal(resolveAllowedAdminTab('manager', 'purchases'), 'purchases');
@@ -814,7 +803,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
   assert.equal(resolveAllowedAdminTab('manager', 'users'), 'orders');
   assert.equal(resolveAllowedAdminTab('manager', 'bulk'), 'orders');
   assert.equal(resolveAllowedAdminTab('admin', 'overview'), 'overview');
-  assert.equal(resolveAllowedAdminTab('admin', 'pos'), 'pos');
   assert.equal(resolveAllowedAdminTab('admin', 'wholesale'), 'wholesale');
   assert.equal(resolveAllowedAdminTab('admin', 'purchases'), 'purchases');
   assert.equal(resolveAllowedAdminTab('admin', 'cashbook'), 'cashbook');
@@ -823,8 +811,6 @@ test('RBAC adminLogic grants admin full access, manager inventory+orders+wholesa
 
   assert.deepEqual(parseAdminRouteFromHash('#/admin'), { page: 'admin', tab: 'orders' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/overview'), { page: 'admin', tab: 'overview' });
-  assert.deepEqual(parseAdminRouteFromHash('#/admin/pos'), { page: 'admin', tab: 'pos' });
-  assert.deepEqual(parseAdminRouteFromHash('#/admin/orders'), { page: 'admin', tab: 'orders' });
   assert.deepEqual(parseAdminRouteFromHash('#/orders'), { page: 'admin', tab: 'orders' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/wholesale'), { page: 'admin', tab: 'wholesale' });
   assert.deepEqual(parseAdminRouteFromHash('#/admin/customers'), { page: 'admin', tab: 'customers' });
@@ -5349,89 +5335,4 @@ test('filterOrders filters accurately by customerId and legacy null-id phone mat
     ['DH-CUST-1', 'DH-LEGACY-1'],
   );
 });
-
-test('resolveOrderDocumentMode maps delivery state and markConfirmedAndPaid saves cash payment', () => {
-  assert.equal(resolveOrderDocumentMode(true), 'invoice');
-  assert.equal(resolveOrderDocumentMode(false), 'order');
-  assert.equal(resolveOrderDocumentMode(undefined), 'order');
-
-  const transferDraft = {
-    ...createNewPosTab(1),
-    customerName: 'Chị Lan',
-    phone: '0912345678',
-    paymentMethod: 'transfer' as const,
-    items: [
-      {
-        productId: 'p1',
-        sku: 'VPP-01',
-        name: 'Bút bi xanh',
-        categoryLabel: 'Bút viết',
-        unit: 'Cây',
-        variant: 'Tiêu chuẩn',
-        unitPrice: 5000,
-        quantity: 2,
-        image: '',
-      },
-    ],
-  };
-
-  const completedCash = buildOrderRecordFromPosTab(transferDraft, {
-    markConfirmedAndPaid: true,
-  });
-  assert.equal(completedCash.isConfirmed, true);
-  assert.equal(completedCash.isDelivered, true);
-  assert.equal(completedCash.isPaid, true);
-  assert.equal(completedCash.paymentMethod, 'cash');
-  assert.equal(isCashPaymentMethod(completedCash.paymentMethod), true);
-  assert.equal(completedCash.paidAmount, 10000);
-
-  const pendingTransfer = buildOrderRecordFromPosTab(transferDraft, {
-    markConfirmedAndPaid: false,
-  });
-  assert.equal(pendingTransfer.isPaid, false);
-  assert.equal(pendingTransfer.paymentMethod, 'transfer');
-  assert.equal(pendingTransfer.orderSource, 'pos');
-  assert.equal(isStorefrontSelfOrder(pendingTransfer), false);
-});
-
-test('isStorefrontSelfOrder detects explicit storefront orders and legacy pending customer orders cleanly', () => {
-  const baseOrder: OrderRecord = {
-    orderCode: 'DH-WEB-01',
-    createdAt: '05/12/2026, 09:00',
-    customerName: 'Chị Lan',
-    phone: '0912345678',
-    address: 'HHB 1208',
-    note: '',
-    deliveryMethod: 'delivery',
-    paymentMethod: 'transfer',
-    items: [],
-    subtotal: 120000,
-    shippingFee: 0,
-    total: 120000,
-    status: 'pending',
-    isConfirmed: false,
-    isDelivered: false,
-    isPaid: false,
-  };
-
-  assert.equal(
-    isStorefrontSelfOrder({ ...baseOrder, orderSource: 'storefront', isConfirmed: true, isPaid: true }),
-    true,
-  );
-  assert.equal(isStorefrontSelfOrder({ ...baseOrder, orderSource: 'pos' }), false);
-  assert.equal(isStorefrontSelfOrder({ ...baseOrder, orderSource: 'wholesale' }), false);
-  assert.equal(
-    isStorefrontSelfOrder({ ...baseOrder, orderType: 'wholesale' }),
-    false,
-  );
-
-  // Legacy fallback without orderSource
-  assert.equal(isStorefrontSelfOrder(baseOrder), true);
-  assert.equal(isStorefrontSelfOrder({ ...baseOrder, phone: '' }), false);
-  assert.equal(isStorefrontSelfOrder({ ...baseOrder, confirmedByEmail: 'nv@shop.vn' }), false);
-  assert.equal(isStorefrontSelfOrder({ ...baseOrder, isConfirmed: true }), false);
-  assert.equal(isStorefrontSelfOrder({ ...baseOrder, status: 'cancelled' }), false);
-});
-
-
 

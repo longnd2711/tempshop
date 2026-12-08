@@ -35,7 +35,6 @@ import {
   buildMergedCustomerPreview,
   calculateCustomerDebtMap,
   CUSTOMER_GROUP_OPTIONS,
-  doesOrderCountTowardDebt,
   getOrderRemainingDebt,
 } from '../utils/adminLogic';
 import {
@@ -1277,13 +1276,7 @@ export function CustomersAdminPanel({
                             <span className="font-semibold text-slate-900">
                               {formatVnd(ord.total)}
                             </span>
-                            {ord.status === 'cancelled' ? (
-                              <span className="ml-2 text-slate-500">Đã hủy</span>
-                            ) : !doesOrderCountTowardDebt(ord) ? (
-                              <span className="ml-2 text-slate-500">
-                                Đã đặt (chưa tính nợ)
-                              </span>
-                            ) : remaining > 0 ? (
+                            {remaining > 0 ? (
                               <span className="ml-2 text-rose-700 font-semibold">
                                 (Nợ {formatVnd(remaining)})
                               </span>

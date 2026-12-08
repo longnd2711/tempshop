@@ -37,42 +37,6 @@ export function isOrderCompleted(
   );
 }
 
-export function isStorefrontSelfOrder(
-  order: Pick<
-    OrderRecord,
-    | 'orderSource'
-    | 'orderType'
-    | 'status'
-    | 'isConfirmed'
-    | 'isDelivered'
-    | 'isPaid'
-    | 'confirmedByEmail'
-    | 'deliveredByEmail'
-    | 'paidByEmail'
-    | 'phone'
-  >,
-): boolean {
-  if (order.orderType === 'wholesale' || order.orderSource === 'wholesale') {
-    return false;
-  }
-  if (order.orderSource === 'storefront') {
-    return true;
-  }
-  if (order.orderSource === 'pos') {
-    return false;
-  }
-  return (
-    order.status !== 'cancelled' &&
-    !order.isConfirmed &&
-    !order.isDelivered &&
-    !order.isPaid &&
-    !(order.confirmedByEmail ?? '').trim() &&
-    !(order.deliveredByEmail ?? '').trim() &&
-    !(order.paidByEmail ?? '').trim() &&
-    Boolean((order.phone ?? '').trim())
-  );
-}
-
 export function deriveOrderLifecycleStatus(input: {
   isConfirmed?: boolean;
   isDelivered?: boolean;
@@ -114,12 +78,6 @@ export function getPaymentMethodLabel(raw: unknown): string {
   if (method === 'cash') return 'Tiền mặt';
   if (method === 'cod') return 'Tiền mặt (COD)';
   return 'Chuyển khoản QR';
-}
-
-export function resolveOrderDocumentMode(
-  isDelivered?: boolean,
-): 'invoice' | 'order' {
-  return isDelivered ? 'invoice' : 'order';
 }
 
 export const POS_TABS_STORAGE_KEY = 'vpp_huong_long_pos_tabs_v1';
@@ -732,10 +690,6 @@ export function buildOrderRecordFromPosTab(
     currentStatus: options.markConfirmedAndPaid ? 'completed' : 'confirmed',
   });
 
-  const resolvedPaymentMethod: PaymentMethod = options.markConfirmedAndPaid
-    ? 'cash'
-    : normalizePaymentMethod(tab.paymentMethod);
-
   return {
     id: tab.sourceOrderId ?? undefined,
     orderCode: tab.orderCode.trim() || generateOrderCode(now),
@@ -753,7 +707,7 @@ export function buildOrderRecordFromPosTab(
     address: tab.address.trim(),
     note: tab.note.trim(),
     deliveryMethod: 'delivery',
-    paymentMethod: resolvedPaymentMethod,
+    paymentMethod: normalizePaymentMethod(tab.paymentMethod),
     items: tab.items,
     subtotal: totals.subtotal,
     discountAmount: totals.discountAmount,
@@ -769,7 +723,6 @@ export function buildOrderRecordFromPosTab(
     confirmedAt: isConfirmed ? nowIso : null,
     deliveredAt: isDelivered ? nowIso : null,
     paidAt: isPaid ? nowIso : null,
-    orderSource: 'pos',
     syncedToSupabase: false,
   };
 }

@@ -333,12 +333,6 @@ export function mapSupabaseOrderRow(
       typeof row.paid_by_email === 'string' ? row.paid_by_email : '',
     syncedToSupabase: true,
     orderType: row.order_type === 'wholesale' ? 'wholesale' : 'retail',
-    orderSource:
-      row.order_source === 'storefront' ||
-      row.order_source === 'pos' ||
-      row.order_source === 'wholesale'
-        ? row.order_source
-        : undefined,
     priceTierId:
       typeof row.price_tier_id === 'string' && row.price_tier_id
         ? row.price_tier_id
@@ -637,26 +631,9 @@ export async function createOrderInSupabase(order: OrderRecord): Promise<{
       p_mark_delivered: Boolean(order.isDelivered),
       p_extra_fees: normalizedExtraFees,
       p_customer_id: customerIdParam,
-      p_order_source: order.orderSource ?? null,
     });
 
-    // Tương thích ngược với DB 15, 14, 13, 12 hoặc 8 tham số
-    if (
-      rpcRes.error &&
-      /function|parameter|create_public_order|p_order_source/i.test(rpcRes.error.message)
-    ) {
-      rpcRes = await supabase.rpc('create_public_order', {
-        ...baseRpcParams,
-        p_discount_amount: Math.max(0, Number(order.discountAmount ?? 0)),
-        p_mark_confirmed: Boolean(order.isConfirmed),
-        p_mark_paid: Boolean(order.isPaid),
-        p_status: order.status ?? 'pending',
-        p_mark_delivered: Boolean(order.isDelivered),
-        p_extra_fees: normalizedExtraFees,
-        p_customer_id: customerIdParam,
-      });
-    }
-
+    // Tương thích ngược với DB 14, 13, 12 hoặc 8 tham số
     if (
       rpcRes.error &&
       /function|parameter|create_public_order|p_customer_id/i.test(rpcRes.error.message)
@@ -834,7 +811,7 @@ export async function fetchOrdersFromSupabase(): Promise<{
     const { data: sessionData } = await supabase.auth.getSession();
     if (!sessionData.session) {
       return {
-        orders: localOrders,
+        orders: [],
         source: 'local',
         errorMessage: 'Cần đăng nhập tài khoản quản trị để đồng bộ đơn hàng từ Supabase.',
       };
@@ -863,9 +840,8 @@ export async function fetchOrdersFromSupabase(): Promise<{
       ),
     );
 
-    const merged = mergeOrders(mappedRemote, localOrders);
-    saveStoredOrders(merged);
-    return { orders: merged, source: 'supabase' };
+    saveStoredOrders(mappedRemote);
+    return { orders: mappedRemote, source: 'supabase' };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Lỗi kết nối Supabase';
     return {
