@@ -96,7 +96,6 @@ export function ShopSettingsAdminPanel({
     invoiceTemplate: { ...settings.invoiceTemplate },
   }));
   const [activeSubTab, setActiveSubTab] = useState<SettingsSectionTab>('general');
-  const [previewMode, setPreviewMode] = useState<'order' | 'invoice'>('invoice');
   const [isSaving, setIsSaving] = useState(false);
   const [statusNotice, setStatusNotice] = useState<{
     type: 'success' | 'error';
@@ -119,7 +118,7 @@ export function ShopSettingsAdminPanel({
       ...draft,
       orderTemplate: {
         ...unifiedPrintTemplate,
-        title: 'HÓA ĐƠN ĐẶT HÀNG',
+        title: 'HÓA ĐƠN BÁN HÀNG',
       },
       invoiceTemplate: {
         ...unifiedPrintTemplate,
@@ -130,8 +129,8 @@ export function ShopSettingsAdminPanel({
   );
 
   const previewHtml = useMemo(
-    () => buildOrderPrintHtml(SAMPLE_PREVIEW_ORDER, syncedDraft, previewMode),
-    [syncedDraft, previewMode],
+    () => buildOrderPrintHtml(SAMPLE_PREVIEW_ORDER, syncedDraft, 'invoice'),
+    [syncedDraft],
   );
 
   const updateField = <K extends keyof ShopSettings>(
@@ -166,7 +165,7 @@ export function ShopSettingsAdminPanel({
         ...prev,
         orderTemplate: {
           ...mergedBase,
-          title: 'HÓA ĐƠN ĐẶT HÀNG',
+          title: 'HÓA ĐƠN BÁN HÀNG',
         },
         invoiceTemplate: {
           ...mergedBase,
@@ -216,36 +215,22 @@ export function ShopSettingsAdminPanel({
         <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
           <div>
             <h4 className="font-display text-base font-bold text-slate-900">
-              Mẫu in gộp (Đặt hàng &amp; Bán hàng)
+              Mẫu in hóa đơn bán hàng
             </h4>
             <p className="text-xs text-slate-500 mt-0.5">
-              Dùng chung bố cục cho cả 2 loại phiếu; tiêu đề tự đổi thành{' '}
-              <strong className="text-slate-700">HÓA ĐƠN ĐẶT HÀNG</strong> /{' '}
-              <strong className="text-slate-700">HÓA ĐƠN BÁN HÀNG</strong>.
+              Dùng thống nhất cho tất cả mọi trường hợp in và tải ảnh hóa đơn.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => {
-                setPreviewMode('order');
-                printOrderDocument(SAMPLE_PREVIEW_ORDER, syncedDraft, 'order');
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              <Printer className="h-3.5 w-3.5" />
-              In thử Đặt hàng
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPreviewMode('invoice');
                 printOrderDocument(SAMPLE_PREVIEW_ORDER, syncedDraft, 'invoice');
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer"
             >
               <Printer className="h-3.5 w-3.5" />
-              In thử Bán hàng
+              In thử Hóa đơn bán hàng
             </button>
           </div>
         </div>
@@ -272,10 +257,10 @@ export function ShopSettingsAdminPanel({
 
           <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 flex flex-col justify-center">
             <span className="text-[11px] font-medium text-slate-500">
-              Tiêu đề tự động theo loại phiếu
+              Tiêu đề mẫu in thống nhất
             </span>
             <span className="text-xs font-bold text-slate-800 mt-0.5">
-              HÓA ĐƠN ĐẶT HÀNG / HÓA ĐƠN BÁN HÀNG
+              HÓA ĐƠN BÁN HÀNG
             </span>
           </div>
         </div>
@@ -505,7 +490,7 @@ export function ShopSettingsAdminPanel({
           }`}
         >
           <Printer className="w-4 h-4" />
-          Mẫu in Đặt hàng &amp; Hóa đơn
+          Mẫu in Hóa đơn bán hàng
         </button>
       </div>
 
@@ -1006,30 +991,9 @@ export function ShopSettingsAdminPanel({
                   Xem trước mẫu in trực tiếp
                 </h4>
               </div>
-              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setPreviewMode('order')}
-                  className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                    previewMode === 'order'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  Hóa đơn đặt hàng
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewMode('invoice')}
-                  className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                    previewMode === 'invoice'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  Hóa đơn bán hàng
-                </button>
-              </div>
+              <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800">
+                Hóa đơn bán hàng
+              </span>
             </div>
 
             <div className="rounded-lg border border-slate-200 bg-slate-100 p-3 overflow-auto">

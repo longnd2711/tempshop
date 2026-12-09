@@ -52,7 +52,7 @@ export function buildVietQrPayload({
 }: VietQrParams): string {
   const roundedAmount = Math.max(0, Math.round(amount));
   const cleanOrderId = orderId
-    .replace(/[^a-zA-Z0-9- ]/g, '')
+    .replace(/[^a-zA-Z0-9-_ ]/g, '')
     .trim()
     .slice(0, 25);
 

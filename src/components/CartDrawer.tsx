@@ -18,6 +18,7 @@ import type {
   ShopSettings,
 } from '../types/shop';
 import {
+  applyCustomerNameToOrderCode,
   calculateCartSummary,
   clampCartQuantity,
   clearSavedGuestCheckout,
@@ -241,6 +242,10 @@ export function CartDrawer({
   if (!isOpen) return null;
 
   const summary = calculateCartSummary(items, 'delivery');
+  const effectiveDraftOrderCode = applyCustomerNameToOrderCode(
+    draftOrderCode,
+    form.customerName,
+  );
 
   const handleFieldChange = <K extends keyof CheckoutFormData>(
     key: K,
@@ -283,7 +288,7 @@ export function CartDrawer({
 
     const now = new Date();
     const order: OrderRecord = {
-      orderCode: draftOrderCode,
+      orderCode: effectiveDraftOrderCode,
       createdAt: now.toLocaleString('vi-VN', {
         day: '2-digit',
         month: '2-digit',
@@ -366,7 +371,7 @@ export function CartDrawer({
       const now = new Date();
       const orderForImage: OrderRecord =
         targetOrder ?? {
-          orderCode: draftOrderCode,
+          orderCode: effectiveDraftOrderCode,
           createdAt: now.toLocaleString('vi-VN', {
             day: '2-digit',
             month: '2-digit',
@@ -397,7 +402,7 @@ export function CartDrawer({
       const exportResult = await downloadOrderReceiptImage(
         orderForImage,
         shopSettings,
-        'order',
+        'invoice',
       );
       if (!exportResult.ok) {
         setReceiptImageNotice({
@@ -796,7 +801,7 @@ export function CartDrawer({
 
                 <BankTransferQR
                   amount={summary.total}
-                  orderId={draftOrderCode}
+                  orderId={effectiveDraftOrderCode}
                   bankName={shopSettings.bankName}
                   bankBin={shopSettings.bankBin}
                   accountNumber={shopSettings.bankAccountNumber}

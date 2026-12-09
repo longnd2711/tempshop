@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
+  applyCustomerNameToOrderCode,
   buildCategorySidebarTree,
   calculateCartSummary,
   clampCartQuantity,
@@ -11,11 +12,13 @@ import {
   customerPhoneMatchesQuery,
   decodeRfc4648Base32,
   DEFAULT_SORT_OPTION,
+  encodeOrderMonthCode,
   encodeRfc4648Base32,
   extractCategories,
   extractTopCategories,
   FEATURED_CATEGORY_FILTER,
   filterAndSortProducts,
+  formatOrderCustomerSlug,
   formatStockAndOrderedDisplay,
   formatStockDisplay,
   formatStockQuantity,
@@ -171,6 +174,7 @@ import {
   formatPosTabDisplayTitle,
   getIncompletePosOrders,
   getPaymentMethodLabel,
+  getRecentCompletedPosOrders,
   isCashPaymentMethod,
   isOrderCompleted,
   isPosTabBlank,
@@ -190,6 +194,7 @@ import {
   splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
+  syncPosTabOrderCodeWithCustomer,
 } from './posLogic';
 import {
   buildCashbookExportRows,
@@ -2311,28 +2316,47 @@ test('encodeRfc4648Base32, generateOrderCode, getNextDailyOrderSequence, and gen
   assert.equal(decodeRfc4648Base32('77'), 1023);
   assert.equal(decodeRfc4648Base32('BAA'), 1024);
 
-  const now = new Date(2026, 10, 28, 9, 5, 0); // 28/11/2026 09:05
-  assert.equal(generateOrderCode(now, 1), 'DH-1128-0905-AB');
-  assert.equal(generateOrderCode(now, 1024), 'DH-1128-0905-BAA');
+  assert.equal(encodeOrderMonthCode(1), '1');
+  assert.equal(encodeOrderMonthCode(9), '9');
+  assert.equal(encodeOrderMonthCode(10), '0');
+  assert.equal(encodeOrderMonthCode(11), 'A');
+  assert.equal(encodeOrderMonthCode(12), 'B');
+  assert.equal(formatOrderCustomerSlug('chị Lan CT2'), 'chi_Lan_CT2');
+  assert.equal(formatOrderCustomerSlug('Khách lẻ'), '');
+
+  const nov28 = new Date(2026, 10, 28, 9, 5, 0); // 28/11/2026 09:05
+  assert.equal(generateOrderCode(nov28, 1), 'D6A28AB');
+  assert.equal(generateOrderCode(nov28, 1024), 'D6A28BAA');
+
+  const dec18 = new Date(2026, 11, 18, 14, 0, 0); // 18/12/2026
+  assert.equal(
+    generateOrderCode(dec18, 1, 'chị Lan CT2'),
+    'D6B18AB - chi_Lan_CT2',
+  );
+  assert.equal(generateOrderCode(dec18, 1, 'Khách lẻ'), 'D6B18AB');
+  assert.equal(
+    applyCustomerNameToOrderCode('D6B18AB - chi_Lan_CT2', ''),
+    'D6B18AB',
+  );
 
   const existingOrders: Array<Pick<OrderRecord, 'createdAtIso' | 'createdAt' | 'orderCode'>> = [
-    { orderCode: 'DH-1128-0815-AB', createdAt: '28/11/2026, 08:15', createdAtIso: '2026-11-28T08:15:00' },
+    { orderCode: 'D6A28AB - chi_Hang', createdAt: '28/11/2026, 08:15', createdAtIso: '2026-11-28T08:15:00' },
     { orderCode: 'DH-1128-0840-AD', createdAt: '28/11/2026, 08:40', createdAtIso: '2026-11-28T08:40:00' },
-    { orderCode: 'DH-1127-2000-ZZ', createdAt: '27/11/2026, 20:00', createdAtIso: '2026-11-27T20:00:00' },
+    { orderCode: 'D6A27ZZ', createdAt: '27/11/2026, 20:00', createdAtIso: '2026-11-27T20:00:00' },
   ];
   // Max daily seq on 28/11 is AD (= 3), so next sequence is 4 -> AE
-  assert.equal(getNextDailyOrderSequence(existingOrders, now), 4);
+  assert.equal(getNextDailyOrderSequence(existingOrders, nov28), 4);
   assert.equal(
-    getNextDailyOrderSequence(existingOrders, now, ['DH-1128-0901-AE']),
+    getNextDailyOrderSequence(existingOrders, nov28, ['D6A28AE - Anh_Minh']),
     5,
   );
 
   // Purchase order code NH-[MM][DD]-[SHORTNAME]
-  assert.equal(generatePurchaseCode(now, 'Hồng Hà', []), 'NH-1128-HONGHA');
-  assert.equal(generatePurchaseCode(now, 'HH', []), 'NH-1128-HH');
-  assert.equal(generatePurchaseCode(now, null, []), 'NH-1128-NCC');
+  assert.equal(generatePurchaseCode(nov28, 'Hồng Hà', []), 'NH-1128-HONGHA');
+  assert.equal(generatePurchaseCode(nov28, 'HH', []), 'NH-1128-HH');
+  assert.equal(generatePurchaseCode(nov28, null, []), 'NH-1128-NCC');
   assert.equal(
-    generatePurchaseCode(now, 'HH', ['NH-1128-HH']),
+    generatePurchaseCode(nov28, 'HH', ['NH-1128-HH']),
     'NH-1128-HH-2',
   );
 });
@@ -3527,11 +3551,13 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
   };
 
   const orderHtml = buildOrderPrintHtml(sampleOrder, DEFAULT_SHOP_SETTINGS, 'order');
-  assert.ok(orderHtml.includes('HÓA ĐƠN ĐẶT HÀNG'));
+  assert.ok(orderHtml.includes('HÓA ĐƠN BÁN HÀNG'));
+  assert.equal(orderHtml.includes('HÓA ĐƠN ĐẶT HÀNG'), false);
   assert.ok(orderHtml.includes('80mm'));
   assert.ok(orderHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt; Chị Lan'));
   assert.equal(orderHtml.includes('<script>alert(1)</script>'), false);
-  assert.ok(orderHtml.includes('DH-1201-0900-AB - Ngày 01/12'));
+  assert.equal(orderHtml.includes('DH-1201-0900-AB - Ngày 01/12'), false);
+  assert.equal(orderHtml.includes('Quét mã QR chuyển khoản'), false);
   assert.ok(
     orderHtml.includes(
       '&lt;script&gt;alert(1)&lt;/script&gt; Chị Lan - CT2.0808 Chung cư BCA - 0912345678',
@@ -3570,13 +3596,13 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
   assert.equal(clampK80PaperWidthMm(58), 58);
   assert.equal(clampK80PaperWidthMm(120), 90);
   const scaled58Settings = normalizeShopSettings({
-    orderTemplate: {
+    invoiceTemplate: {
       paperSize: 'K80',
       paperWidthMm: 58,
       headerText: 'Subtitle thử nghiệm',
     },
   });
-  const scaled58Html = buildOrderPrintHtml(sampleOrder, scaled58Settings, 'order');
+  const scaled58Html = buildOrderPrintHtml(sampleOrder, scaled58Settings, 'invoice');
   assert.ok(scaled58Html.includes('size: 58mm auto'));
   assert.ok(scaled58Html.includes('width: 58mm'));
   assert.ok(scaled58Html.includes('Subtitle thử nghiệm'));
@@ -5350,14 +5376,15 @@ test('filterOrders filters accurately by customerId and legacy null-id phone mat
   );
 });
 
-test('resolveOrderDocumentMode maps delivery state and markConfirmedAndPaid saves cash payment', () => {
+test('resolveOrderDocumentMode always uses invoice, Lưu đơn hàng keeps pending unless delivered/paid, and completionModes finish in cash or transfer', () => {
   assert.equal(resolveOrderDocumentMode(true), 'invoice');
-  assert.equal(resolveOrderDocumentMode(false), 'order');
-  assert.equal(resolveOrderDocumentMode(undefined), 'order');
+  assert.equal(resolveOrderDocumentMode(false), 'invoice');
+  assert.equal(resolveOrderDocumentMode(undefined), 'invoice');
 
+  const dec18 = new Date(2026, 11, 18, 10, 0, 0);
   const transferDraft = {
-    ...createNewPosTab(1),
-    customerName: 'Chị Lan',
+    ...createNewPosTab(1, dec18, 1),
+    customerName: 'chị Lan CT2',
     phone: '0912345678',
     paymentMethod: 'transfer' as const,
     items: [
@@ -5375,23 +5402,98 @@ test('resolveOrderDocumentMode maps delivery state and markConfirmedAndPaid save
     ],
   };
 
+  assert.equal(
+    syncPosTabOrderCodeWithCustomer(transferDraft, 'chị Lan CT2'),
+    'D6B18AB - chi_Lan_CT2',
+  );
+
   const completedCash = buildOrderRecordFromPosTab(transferDraft, {
-    markConfirmedAndPaid: true,
+    completionMode: 'cash',
+    now: dec18,
   });
+  assert.equal(completedCash.orderCode, 'D6B18AB - chi_Lan_CT2');
   assert.equal(completedCash.isConfirmed, true);
   assert.equal(completedCash.isDelivered, true);
   assert.equal(completedCash.isPaid, true);
+  assert.equal(completedCash.status, 'completed');
   assert.equal(completedCash.paymentMethod, 'cash');
   assert.equal(isCashPaymentMethod(completedCash.paymentMethod), true);
   assert.equal(completedCash.paidAmount, 10000);
 
-  const pendingTransfer = buildOrderRecordFromPosTab(transferDraft, {
-    markConfirmedAndPaid: false,
+  const completedTransfer = buildOrderRecordFromPosTab(transferDraft, {
+    completionMode: 'transfer',
+    now: dec18,
   });
-  assert.equal(pendingTransfer.isPaid, false);
-  assert.equal(pendingTransfer.paymentMethod, 'transfer');
-  assert.equal(pendingTransfer.orderSource, 'pos');
-  assert.equal(isStorefrontSelfOrder(pendingTransfer), false);
+  assert.equal(completedTransfer.isConfirmed, true);
+  assert.equal(completedTransfer.isDelivered, true);
+  assert.equal(completedTransfer.isPaid, true);
+  assert.equal(completedTransfer.status, 'completed');
+  assert.equal(completedTransfer.paymentMethod, 'transfer');
+  assert.equal(completedTransfer.paidAmount, 10000);
+
+  // Saving current state without confirmed/delivered/paid keeps unconfirmed status
+  const savedUnconfirmed = buildOrderRecordFromPosTab(transferDraft, {
+    markConfirmedAndPaid: false,
+    now: dec18,
+  });
+  assert.equal(savedUnconfirmed.isConfirmed, false);
+  assert.equal(savedUnconfirmed.isDelivered, false);
+  assert.equal(savedUnconfirmed.isPaid, false);
+  assert.equal(savedUnconfirmed.status, 'pending');
+  assert.equal(savedUnconfirmed.orderSource, 'pos');
+  assert.equal(isStorefrontSelfOrder(savedUnconfirmed), false);
+
+  // Saving with isDelivered: true automatically confirms the order
+  const savedDelivered = buildOrderRecordFromPosTab(
+    { ...transferDraft, isDelivered: true, isConfirmed: false },
+    { markConfirmedAndPaid: false, now: dec18 },
+  );
+  assert.equal(savedDelivered.isDelivered, true);
+  assert.equal(savedDelivered.isConfirmed, true);
+  assert.equal(savedDelivered.status, 'confirmed');
+});
+
+test('getRecentCompletedPosOrders returns the 5 most recent non-cancelled completed orders', () => {
+  const mkOrder = (
+    idx: number,
+    overrides: Partial<OrderRecord> = {},
+  ): OrderRecord => ({
+    orderCode: `D6B18A${idx}`,
+    createdAt: `18/12/2026, 0${idx}:00`,
+    createdAtIso: `2026-12-18T0${idx}:00:00.000Z`,
+    customerName: `Khách ${idx}`,
+    phone: '0912345678',
+    address: 'CT2',
+    note: '',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'cash',
+    items: [],
+    subtotal: 10000,
+    shippingFee: 0,
+    total: 10000,
+    status: 'completed',
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: true,
+    ...overrides,
+  });
+
+  const list = [
+    mkOrder(1),
+    mkOrder(2),
+    mkOrder(3),
+    mkOrder(4),
+    mkOrder(5),
+    mkOrder(6),
+    mkOrder(7, { status: 'cancelled' }),
+    mkOrder(8, { status: 'pending', isPaid: false }),
+  ];
+
+  const top5 = getRecentCompletedPosOrders(list, 5);
+  assert.deepEqual(
+    top5.map((o) => o.orderCode),
+    ['D6B18A6', 'D6B18A5', 'D6B18A4', 'D6B18A3', 'D6B18A2'],
+  );
 });
 
 test('isStorefrontSelfOrder detects explicit storefront orders and legacy pending customer orders cleanly', () => {

@@ -10,6 +10,8 @@ import {
   Banknote,
   Barcode,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CornerDownLeft,
   Filter,
   History,
@@ -33,7 +35,6 @@ import type {
   CustomerRecord,
   ExtraFeeItem,
   OrderRecord,
-  PaymentMethod,
   PosDraftTab,
   Product,
   ShopSettings,
@@ -60,26 +61,30 @@ import {
   formatPosTabDisplayTitle,
   getIncompletePosOrders,
   getPaymentMethodLabel,
+  getRecentCompletedPosOrders,
   isCashPaymentMethod,
+  isPosTabBlank,
   isStorefrontSelfOrder,
   loadPosTabsState,
   openOrderInPosTabs,
   rankCustomerMatchesForQuery,
-  resolveOrderDocumentMode,
   resolvePosQtyInputCommit,
   savePosTabsState,
   setPosItemQuantity,
   splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
+  syncPosTabOrderCodeWithCustomer,
   type PosIncompleteOrderFilter,
 } from '../utils/posLogic';
 import {
   customerPhoneMatchesQuery,
   formatVnd,
+  generateOrderCode,
   getNextDailyOrderSequence,
   normalizeCategoryKey,
   normalizeCustomerPhoneInput,
+  stripOrderCodeCustomerSuffix,
   validateCheckoutForm,
 } from '../utils/shopLogic';
 import {
@@ -172,8 +177,6 @@ export function StaffPosPanel({
     lineKey: string;
     nonce: number;
   } | null>(null);
-  const [postSaveOrderPrompt, setPostSaveOrderPrompt] =
-    useState<OrderRecord | null>(null);
   const [pendingDeleteOrder, setPendingDeleteOrder] =
     useState<OrderRecord | null>(null);
   const [isDeletingOrder, setIsDeletingOrder] = useState(false);
@@ -182,6 +185,10 @@ export function StaffPosPanel({
   const [addressManuallyEditedByTab, setAddressManuallyEditedByTab] = useState<
     Record<string, boolean>
   >({});
+  const [showAdjustmentsByTab, setShowAdjustmentsByTab] = useState<
+    Record<string, boolean>
+  >({});
+  const [isMobileQrOpen, setIsMobileQrOpen] = useState(false);
   const [customFeeLabel, setCustomFeeLabel] = useState('');
   const [customFeeAmount, setCustomFeeAmount] = useState('');
   const [errors, setErrors] = useState<CheckoutErrors>({});
@@ -194,6 +201,7 @@ export function StaffPosPanel({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRef = useRef<HTMLInputElement>(null);
+  const customerNameInputRef = useRef<HTMLInputElement>(null);
   const cartLineQtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const customerComboboxRef = useRef<HTMLDivElement>(null);
 
@@ -210,7 +218,36 @@ export function StaffPosPanel({
   useEffect(() => {
     setErrors({});
     setShowCustomerDropdown(false);
+    setIsMobileQrOpen(false);
   }, [activeTab.id]);
+
+  // Keep untouched blank draft tabs synchronized if loaded orders already use their sequence
+  useEffect(() => {
+    if (orders.length === 0) return;
+    const now = new Date();
+    const takenBaseCodes = new Set(
+      orders
+        .map((o) => stripOrderCodeCustomerSuffix(o.orderCode).toUpperCase())
+        .filter(Boolean),
+    );
+    setTabs((prevTabs) => {
+      let changed = false;
+      const updated = prevTabs.map((tab, idx) => {
+        if (tab.sourceOrderCode || !isPosTabBlank(tab)) return tab;
+        const base = stripOrderCodeCustomerSuffix(tab.orderCode).toUpperCase();
+        if (!base || !takenBaseCodes.has(base)) return tab;
+        const siblingCodes = prevTabs
+          .slice(0, idx)
+          .map((t) => t.orderCode);
+        const seq = getNextDailyOrderSequence(orders, now, siblingCodes);
+        const nextCode = generateOrderCode(now, seq);
+        if (nextCode === tab.orderCode) return tab;
+        changed = true;
+        return { ...tab, orderCode: nextCode };
+      });
+      return changed ? updated : prevTabs;
+    });
+  }, [orders]);
 
   useEffect(() => {
     if (!pendingLineQtyFocus) return;
@@ -317,6 +354,11 @@ export function StaffPosPanel({
         query: incompleteOrderQuery,
       }),
     [orders, incompleteOrderFilter, incompleteOrderQuery],
+  );
+
+  const recentCompletedOrders = useMemo(
+    () => getRecentCompletedPosOrders(orders, 5),
+    [orders],
   );
 
   const matchingCustomers = useMemo(() => {
@@ -700,20 +742,28 @@ export function StaffPosPanel({
   const handleSelectCustomer = (customer: CustomerRecord) => {
     const addresses = splitCustomerAddresses(customer.defaultAddress);
     const primaryAddress = addresses[0] ?? '';
-    updateActiveTab((tab) => ({
-      ...tab,
-      customerId: customer.id,
-      customerName: customer.fullName || tab.customerName,
-      phone: customer.phone,
-      deliveryMethod: 'delivery',
-      address: primaryAddress,
-    }));
+    const shouldFocusSearchAfterSelect = activeTab.items.length === 0;
+    updateActiveTab((tab) => {
+      const nextName = customer.fullName || tab.customerName;
+      return {
+        ...tab,
+        customerId: customer.id,
+        customerName: nextName,
+        phone: customer.phone,
+        deliveryMethod: 'delivery',
+        address: primaryAddress,
+        orderCode: syncPosTabOrderCodeWithCustomer(tab, nextName),
+      };
+    });
     setAddressManuallyEditedByTab((prev) => ({
       ...prev,
       [activeTab.id]: false,
     }));
     setShowCustomerDropdown(false);
     setErrors({});
+    if (shouldFocusSearchAfterSelect) {
+      focusSearchInput();
+    }
   };
 
   const persistPosCustomerForTab = async (
@@ -761,8 +811,12 @@ export function StaffPosPanel({
     };
   };
 
-  const handlePrintPosOrder = async () => {
-    if (isSubmitting) return;
+  const handleCompleteOrSaveOrder = async (
+    mode: 'save' | 'cash' | 'transfer',
+    e?: FormEvent,
+  ) => {
+    e?.preventDefault();
+    if (isSubmitting || isExportingImage) return;
     if (activeTab.items.length === 0) {
       setSubmitMessage({
         type: 'error',
@@ -794,10 +848,12 @@ export function StaffPosPanel({
       const { tabWithCustomer, customerError } =
         await persistPosCustomerForTab(activeTab);
 
-      const orderRecord = buildOrderRecordFromPosTab(tabWithCustomer, {
-        markConfirmedAndPaid: false,
-        markConfirmedUnpaid: true,
-      });
+      const orderRecord = buildOrderRecordFromPosTab(
+        tabWithCustomer,
+        mode === 'save'
+          ? { markConfirmedAndPaid: false }
+          : { completionMode: mode },
+      );
 
       const isEditingExistingOrder = Boolean(
         tabWithCustomer.sourceOrderCode && onUpdateOrder,
@@ -806,15 +862,18 @@ export function StaffPosPanel({
         ? await onUpdateOrder!(orderRecord)
         : await onCreateOrder(orderRecord);
 
-      const savedOrder = result.order ?? orderRecord;
-      const finalOrderCode = savedOrder.orderCode || orderRecord.orderCode;
-      const docMode = resolveOrderDocumentMode(savedOrder.isDelivered);
-
       if (result.synced) {
         await onRefreshCustomers?.();
       }
 
-      printOrderDocument(savedOrder, shopSettings, docMode);
+      const savedOrder = result.order ?? orderRecord;
+      const finalOrderCode = savedOrder.orderCode || orderRecord.orderCode;
+      const isDesktopPrint =
+        typeof window !== 'undefined' && window.innerWidth >= 768;
+
+      if (isDesktopPrint) {
+        printOrderDocument(savedOrder, shopSettings, 'invoice');
+      }
 
       const now = new Date();
       const nextSeq = getNextDailyOrderSequence(orders, now, [
@@ -829,97 +888,55 @@ export function StaffPosPanel({
       setProductQuery('');
       setCategoryFilter('all');
       setIsMobileFilterOpen(false);
-      setPostSaveOrderPrompt(null);
+      setIsMobileQrOpen(false);
 
-      setSubmitMessage({
-        type: result.synced ? 'success' : 'warning',
-        text: result.synced
-          ? savedOrder.isPaid
-            ? `Đã lưu khách, lưu đơn ${finalOrderCode} (Đã xác nhận · ${getPaymentMethodLabel(savedOrder.paymentMethod)}), mở lệnh in ${docMode === 'invoice' ? 'hóa đơn' : 'đặt hàng'} và chuyển sang đơn khác.`
-            : `Đã lưu khách, lưu đơn ${finalOrderCode} (${formatVnd(savedOrder.total)} — Chờ thanh toán), mở lệnh in ${docMode === 'invoice' ? 'hóa đơn' : 'đặt hàng'} và chuyển sang đơn khác.`
-          : `Đã lưu tạm đơn ${finalOrderCode} trên máy, mở lệnh in và chuyển sang đơn khác nhưng chưa đồng bộ Supabase${
-              result.errorMessage || customerError
-                ? ` (${result.errorMessage || customerError})`
-                : ''
-            }.`,
-      });
+      const completionSummary =
+        mode === 'cash'
+          ? 'Đã thu tiền mặt & hoàn thành'
+          : mode === 'transfer'
+            ? 'Đã nhận chuyển khoản & hoàn thành'
+            : savedOrder.isPaid && savedOrder.isDelivered && savedOrder.isConfirmed
+              ? 'Đã hoàn tất'
+              : savedOrder.isPaid
+                ? `Đã xác nhận · ${getPaymentMethodLabel(savedOrder.paymentMethod)}`
+                : savedOrder.isDelivered
+                  ? 'Đã xác nhận · Đã nhận hàng'
+                  : savedOrder.isConfirmed
+                    ? 'Đã xác nhận'
+                    : 'Chờ xử lý';
+
+      if (result.synced) {
+        setSubmitMessage({
+          type: 'success',
+          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã lưu'} đơn ${finalOrderCode} (${formatVnd(savedOrder.total)} · ${completionSummary})${
+            isDesktopPrint ? ', mở lệnh in hóa đơn' : ''
+          } và chuyển sang đơn mới.`,
+        });
+      } else {
+        setSubmitMessage({
+          type: 'warning',
+          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã lưu tạm'} đơn ${finalOrderCode} trên máy${
+            isDesktopPrint ? ', mở lệnh in hóa đơn' : ''
+          } và chuyển sang đơn mới nhưng chưa đồng bộ Supabase${
+            result.errorMessage || customerError
+              ? ` (${result.errorMessage || customerError})`
+              : ''
+          }.`,
+        });
+      }
+
       focusSearchInput();
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleDownloadPosOrderImage = async (targetOrder?: OrderRecord) => {
-    if (isExportingImage || (!targetOrder && isSubmitting)) return;
-    if (!targetOrder && activeTab.items.length === 0) {
-      setSubmitMessage({
-        type: 'error',
-        text: 'Đơn hàng đang trống. Vui lòng chọn ít nhất 1 sản phẩm trước khi tải ảnh.',
-      });
-      return;
-    }
-
-    setIsExportingImage(true);
-    if (!targetOrder) {
-      setSubmitMessage(null);
-    }
-    try {
-      const orderForImage: OrderRecord =
-        targetOrder ??
-        (() => {
-          const draftOrder = buildOrderRecordFromPosTab(activeTab, {
-            markConfirmedAndPaid: false,
-          });
-          return {
-            ...draftOrder,
-            paidAmount: draftOrder.isPaid
-              ? draftOrder.total
-              : activeSourceOrder
-                ? Math.min(draftOrder.total, getOrderPaidAmount(activeSourceOrder))
-                : 0,
-          };
-        })();
-      const imageMode = resolveOrderDocumentMode(orderForImage.isDelivered);
-      const docLabel = imageMode === 'invoice' ? 'hóa đơn' : 'đơn đặt hàng';
-      const exportResult = await downloadOrderReceiptImage(
-        orderForImage,
-        shopSettings,
-        imageMode,
-      );
-      if (!exportResult.ok) {
-        setSubmitMessage({
-          type: 'error',
-          text: exportResult.errorMessage ?? `Không thể tạo ảnh ${docLabel}.`,
-        });
-        return;
-      }
-      setSubmitMessage({
-        type: 'success',
-        text: `Đã tải ảnh ${docLabel} ${orderForImage.orderCode} (${exportResult.fileName}, khổ bill nhiệt 80mm kèm mã QR).`,
-      });
-    } catch (error) {
-      setSubmitMessage({
-        type: 'error',
-        text:
-          error instanceof Error
-            ? `Không thể tạo ảnh đơn hàng: ${error.message}`
-            : 'Không thể tạo ảnh đơn hàng.',
-      });
-    } finally {
-      setIsExportingImage(false);
-    }
-  };
-
-  const handleSubmitTabOrder = async (
-    markConfirmedAndPaid: boolean,
-    e?: FormEvent,
-  ) => {
-    e?.preventDefault();
-    if (isSubmitting) return;
+  const handleSaveAndDownloadImageAndClose = async () => {
+    if (isExportingImage || isSubmitting) return;
     if (activeTab.items.length === 0) {
       setSubmitMessage({
         type: 'error',
-        text: 'Đơn hàng đang trống. Vui lòng chọn ít nhất 1 sản phẩm.',
+        text: 'Đơn hàng đang trống. Vui lòng chọn ít nhất 1 sản phẩm trước khi tải ảnh.',
       });
       return;
     }
@@ -941,15 +958,24 @@ export function StaffPosPanel({
       return;
     }
 
-    setIsSubmitting(true);
+    setIsExportingImage(true);
     setSubmitMessage(null);
     try {
       const { tabWithCustomer, customerError } =
         await persistPosCustomerForTab(activeTab);
 
-      const orderRecord = buildOrderRecordFromPosTab(tabWithCustomer, {
-        markConfirmedAndPaid,
+      const draftOrder = buildOrderRecordFromPosTab(tabWithCustomer, {
+        markConfirmedAndPaid: false,
       });
+      const orderRecord: OrderRecord = {
+        ...draftOrder,
+        paidAmount: draftOrder.isPaid
+          ? draftOrder.total
+          : activeSourceOrder
+            ? Math.min(draftOrder.total, getOrderPaidAmount(activeSourceOrder))
+            : 0,
+      };
+
       const isEditingExistingOrder = Boolean(
         tabWithCustomer.sourceOrderCode && onUpdateOrder,
       );
@@ -962,11 +988,17 @@ export function StaffPosPanel({
       }
 
       const savedOrder = result.order ?? orderRecord;
-      const closedTabCode = savedOrder.orderCode || orderRecord.orderCode;
+      const finalOrderCode = savedOrder.orderCode || orderRecord.orderCode;
+      const exportResult = await downloadOrderReceiptImage(
+        savedOrder,
+        shopSettings,
+        'invoice',
+      );
+
       const now = new Date();
       const nextSeq = getNextDailyOrderSequence(orders, now, [
         ...tabs.map((t) => t.orderCode),
-        closedTabCode,
+        finalOrderCode,
       ]);
       const nextState = closePosTab(tabs, activeTab.id, activeTab.id, now, nextSeq);
       setTabs(nextState.tabs);
@@ -976,36 +1008,96 @@ export function StaffPosPanel({
       setProductQuery('');
       setCategoryFilter('all');
       setIsMobileFilterOpen(false);
+      setIsMobileQrOpen(false);
 
-      if (result.synced) {
+      if (!exportResult.ok) {
+        setSubmitMessage({
+          type: 'warning',
+          text: `Đã lưu đơn ${finalOrderCode} nhưng không thể tạo ảnh hóa đơn (${exportResult.errorMessage ?? 'lỗi trình duyệt'}).`,
+        });
+      } else if (result.synced) {
         setSubmitMessage({
           type: 'success',
-          text: isEditingExistingOrder
-            ? `Đã cập nhật & ${markConfirmedAndPaid ? 'hoàn tất (Đã thu tiền mặt)' : 'lưu'} đơn ${closedTabCode} (${formatVnd(savedOrder.total)}).`
-            : markConfirmedAndPaid
-              ? `Đã lưu khách & thu tiền mặt hoàn tất đơn ${closedTabCode} (${formatVnd(savedOrder.total)}).`
-              : `Đã lưu khách & tạo đơn ${closedTabCode} (${formatVnd(savedOrder.total)}) ở trạng thái Chờ xử lý.`,
+          text: `Đã tải ảnh hóa đơn ${finalOrderCode} (${exportResult.fileName}), lưu đơn và chuyển sang đơn mới.`,
         });
       } else {
         setSubmitMessage({
           type: 'warning',
-          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã tạo'} đơn ${closedTabCode} trên máy nhưng chưa đồng bộ Supabase${
+          text: `Đã tải ảnh hóa đơn ${finalOrderCode} (${exportResult.fileName}) và lưu tạm trên máy nhưng chưa đồng bộ Supabase${
             result.errorMessage || customerError
               ? ` (${result.errorMessage || customerError})`
               : ''
           }.`,
         });
       }
-
-      if (!markConfirmedAndPaid) {
-        setPostSaveOrderPrompt(savedOrder);
-      } else {
-        focusSearchInput();
-      }
+      focusSearchInput();
+    } catch (error) {
+      setSubmitMessage({
+        type: 'error',
+        text:
+          error instanceof Error
+            ? `Không thể tạo ảnh hóa đơn: ${error.message}`
+            : 'Không thể tạo ảnh hóa đơn.',
+      });
     } finally {
-      setIsSubmitting(false);
+      setIsExportingImage(false);
     }
   };
+
+  const shortcutActionsRef = useRef<{
+    focusSearch: () => void;
+    focusCustomer: () => void;
+    save: () => void;
+    cash: () => void;
+    transfer: () => void;
+  }>({
+    focusSearch: () => {},
+    focusCustomer: () => {},
+    save: () => {},
+    cash: () => {},
+    transfer: () => {},
+  });
+
+  shortcutActionsRef.current = {
+    focusSearch: focusSearchInput,
+    focusCustomer: () => {
+      customerNameInputRef.current?.focus();
+      setShowCustomerDropdown(true);
+    },
+    save: () => {
+      void handleCompleteOrSaveOrder('save');
+    },
+    cash: () => {
+      void handleCompleteOrSaveOrder('cash');
+    },
+    transfer: () => {
+      void handleCompleteOrSaveOrder('transfer');
+    },
+  };
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (pendingDeleteOrder) return;
+      if (event.key === 'F2') {
+        event.preventDefault();
+        shortcutActionsRef.current.focusSearch();
+      } else if (event.key === 'F4') {
+        event.preventDefault();
+        shortcutActionsRef.current.focusCustomer();
+      } else if (event.key === 'F8') {
+        event.preventDefault();
+        shortcutActionsRef.current.save();
+      } else if (event.key === 'F9') {
+        event.preventDefault();
+        shortcutActionsRef.current.cash();
+      } else if (event.key === 'F10') {
+        event.preventDefault();
+        shortcutActionsRef.current.transfer();
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [pendingDeleteOrder]);
 
   return (
     <div id="staff-pos-workspace" className="space-y-4">
@@ -1560,10 +1652,10 @@ export function StaffPosPanel({
           </div>
         </div>
 
-        {/* Right column: Active tab draft form + Incomplete orders queue below */}
+        {/* Right column: Active tab draft form + Recent orders queue below */}
         <div className="lg:col-span-5 space-y-5">
         <form
-          onSubmit={(e) => void handleSubmitTabOrder(true, e)}
+          onSubmit={(e) => void handleCompleteOrSaveOrder('cash', e)}
           noValidate
           className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
         >
@@ -1710,189 +1802,233 @@ export function StaffPosPanel({
             </ul>
           )}
 
-          {/* Order-level Discount & Summary */}
-          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-sm">
-            <div className="flex items-center justify-between text-slate-600">
-              <span>Tạm tính ({totals.itemCount} món)</span>
-              <span className="font-semibold text-slate-900 tabular-nums">
-                {formatVnd(totals.subtotal)}
-              </span>
-            </div>
+          {/* Order-level Discount & Extra Fees (collapsible unless active) & Summary */}
+          {(() => {
+            const hasAdjustments =
+              totals.discountAmount > 0 ||
+              normalizeExtraFees(activeTab.extraFees).length > 0;
+            const isAdjustmentsOpen =
+              Boolean(showAdjustmentsByTab[activeTab.id]) || hasAdjustments;
 
-            <div className="space-y-1.5 pt-2 border-t border-slate-200">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-700">
-                  Giảm giá toàn đơn
-                </span>
-                {totals.discountAmount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => handleDiscountAmountChange('0')}
-                    className="text-xs font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
-                  >
-                    Đặt lại 0đ
-                  </button>
-                )}
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label
-                    htmlFor="pos-discount-percent"
-                    className="block text-[11px] text-slate-500 mb-1"
-                  >
-                    Giảm (%)
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="pos-discount-percent"
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.5"
-                      disabled={totals.subtotal <= 0}
-                      value={activeTab.discountPercent || ''}
-                      placeholder="0"
-                      onChange={(e) => handleDiscountPercentChange(e.target.value)}
-                      className="w-full min-h-[38px] pl-2.5 pr-7 py-1.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
-                    />
-                    <Percent
-                      className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                      aria-hidden="true"
-                    />
+            return (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5 text-sm">
+                <div className="flex items-center justify-between gap-2 text-slate-600">
+                  <span>Tạm tính ({totals.itemCount} món)</span>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      data-testid="pos-toggle-adjustments"
+                      aria-expanded={isAdjustmentsOpen}
+                      onClick={() =>
+                        setShowAdjustmentsByTab((prev) => ({
+                          ...prev,
+                          [activeTab.id]: !isAdjustmentsOpen,
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
+                    >
+                      <span>{isAdjustmentsOpen ? 'Ẩn giảm giá/phí' : '+ Giảm giá / Phụ phí'}</span>
+                      {isAdjustmentsOpen ? (
+                        <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                      )}
+                    </button>
+                    <span className="font-semibold text-slate-900 tabular-nums">
+                      {formatVnd(totals.subtotal)}
+                    </span>
                   </div>
                 </div>
-                <div>
-                  <label
-                    htmlFor="pos-discount-amount"
-                    className="block text-[11px] text-slate-500 mb-1"
-                  >
-                    Giảm (đ)
-                  </label>
-                  <input
-                    id="pos-discount-amount"
-                    type="number"
-                    min="0"
-                    max={totals.subtotal}
-                    step="1000"
-                    disabled={totals.subtotal <= 0}
-                    value={activeTab.discountAmount || ''}
-                    placeholder="0"
-                    onChange={(e) => handleDiscountAmountChange(e.target.value)}
-                    className="w-full min-h-[38px] px-2.5 py-1.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
-                  />
-                </div>
-              </div>
-            </div>
 
-            {/* Order-level Extra Fees (phụ phí) */}
-            <div className="space-y-2 pt-2 border-t border-slate-200">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-700">
-                  Phụ phí đơn hàng
-                </span>
-                {totals.extraFeeTotal > 0 && (
-                  <span className="text-xs font-semibold text-blue-700 tabular-nums">
-                    +{formatVnd(totals.extraFeeTotal)}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {EXTRA_FEE_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => handleAddPresetFee(preset)}
-                    className="px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-blue-50 hover:text-blue-700 border border-slate-300 rounded-md transition-colors cursor-pointer"
-                  >
-                    + {preset}
-                  </button>
-                ))}
-              </div>
-
-              {normalizeExtraFees(activeTab.extraFees).length > 0 && (
-                <div className="space-y-1.5">
-                  {normalizeExtraFees(activeTab.extraFees).map((fee, idx) => (
-                    <div
-                      key={`${fee.label}-${idx}`}
-                      className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5"
-                    >
-                      <span className="text-xs font-medium text-slate-800 flex-1 truncate">
-                        {fee.label}
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="1000"
-                        aria-label={`Số tiền phụ phí ${fee.label}`}
-                        value={fee.amount || ''}
-                        placeholder="0"
-                        onChange={(e) => handleUpdateFeeAmount(idx, e.target.value)}
-                        className="w-24 px-2 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-2 focus:outline-blue-700 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                      />
-                      <span className="text-[11px] text-slate-400">đ</span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveFee(idx)}
-                        aria-label={`Xóa phụ phí ${fee.label}`}
-                        className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
+                {isAdjustmentsOpen && (
+                  <>
+                    <div className="space-y-1.5 pt-2 border-t border-slate-200">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-700">
+                          Giảm giá toàn đơn
+                        </span>
+                        {totals.discountAmount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleDiscountAmountChange('0')}
+                            className="text-xs font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
+                          >
+                            Đặt lại 0đ
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label
+                            htmlFor="pos-discount-percent"
+                            className="block text-[11px] text-slate-500 mb-1"
+                          >
+                            Giảm (%)
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="pos-discount-percent"
+                              type="number"
+                              min="0"
+                              max="100"
+                              step="0.5"
+                              disabled={totals.subtotal <= 0}
+                              value={activeTab.discountPercent || ''}
+                              placeholder="0"
+                              onChange={(e) => handleDiscountPercentChange(e.target.value)}
+                              className="w-full min-h-[38px] pl-2.5 pr-7 py-1.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                            />
+                            <Percent
+                              className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                              aria-hidden="true"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="pos-discount-amount"
+                            className="block text-[11px] text-slate-500 mb-1"
+                          >
+                            Giảm (đ)
+                          </label>
+                          <input
+                            id="pos-discount-amount"
+                            type="number"
+                            min="0"
+                            max={totals.subtotal}
+                            step="1000"
+                            disabled={totals.subtotal <= 0}
+                            value={activeTab.discountAmount || ''}
+                            placeholder="0"
+                            onChange={(e) => handleDiscountAmountChange(e.target.value)}
+                            className="w-full min-h-[38px] px-2.5 py-1.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                          />
+                        </div>
+                      </div>
                     </div>
-                  ))}
+
+                    {/* Order-level Extra Fees (phụ phí) */}
+                    <div className="space-y-2 pt-2 border-t border-slate-200">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-700">
+                          Phụ phí đơn hàng
+                        </span>
+                        {totals.extraFeeTotal > 0 && (
+                          <span className="text-xs font-semibold text-blue-700 tabular-nums">
+                            +{formatVnd(totals.extraFeeTotal)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {EXTRA_FEE_PRESETS.map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => handleAddPresetFee(preset)}
+                            className="px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-blue-50 hover:text-blue-700 border border-slate-300 rounded-md transition-colors cursor-pointer"
+                          >
+                            + {preset}
+                          </button>
+                        ))}
+                      </div>
+
+                      {normalizeExtraFees(activeTab.extraFees).length > 0 && (
+                        <div className="space-y-1.5">
+                          {normalizeExtraFees(activeTab.extraFees).map((fee, idx) => (
+                            <div
+                              key={`${fee.label}-${idx}`}
+                              className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5"
+                            >
+                              <span className="text-xs font-medium text-slate-800 flex-1 truncate">
+                                {fee.label}
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="1000"
+                                aria-label={`Số tiền phụ phí ${fee.label}`}
+                                value={fee.amount || ''}
+                                placeholder="0"
+                                onChange={(e) => handleUpdateFeeAmount(idx, e.target.value)}
+                                className="w-24 px-2 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-2 focus:outline-blue-700 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              />
+                              <span className="text-[11px] text-slate-400">đ</span>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveFee(idx)}
+                                aria-label={`Xóa phụ phí ${fee.label}`}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-12 gap-1.5 items-center">
+                        <input
+                          type="text"
+                          value={customFeeLabel}
+                          onChange={(e) => setCustomFeeLabel(e.target.value)}
+                          placeholder="Tên phụ phí khác..."
+                          aria-label="Tên phụ phí khác"
+                          className="col-span-6 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          step="1000"
+                          value={customFeeAmount}
+                          onChange={(e) => setCustomFeeAmount(e.target.value)}
+                          placeholder="Số tiền"
+                          aria-label="Số tiền phụ phí khác"
+                          className="col-span-4 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddCustomFee}
+                          aria-label="Thêm phụ phí"
+                          className="col-span-2 min-h-[34px] inline-flex items-center justify-center text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {totals.discountAmount > 0 && (
+                  <div className="flex items-center justify-between text-xs text-emerald-700 pt-0.5">
+                    <span>Giảm giá ({activeTab.discountPercent}%)</span>
+                    <span className="font-semibold tabular-nums">
+                      -{formatVnd(totals.discountAmount)}
+                    </span>
+                  </div>
+                )}
+
+                {totals.extraFeeTotal > 0 && (
+                  <div className="flex items-center justify-between text-xs text-slate-600 pt-0.5">
+                    <span>Tổng phụ phí</span>
+                    <span className="font-semibold text-slate-900 tabular-nums">
+                      +{formatVnd(totals.extraFeeTotal)}
+                    </span>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">Tổng thanh toán</span>
+                  <span
+                    data-testid="pos-order-total"
+                    className="font-display text-lg font-bold text-blue-700 tabular-nums"
+                  >
+                    {formatVnd(totals.total)}
+                  </span>
                 </div>
-              )}
-
-              <div className="grid grid-cols-12 gap-1.5 items-center">
-                <input
-                  type="text"
-                  value={customFeeLabel}
-                  onChange={(e) => setCustomFeeLabel(e.target.value)}
-                  placeholder="Tên phụ phí khác..."
-                  aria-label="Tên phụ phí khác"
-                  className="col-span-6 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
-                />
-                <input
-                  type="number"
-                  min="0"
-                  step="1000"
-                  value={customFeeAmount}
-                  onChange={(e) => setCustomFeeAmount(e.target.value)}
-                  placeholder="Số tiền"
-                  aria-label="Số tiền phụ phí khác"
-                  className="col-span-4 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddCustomFee}
-                  aria-label="Thêm phụ phí"
-                  className="col-span-2 min-h-[34px] inline-flex items-center justify-center text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
               </div>
-            </div>
-
-            {totals.extraFeeTotal > 0 && (
-              <div className="flex items-center justify-between text-xs text-slate-600 pt-1">
-                <span>Tổng phụ phí</span>
-                <span className="font-semibold text-slate-900 tabular-nums">
-                  +{formatVnd(totals.extraFeeTotal)}
-                </span>
-              </div>
-            )}
-
-            <div className="pt-2.5 border-t border-slate-200 flex items-center justify-between">
-              <span className="font-semibold text-slate-900">Tổng thanh toán</span>
-              <span
-                data-testid="pos-order-total"
-                className="font-display text-lg font-bold text-blue-700 tabular-nums"
-              >
-                {formatVnd(totals.total)}
-              </span>
-            </div>
-          </div>
+            );
+          })()}
 
           {/* Merged Customer Name Combobox + Phone + Delivery Address + Payment */}
           <div className="space-y-3">
@@ -1973,6 +2109,7 @@ export function StaffPosPanel({
                 <div className="relative">
                   <input
                     id="pos-customer-name"
+                    ref={customerNameInputRef}
                     type="text"
                     autoComplete="off"
                     role="combobox"
@@ -1990,6 +2127,7 @@ export function StaffPosPanel({
                         ...tab,
                         customerId: null,
                         customerName: nextName,
+                        orderCode: syncPosTabOrderCodeWithCustomer(tab, nextName),
                         address:
                           !isAddrEdited && !tab.sourceOrderCode
                             ? nextName
@@ -2204,56 +2342,43 @@ export function StaffPosPanel({
               />
             </div>
 
-            <div>
-              <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                Hình thức thanh toán
-              </span>
-              <div className="grid grid-cols-2 gap-2">
-                {(
-                  [
-                    { id: 'transfer', label: 'Chuyển khoản QR Code' },
-                    { id: 'cash', label: 'Tiền mặt' },
-                  ] as Array<{ id: PaymentMethod; label: string }>
-                ).map((option) => {
-                  const isMethodActive =
-                    option.id === 'cash'
-                      ? isCashPaymentMethod(activeTab.paymentMethod)
-                      : !isCashPaymentMethod(activeTab.paymentMethod);
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      onClick={() =>
-                        updateActiveTab((tab) => ({
-                          ...tab,
-                          paymentMethod: option.id,
-                        }))
-                      }
-                      className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                        isMethodActive
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                      }`}
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
+            {/* Large receipt-style QR (collapsible on mobile, always expanded on md+) */}
+            <div className="pt-1 space-y-2">
+              <button
+                type="button"
+                data-testid="pos-mobile-qr-toggle"
+                aria-expanded={isMobileQrOpen}
+                onClick={() => setIsMobileQrOpen((prev) => !prev)}
+                className="md:hidden w-full flex items-center justify-between gap-2 min-h-[40px] px-3 py-2 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <QrCode className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {isMobileQrOpen
+                      ? 'Thu gọn mã QR chuyển khoản'
+                      : `Hiện mã QR chuyển khoản (${formatVnd(totals.total)})`}
+                  </span>
+                </span>
+                {isMobileQrOpen ? (
+                  <ChevronUp className="w-4 h-4 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+                )}
+              </button>
+
+              <div className={`${isMobileQrOpen ? 'block' : 'hidden'} md:block`}>
+                <BankTransferQR
+                  amount={totals.total}
+                  orderId={activeTab.orderCode}
+                  bankName={shopSettings.bankName}
+                  bankBin={shopSettings.bankBin}
+                  accountNumber={shopSettings.bankAccountNumber}
+                  accountName={shopSettings.bankAccountName}
+                />
               </div>
             </div>
 
-            <div className="pt-1">
-              <BankTransferQR
-                amount={totals.total}
-                orderId={activeTab.orderCode}
-                bankName={shopSettings.bankName}
-                bankBin={shopSettings.bankBin}
-                accountNumber={shopSettings.bankAccountNumber}
-                accountName={shopSettings.bankAccountName}
-              />
-            </div>
-
-            {/* Quick confirmation, payment collection & delivery toggles */}
+            {/* Quick confirmation, delivery & payment collection toggles */}
             {(() => {
               const isConfirmedNow = Boolean(activeTab.isConfirmed);
               const isCashCollected =
@@ -2267,7 +2392,7 @@ export function StaffPosPanel({
               return (
                 <div className="pt-2 border-t border-slate-200 space-y-2">
                   <span className="block text-xs font-medium text-slate-700">
-                    Tình trạng xử lý đơn (Đủ 3 bước = Hoàn tất)
+                    Tình trạng xử lý đơn
                   </span>
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -2287,7 +2412,7 @@ export function StaffPosPanel({
                     >
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>
-                        {isConfirmedNow ? 'Đã xác nhận đơn' : 'Chưa xác nhận'}
+                        {isConfirmedNow ? 'Đã xác nhận' : 'Chưa xác nhận'}
                       </span>
                     </button>
 
@@ -2295,10 +2420,14 @@ export function StaffPosPanel({
                       type="button"
                       aria-pressed={isDeliveredNow}
                       onClick={() =>
-                        updateActiveTab((tab) => ({
-                          ...tab,
-                          isDelivered: !isDeliveredNow,
-                        }))
+                        updateActiveTab((tab) => {
+                          const nextDelivered = !isDeliveredNow;
+                          return {
+                            ...tab,
+                            isDelivered: nextDelivered,
+                            isConfirmed: nextDelivered ? true : tab.isConfirmed,
+                          };
+                        })
                       }
                       className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                         isDeliveredNow
@@ -2308,9 +2437,7 @@ export function StaffPosPanel({
                     >
                       <Truck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>
-                        {isDeliveredNow
-                          ? 'Đã nhận hàng'
-                          : 'Cần giao hàng'}
+                        {isDeliveredNow ? 'Đã nhận hàng' : 'Cần giao hàng'}
                       </span>
                     </button>
                   </div>
@@ -2323,7 +2450,12 @@ export function StaffPosPanel({
                         updateActiveTab((tab) =>
                           isCashCollected
                             ? { ...tab, isPaid: false }
-                            : { ...tab, isPaid: true, paymentMethod: 'cash' },
+                            : {
+                                ...tab,
+                                isPaid: true,
+                                paymentMethod: 'cash',
+                                isConfirmed: true,
+                              },
                         )
                       }
                       className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
@@ -2345,7 +2477,12 @@ export function StaffPosPanel({
                         updateActiveTab((tab) =>
                           isTransferCollected
                             ? { ...tab, isPaid: false }
-                            : { ...tab, isPaid: true, paymentMethod: 'transfer' },
+                            : {
+                                ...tab,
+                                isPaid: true,
+                                paymentMethod: 'transfer',
+                                isConfirmed: true,
+                              },
                         )
                       }
                       className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
@@ -2390,22 +2527,11 @@ export function StaffPosPanel({
             })()}
           </div>
 
-          {/* Print (hidden on narrow screen), receipt image download, save & complete actions */}
-          <div className="pt-2 border-t border-slate-200 grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              disabled={isSubmitting || activeTab.items.length === 0}
-              onClick={() => void handlePrintPosOrder()}
-              title={
-                activeTab.isDelivered
-                  ? 'Đã nhận hàng: Tự động lưu, in hóa đơn & chuyển sang đơn khác'
-                  : 'Chưa nhận hàng: Tự động lưu, in đơn đặt hàng & chuyển sang đơn khác'
-              }
-              className="hidden md:inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 text-xs sm:text-sm font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>In đơn hàng</span>
-            </button>
+          {/* 4 Checkout Action Buttons (sticky on mobile, in-flow on desktop) */}
+          <div
+            data-testid="pos-action-bar"
+            className="sticky bottom-2 z-30 lg:static bg-white/95 backdrop-blur-xs lg:bg-transparent border border-slate-200 lg:border-0 lg:border-t lg:border-slate-200 rounded-xl lg:rounded-none p-2.5 lg:p-0 lg:pt-2.5 shadow-lg lg:shadow-none grid grid-cols-2 gap-2"
+          >
             <button
               type="button"
               disabled={
@@ -2413,193 +2539,373 @@ export function StaffPosPanel({
                 isExportingImage ||
                 activeTab.items.length === 0
               }
-              onClick={() => void handleDownloadPosOrderImage()}
-              title={
-                activeTab.isDelivered
-                  ? 'Đã nhận hàng: Tải ảnh hóa đơn'
-                  : 'Chưa nhận hàng: Tải ảnh đơn đặt hàng'
-              }
-              className="col-span-1 inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+              onClick={() => void handleSaveAndDownloadImageAndClose()}
+              title="Lưu đơn hàng, tải ảnh hóa đơn & chuyển sang đơn mới"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               <ImageDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{isExportingImage ? 'Đang tạo ảnh...' : 'Tải ảnh'}</span>
+              <span>{isExportingImage ? 'Đang tải ảnh...' : 'Tải ảnh'}</span>
             </button>
+
             <button
               type="button"
-              disabled={isSubmitting || activeTab.items.length === 0}
-              onClick={() => void handleSubmitTabOrder(false)}
-              className="col-span-1 min-h-[40px] px-3 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+              disabled={
+                isSubmitting ||
+                isExportingImage ||
+                activeTab.items.length === 0
+              }
+              onClick={() => void handleCompleteOrSaveOrder('save')}
+              title="Lưu theo tình trạng hiện tại, tự động in hóa đơn (trên máy tính) & chuyển sang đơn mới (F8)"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
-              {activeTab.sourceOrderCode ||
-              activeTab.isConfirmed ||
-              activeTab.isPaid ||
-              activeTab.isDelivered
-                ? 'Lưu theo trạng thái'
-                : 'Lưu đơn'}
+              <Printer className="hidden md:inline w-3.5 h-3.5 shrink-0 text-slate-600" aria-hidden="true" />
+              <span>Lưu đơn hàng</span>
+              <span className="hidden md:inline text-[10px] font-mono text-slate-500">
+                (F8)
+              </span>
             </button>
+
             <button
               type="submit"
-              disabled={isSubmitting || activeTab.items.length === 0}
-              className="col-span-2 md:col-span-1 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+              disabled={
+                isSubmitting ||
+                isExportingImage ||
+                activeTab.items.length === 0
+              }
+              title="Đánh dấu Đã thu tiền mặt, Đã giao & hoàn thành, in hóa đơn (trên máy tính) & chuyển sang đơn mới (F9)"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-2.5 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
             >
-              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>
-                {isSubmitting ? 'Đang lưu...' : 'Thu tiền & Hoàn tất'}
+              <Banknote className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {isSubmitting ? 'Đang lưu...' : 'Thu tiền mặt & hoàn thành'}
+              </span>
+              <span className="hidden md:inline text-[10px] font-mono text-emerald-100 shrink-0">
+                (F9)
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={
+                isSubmitting ||
+                isExportingImage ||
+                activeTab.items.length === 0
+              }
+              onClick={() => void handleCompleteOrSaveOrder('transfer')}
+              title="Đánh dấu Đã chuyển khoản, Đã giao & hoàn thành, in hóa đơn (trên máy tính) & chuyển sang đơn mới (F10)"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-2.5 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <QrCode className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {isSubmitting ? 'Đang lưu...' : 'Nhận chuyển khoản & hoàn thành'}
+              </span>
+              <span className="hidden md:inline text-[10px] font-mono text-blue-100 shrink-0">
+                (F10)
               </span>
             </button>
           </div>
         </form>
 
-        {/* Incomplete orders queue for quick tab switching */}
+        {/* Recent orders queue: 1) Incomplete orders + 2) Last 5 completed orders */}
         <section
-          aria-label="Danh sách đơn hàng chưa hoàn tất"
-          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3"
+          aria-label="Danh sách đơn hàng gần đây"
+          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
         >
           <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
             <div>
               <h3 className="font-display text-sm sm:text-base font-bold text-slate-900">
-                Đơn hàng chưa hoàn tất
+                Đơn hàng gần đây
               </h3>
               <p className="text-[11px] text-slate-500">
-                Chọn đơn để mở nhanh sang tab xử lý xác nhận, giao hàng hoặc thu tiền
+                Chọn đơn để mở nhanh sang tab xử lý hoặc xem lại 5 đơn vừa hoàn tất
               </p>
             </div>
             <span className="font-mono text-xs font-bold text-slate-700 tabular-nums shrink-0">
-              {totalIncompleteOrderCount} đơn
+              {totalIncompleteOrderCount} chưa xong
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: 'all', label: 'Tất cả' },
-                { id: 'unconfirmed', label: 'Chờ xác nhận' },
-                { id: 'undelivered', label: 'Chờ giao' },
-                { id: 'unpaid', label: 'Chưa thu tiền' },
-              ] as Array<{ id: PosIncompleteOrderFilter; label: string }>
-            ).map((opt) => {
-              const isSelected = incompleteOrderFilter === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setIncompleteOrderFilter(opt.id)}
-                  aria-pressed={isSelected}
-                  className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
-                    isSelected
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          {/* Part 1: Incomplete orders */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                1. Chưa hoàn tất ({totalIncompleteOrderCount})
+              </h4>
+            </div>
 
-          <div className="relative">
-            <label htmlFor="pos-incomplete-order-search" className="sr-only">
-              Tìm đơn hàng chưa hoàn tất
-            </label>
-            <Search
-              className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              id="pos-incomplete-order-search"
-              type="search"
-              value={incompleteOrderQuery}
-              onChange={(e) => setIncompleteOrderQuery(e.target.value)}
-              placeholder="Tìm mã đơn, tên khách, SĐT..."
-              className="w-full min-h-[38px] pl-8 pr-8 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
-            />
-            {incompleteOrderQuery && (
-              <button
-                type="button"
-                onClick={() => setIncompleteOrderQuery('')}
-                aria-label="Xóa tìm kiếm đơn chưa hoàn tất"
-                className="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 rounded cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-            )}
-          </div>
-
-          <div
-            data-testid="pos-incomplete-orders-list"
-            className="border border-slate-200 rounded-lg divide-y divide-slate-200 max-h-[360px] overflow-y-auto"
-          >
-            {incompleteOrders.length === 0 ? (
-              <div className="py-6 px-3 text-center text-xs text-slate-500">
-                {totalIncompleteOrderCount === 0
-                  ? 'Tất cả đơn hàng hiện đã hoàn tất.'
-                  : 'Không có đơn chưa hoàn tất khớp bộ lọc.'}
-              </div>
-            ) : (
-              incompleteOrders.map((order) => {
-                const openedTabIndex = tabs.findIndex(
-                  (t) =>
-                    (t.sourceOrderCode &&
-                      t.sourceOrderCode === order.orderCode) ||
-                    t.orderCode === order.orderCode,
-                );
-                const isAlreadyOpen = openedTabIndex >= 0;
-                const isCurrentlyViewing =
-                  isAlreadyOpen && tabs[openedTabIndex]?.id === activeTab.id;
-                const remainingDebt = getOrderRemainingDebt(order);
-                const paidAmount = getOrderPaidAmount(order);
-
-                const missingSteps: string[] = [];
-                if (!order.isConfirmed) missingSteps.push('Chưa xác nhận');
-                if (!order.isDelivered) missingSteps.push('Chưa giao');
-                if (!order.isPaid) {
-                  missingSteps.push(
-                    paidAmount > 0
-                      ? `Còn nợ ${formatVnd(remainingDebt)}`
-                      : 'Chưa thu tiền',
-                  );
-                }
-
-                const trimmedAddress = (order.address ?? '').trim();
-                const isStorefront = isStorefrontSelfOrder(order);
-                const isUrgentStorefront =
-                  isStorefront &&
-                  !order.isConfirmed &&
-                  order.status !== 'cancelled';
-
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: 'Tất cả' },
+                  { id: 'unconfirmed', label: 'Chờ xác nhận' },
+                  { id: 'undelivered', label: 'Chờ giao' },
+                  { id: 'unpaid', label: 'Chưa thu tiền' },
+                ] as Array<{ id: PosIncompleteOrderFilter; label: string }>
+              ).map((opt) => {
+                const isSelected = incompleteOrderFilter === opt.id;
                 return (
-                  <div
-                    key={order.id ?? order.orderCode}
-                    data-storefront-order={isStorefront ? 'true' : 'false'}
-                    className={`px-2.5 sm:px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
-                      isCurrentlyViewing
-                        ? isStorefront
-                          ? 'border-l-4 border-l-orange-500 bg-blue-50/70'
-                          : 'bg-blue-50/70'
-                        : isUrgentStorefront
-                          ? 'border-l-4 border-l-orange-500 bg-orange-50/85 hover:bg-orange-100/70'
-                          : isStorefront
-                            ? 'border-l-4 border-l-orange-300 bg-orange-50/40 hover:bg-orange-50/70'
-                            : 'hover:bg-slate-50'
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setIncompleteOrderFilter(opt.id)}
+                    aria-pressed={isSelected}
+                    className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                      isSelected
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
                     }`}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
-                          {isStorefront && (
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded shrink-0 ${
-                                isUrgentStorefront
-                                  ? 'bg-orange-600 text-white'
-                                  : 'bg-orange-100 text-orange-900 border border-orange-300'
-                              }`}
-                            >
-                              <ShoppingBag className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                              <span>
-                                {isUrgentStorefront ? 'Khách tự đặt · Mới' : 'Khách tự đặt'}
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="relative">
+              <label htmlFor="pos-incomplete-order-search" className="sr-only">
+                Tìm đơn hàng chưa hoàn tất
+              </label>
+              <Search
+                className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                id="pos-incomplete-order-search"
+                type="search"
+                value={incompleteOrderQuery}
+                onChange={(e) => setIncompleteOrderQuery(e.target.value)}
+                placeholder="Tìm mã đơn, tên khách, SĐT..."
+                className="w-full min-h-[38px] pl-8 pr-8 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700"
+              />
+              {incompleteOrderQuery && (
+                <button
+                  type="button"
+                  onClick={() => setIncompleteOrderQuery('')}
+                  aria-label="Xóa tìm kiếm đơn chưa hoàn tất"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div
+              data-testid="pos-incomplete-orders-list"
+              className="border border-slate-200 rounded-lg divide-y divide-slate-200 max-h-[320px] overflow-y-auto"
+            >
+              {incompleteOrders.length === 0 ? (
+                <div className="py-6 px-3 text-center text-xs text-slate-500">
+                  {totalIncompleteOrderCount === 0
+                    ? 'Tất cả đơn hàng hiện đã hoàn tất.'
+                    : 'Không có đơn chưa hoàn tất khớp bộ lọc.'}
+                </div>
+              ) : (
+                incompleteOrders.map((order) => {
+                  const openedTabIndex = tabs.findIndex(
+                    (t) =>
+                      (t.sourceOrderCode &&
+                        t.sourceOrderCode === order.orderCode) ||
+                      t.orderCode === order.orderCode,
+                  );
+                  const isAlreadyOpen = openedTabIndex >= 0;
+                  const isCurrentlyViewing =
+                    isAlreadyOpen && tabs[openedTabIndex]?.id === activeTab.id;
+                  const remainingDebt = getOrderRemainingDebt(order);
+                  const paidAmount = getOrderPaidAmount(order);
+
+                  const missingSteps: string[] = [];
+                  if (!order.isConfirmed) missingSteps.push('Chưa xác nhận');
+                  if (!order.isDelivered) missingSteps.push('Chưa giao');
+                  if (!order.isPaid) {
+                    missingSteps.push(
+                      paidAmount > 0
+                        ? `Còn nợ ${formatVnd(remainingDebt)}`
+                        : 'Chưa thu tiền',
+                    );
+                  }
+
+                  const trimmedAddress = (order.address ?? '').trim();
+                  const isStorefront = isStorefrontSelfOrder(order);
+                  const isUrgentStorefront =
+                    isStorefront &&
+                    !order.isConfirmed &&
+                    order.status !== 'cancelled';
+
+                  return (
+                    <div
+                      key={order.id ?? order.orderCode}
+                      data-storefront-order={isStorefront ? 'true' : 'false'}
+                      className={`px-2.5 sm:px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
+                        isCurrentlyViewing
+                          ? isStorefront
+                            ? 'border-l-4 border-l-orange-500 bg-blue-50/70'
+                            : 'bg-blue-50/70'
+                          : isUrgentStorefront
+                            ? 'border-l-4 border-l-orange-500 bg-orange-50/85 hover:bg-orange-100/70'
+                            : isStorefront
+                              ? 'border-l-4 border-l-orange-300 bg-orange-50/40 hover:bg-orange-50/70'
+                              : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                            {isStorefront && (
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded shrink-0 ${
+                                  isUrgentStorefront
+                                    ? 'bg-orange-600 text-white'
+                                    : 'bg-orange-100 text-orange-900 border border-orange-300'
+                                }`}
+                              >
+                                <ShoppingBag className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {isUrgentStorefront ? 'Khách tự đặt · Mới' : 'Khách tự đặt'}
+                                </span>
                               </span>
-                            </span>
-                          )}
+                            )}
+                            <p className="text-xs font-semibold text-slate-900 truncate min-w-0">
+                              {onViewCustomerOrderHistory ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onViewCustomerOrderHistory(order);
+                                  }}
+                                  title="Xem lịch sử mua hàng của khách hàng này"
+                                  className="font-semibold text-blue-800 hover:text-blue-900 hover:underline cursor-pointer"
+                                >
+                                  {order.customerName || 'Khách lẻ'}
+                                </button>
+                              ) : (
+                                <span>{order.customerName || 'Khách lẻ'}</span>
+                              )}
+                              {trimmedAddress && (
+                                <span className="font-normal text-slate-600">
+                                  {' · '}
+                                  {trimmedAddress}
+                                </span>
+                              )}
+                            </p>
+                          </div>
+                          <span className="font-mono text-xs font-bold text-slate-900 tabular-nums shrink-0">
+                            {formatVnd(order.total)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-500 truncate tabular-nums">
+                          {order.createdAt}
+                          {' · '}
+                          <span
+                            className={`font-medium ${
+                              isUrgentStorefront ? 'text-orange-800' : 'text-amber-800'
+                            }`}
+                          >
+                            {missingSteps.join(' · ')}
+                          </span>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = openOrderInPosTabs(
+                              tabs,
+                              activeTab.id,
+                              order,
+                            );
+                            setTabs(next.tabs);
+                            setActiveTabId(next.activeTabId);
+                            if (order.address.trim()) {
+                              setAddressManuallyEditedByTab((prev) => ({
+                                ...prev,
+                                [next.activeTabId]: true,
+                              }));
+                            }
+                            setPendingProduct(null);
+                            setPendingQtyInput('');
+                            setSubmitMessage({
+                              type: 'success',
+                              text: `Đã chuyển sang xử lý đơn ${order.orderCode}.`,
+                            });
+                          }}
+                          className={`min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            isCurrentlyViewing
+                              ? 'bg-blue-700 text-white border-blue-700'
+                              : isAlreadyOpen
+                                ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                : 'bg-white text-slate-800 border-slate-300 hover:border-blue-300 hover:bg-blue-50/60'
+                          }`}
+                        >
+                          {isCurrentlyViewing
+                            ? 'Đang mở'
+                            : isAlreadyOpen
+                              ? `Tab ${openedTabIndex + 1}`
+                              : 'Mở xử lý'}
+                        </button>
+
+                        {canDeleteOrders && onDeleteOrder && (
+                          <button
+                            type="button"
+                            disabled={isDeletingOrder}
+                            aria-label={`Xóa đơn ${order.orderCode}`}
+                            title={`Xóa đơn ${order.orderCode}`}
+                            onClick={() => setPendingDeleteOrder(order)}
+                            className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Xóa</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Part 2: 5 most recent completed orders */}
+          <div className="pt-3 border-t border-slate-200 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-bold uppercase tracking-wide text-emerald-800">
+                2. 5 đơn hàng đã hoàn tất gần đây
+              </h4>
+              <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                {recentCompletedOrders.length} đơn
+              </span>
+            </div>
+
+            <div
+              data-testid="pos-recent-completed-orders-list"
+              className="border border-slate-200 rounded-lg divide-y divide-slate-200"
+            >
+              {recentCompletedOrders.length === 0 ? (
+                <div className="py-4 px-3 text-center text-xs text-slate-500">
+                  Chưa có đơn hàng nào đã hoàn tất.
+                </div>
+              ) : (
+                recentCompletedOrders.map((order) => {
+                  const openedTabIndex = tabs.findIndex(
+                    (t) =>
+                      (t.sourceOrderCode &&
+                        t.sourceOrderCode === order.orderCode) ||
+                      t.orderCode === order.orderCode,
+                  );
+                  const isAlreadyOpen = openedTabIndex >= 0;
+                  const isCurrentlyViewing =
+                    isAlreadyOpen && tabs[openedTabIndex]?.id === activeTab.id;
+                  const trimmedAddress = (order.address ?? '').trim();
+
+                  return (
+                    <div
+                      key={`completed-${order.id ?? order.orderCode}`}
+                      className={`px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2 transition-colors ${
+                        isCurrentlyViewing ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
                           <p className="text-xs font-semibold text-slate-900 truncate min-w-0">
                             {onViewCustomerOrderHistory ? (
                               <button
@@ -2623,187 +2929,94 @@ export function StaffPosPanel({
                               </span>
                             )}
                           </p>
+                          <span className="font-mono text-xs font-bold text-emerald-700 tabular-nums shrink-0">
+                            {formatVnd(order.total)}
+                          </span>
                         </div>
-                        <span className="font-mono text-xs font-bold text-slate-900 tabular-nums shrink-0">
-                          {formatVnd(order.total)}
-                        </span>
+                        <p className="mt-0.5 text-[11px] text-slate-500 truncate tabular-nums">
+                          <span className="font-mono text-slate-700">{order.orderCode}</span>
+                          {' · '}
+                          {order.createdAt}
+                          {' · '}
+                          <span className="font-medium text-emerald-700">
+                            {getPaymentMethodLabel(order.paymentMethod)}
+                          </span>
+                        </p>
                       </div>
-                      <p className="mt-0.5 text-[11px] text-slate-500 truncate tabular-nums">
-                        {order.createdAt}
-                        {' · '}
-                        <span
-                          className={`font-medium ${
-                            isUrgentStorefront ? 'text-orange-800' : 'text-amber-800'
-                          }`}
-                        >
-                          {missingSteps.join(' · ')}
-                        </span>
-                      </p>
-                    </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = openOrderInPosTabs(
-                            tabs,
-                            activeTab.id,
-                            order,
-                          );
-                          setTabs(next.tabs);
-                          setActiveTabId(next.activeTabId);
-                          if (order.address.trim()) {
-                            setAddressManuallyEditedByTab((prev) => ({
-                              ...prev,
-                              [next.activeTabId]: true,
-                            }));
-                          }
-                          setPendingProduct(null);
-                          setPendingQtyInput('');
-                          setSubmitMessage({
-                            type: 'success',
-                            text: `Đã chuyển sang xử lý đơn ${order.orderCode}.`,
-                          });
-                        }}
-                        className={`min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                          isCurrentlyViewing
-                            ? 'bg-blue-700 text-white border-blue-700'
-                            : isAlreadyOpen
-                              ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
-                              : 'bg-white text-slate-800 border-slate-300 hover:border-blue-300 hover:bg-blue-50/60'
-                        }`}
-                      >
-                        {isCurrentlyViewing
-                          ? 'Đang mở'
-                          : isAlreadyOpen
-                            ? `Tab ${openedTabIndex + 1}`
-                            : 'Mở xử lý'}
-                      </button>
-
-                      {canDeleteOrders && onDeleteOrder && (
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          disabled={isDeletingOrder}
-                          aria-label={`Xóa đơn ${order.orderCode}`}
-                          title={`Xóa đơn ${order.orderCode}`}
-                          onClick={() => setPendingDeleteOrder(order)}
-                          className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          onClick={() => {
+                            const next = openOrderInPosTabs(
+                              tabs,
+                              activeTab.id,
+                              order,
+                            );
+                            setTabs(next.tabs);
+                            setActiveTabId(next.activeTabId);
+                            if (order.address.trim()) {
+                              setAddressManuallyEditedByTab((prev) => ({
+                                ...prev,
+                                [next.activeTabId]: true,
+                              }));
+                            }
+                            setPendingProduct(null);
+                            setPendingQtyInput('');
+                            setSubmitMessage({
+                              type: 'success',
+                              text: `Đã mở lại đơn ${order.orderCode} sang tab bán hàng.`,
+                            });
+                          }}
+                          className={`min-h-[32px] px-2 py-1 text-[11px] font-semibold rounded-lg border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            isCurrentlyViewing
+                              ? 'bg-blue-700 text-white border-blue-700'
+                              : isAlreadyOpen
+                                ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                : 'bg-white text-slate-800 border-slate-300 hover:border-blue-300 hover:bg-blue-50/60'
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                          <span>Xóa</span>
+                          {isCurrentlyViewing
+                            ? 'Đang mở'
+                            : isAlreadyOpen
+                              ? `Tab ${openedTabIndex + 1}`
+                              : 'Mở xử lý'}
                         </button>
-                      )}
+
+                        <button
+                          type="button"
+                          aria-label={`In hóa đơn ${order.orderCode}`}
+                          title={`In hóa đơn ${order.orderCode}`}
+                          onClick={() =>
+                            printOrderDocument(order, shopSettings, 'invoice')
+                          }
+                          className="hidden sm:inline-flex items-center justify-center w-8 h-8 text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shrink-0 cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+
+                        {canDeleteOrders && onDeleteOrder && (
+                          <button
+                            type="button"
+                            disabled={isDeletingOrder}
+                            aria-label={`Xóa đơn ${order.orderCode}`}
+                            title={`Xóa đơn ${order.orderCode}`}
+                            onClick={() => setPendingDeleteOrder(order)}
+                            className="inline-flex items-center justify-center w-8 h-8 text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })
-            )}
+                  );
+                })
+              )}
+            </div>
           </div>
         </section>
         </div>
       </div>
-
-      {postSaveOrderPrompt && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="pos-post-save-title"
-          data-testid="pos-post-save-prompt"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[2px] p-4"
-          onClick={() => {
-            setPostSaveOrderPrompt(null);
-            focusSearchInput();
-          }}
-        >
-          <div
-            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl p-5 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3
-                  id="pos-post-save-title"
-                  className="font-display text-base sm:text-lg font-bold text-slate-900"
-                >
-                  Đã lưu đơn {postSaveOrderPrompt.orderCode}
-                </h3>
-                <p className="mt-1 text-xs sm:text-sm text-slate-600">
-                  Tổng tiền:{' '}
-                  <strong className="text-slate-900 tabular-nums">
-                    {formatVnd(postSaveOrderPrompt.total)}
-                  </strong>
-                  {' · '}
-                  {postSaveOrderPrompt.isDelivered
-                    ? 'Đã nhận hàng (Hóa đơn)'
-                    : 'Chưa nhận hàng (Đơn đặt hàng)'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPostSaveOrderPrompt(null);
-                  focusSearchInput();
-                }}
-                aria-label="Đóng hộp thoại hỏi in đơn hàng"
-                className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <p className="text-sm text-slate-700">
-              Bạn có cần in đơn hàng hoặc tải ảnh đơn hàng này không?
-            </p>
-
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setPostSaveOrderPrompt(null);
-                  focusSearchInput();
-                }}
-                className="min-h-[40px] px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer"
-              >
-                Không cần, lên đơn tiếp
-              </button>
-
-              <button
-                type="button"
-                disabled={isExportingImage}
-                onClick={() => {
-                  const target = postSaveOrderPrompt;
-                  setPostSaveOrderPrompt(null);
-                  void handleDownloadPosOrderImage(target).finally(() => {
-                    focusSearchInput();
-                  });
-                }}
-                className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                <ImageDown className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Tải ảnh đơn hàng</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const target = postSaveOrderPrompt;
-                  setPostSaveOrderPrompt(null);
-                  printOrderDocument(
-                    target,
-                    shopSettings,
-                    resolveOrderDocumentMode(target.isDelivered),
-                  );
-                  focusSearchInput();
-                }}
-                className="hidden md:inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
-              >
-                <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>In đơn hàng</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       {pendingDeleteOrder && (
         <div
           role="dialog"

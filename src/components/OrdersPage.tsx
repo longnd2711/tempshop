@@ -1369,26 +1369,21 @@ export function OrdersPage({
                               </span>
                             )}
 
-                            {(() => {
-                              const printMode = resolveOrderDocumentMode(order.isDelivered);
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    printOrderDocument(order, shopSettings, printMode)
-                                  }
-                                  title={
-                                    printMode === 'invoice'
-                                      ? 'Đã giao hàng: In hóa đơn bán hàng'
-                                      : 'Chưa giao hàng: In đơn đặt hàng'
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
-                                >
-                                  <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                                  <span>In đơn hàng</span>
-                                </button>
-                              );
-                            })()}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                printOrderDocument(
+                                  order,
+                                  shopSettings,
+                                  resolveOrderDocumentMode(order.isDelivered),
+                                )
+                              }
+                              title="In hóa đơn bán hàng"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>In đơn hàng</span>
+                            </button>
                           </div>
                         </td>
                       </tr>

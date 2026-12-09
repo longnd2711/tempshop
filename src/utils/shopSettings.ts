@@ -374,19 +374,9 @@ export function formatVndInWords(amount: number): string {
 
 export function resolveOrderPrintTitle(
   tpl: PrintTemplateConfig,
-  mode: 'order' | 'invoice',
+  _mode: 'order' | 'invoice' = 'invoice',
 ): string {
   const raw = (tpl.title ?? '').trim();
-  if (mode === 'order') {
-    if (
-      !raw ||
-      raw.toUpperCase() === 'PHIẾU ĐẶT HÀNG' ||
-      raw.toUpperCase() === 'HÓA ĐƠN BÁN HÀNG'
-    ) {
-      return 'HÓA ĐƠN ĐẶT HÀNG';
-    }
-    return raw;
-  }
   if (
     !raw ||
     raw.toUpperCase() === 'PHIẾU ĐẶT HÀNG' ||
@@ -431,11 +421,10 @@ function buildInlineVietQrSvg(
 export function buildOrderPrintHtml(
   order: OrderRecord,
   settings: ShopSettings,
-  mode: 'order' | 'invoice',
+  _mode: 'order' | 'invoice' = 'invoice',
 ): string {
-  const tpl =
-    mode === 'invoice' ? settings.invoiceTemplate : settings.orderTemplate;
-  const resolvedTitle = resolveOrderPrintTitle(tpl, mode);
+  const tpl = settings.invoiceTemplate;
+  const resolvedTitle = resolveOrderPrintTitle(tpl, 'invoice');
   const k80WidthMm = clampK80PaperWidthMm(tpl.paperWidthMm);
   const scale = tpl.paperSize === 'K80' ? k80WidthMm / 80 : tpl.paperSize === 'A5' ? 1.08 : 1.16;
 
@@ -453,7 +442,6 @@ export function buildOrderPrintHtml(
         : '192mm';
   const px = (base: number) => `${(base * scale).toFixed(1)}px`;
 
-  const dayMonth = formatOrderDayMonth(order);
   const customerInfoParts = [
     (order.customerName || '').trim(),
     ...(tpl.showCustomerAddress
@@ -523,7 +511,7 @@ export function buildOrderPrintHtml(
         : '';
 
   const qrSizePx = Math.round(
-    (tpl.paperSize === 'K80' ? 128 : 136) * Math.min(1.2, Math.max(0.68, scale)),
+    (tpl.paperSize === 'K80' ? 156 : 168) * Math.min(1.2, Math.max(0.68, scale)),
   );
   const qrSvg =
     tpl.showBankQr && settings.bankAccountNumber
@@ -739,7 +727,6 @@ export function buildOrderPrintHtml(
     <div class="shop-name">${escapeHtml(settings.shopName)}</div>
     ${tpl.headerText ? `<div class="header-sub">${escapeHtml(tpl.headerText)}</div>` : ''}
     <div class="doc-title">${escapeHtml(resolvedTitle)}</div>
-    <div class="doc-meta-line">${escapeHtml(order.orderCode)} - Ngày ${escapeHtml(dayMonth)}</div>
     ${customerSummaryLine ? `<div class="doc-customer-line">${escapeHtml(customerSummaryLine)}</div>` : ''}
   </div>
 
@@ -813,7 +800,6 @@ export function buildOrderPrintHtml(
   ${
     tpl.showBankQr && settings.bankAccountNumber
       ? `<div class="bank-qr-footer">
-          <div class="qr-title">Quét mã QR chuyển khoản</div>
           ${qrSvg ? `<div class="qr-svg-wrap">${qrSvg}</div>` : ''}
           <div class="qr-info">
             <div>Ngân hàng: <strong>${escapeHtml(settings.bankName)}</strong> · STK: <strong>${escapeHtml(settings.bankAccountNumber)}</strong></div>

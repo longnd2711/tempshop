@@ -780,9 +780,10 @@ export default function App() {
 
   const handleTogglePaid = async (order: OrderRecord) => {
     const nextPaid = !order.isPaid;
+    const nextConfirmed = nextPaid ? true : order.isConfirmed;
     const nowIso = new Date().toISOString();
     const nextStatus = deriveOrderLifecycleStatus({
-      isConfirmed: order.isConfirmed,
+      isConfirmed: nextConfirmed,
       isDelivered: order.isDelivered,
       isPaid: nextPaid,
       currentStatus: order.status,
@@ -794,6 +795,13 @@ export default function App() {
         o.orderCode === order.orderCode
           ? {
               ...o,
+              isConfirmed: nextConfirmed,
+              confirmedAt:
+                nextConfirmed && !o.confirmedAt ? nowIso : o.confirmedAt ?? null,
+              confirmedByEmail:
+                nextConfirmed && !o.confirmedByEmail
+                  ? actorEmail
+                  : o.confirmedByEmail ?? '',
               isPaid: nextPaid,
               paidAmount: nextPaid ? o.total : 0,
               paidAt: nextPaid ? nowIso : null,
@@ -808,6 +816,9 @@ export default function App() {
 
     const res = await updateOrderStatusInSupabase(order, {
       isPaid: nextPaid,
+      ...(nextConfirmed !== order.isConfirmed
+        ? { isConfirmed: nextConfirmed }
+        : {}),
       status: nextStatus,
     });
     if (res.errorMessage) {
@@ -822,9 +833,10 @@ export default function App() {
 
   const handleToggleDelivered = async (order: OrderRecord) => {
     const nextDelivered = !order.isDelivered;
+    const nextConfirmed = nextDelivered ? true : order.isConfirmed;
     const nowIso = new Date().toISOString();
     const nextStatus = deriveOrderLifecycleStatus({
-      isConfirmed: order.isConfirmed,
+      isConfirmed: nextConfirmed,
       isDelivered: nextDelivered,
       isPaid: order.isPaid,
       currentStatus: order.status,
@@ -836,6 +848,13 @@ export default function App() {
         o.orderCode === order.orderCode
           ? {
               ...o,
+              isConfirmed: nextConfirmed,
+              confirmedAt:
+                nextConfirmed && !o.confirmedAt ? nowIso : o.confirmedAt ?? null,
+              confirmedByEmail:
+                nextConfirmed && !o.confirmedByEmail
+                  ? actorEmail
+                  : o.confirmedByEmail ?? '',
               isDelivered: nextDelivered,
               deliveredAt: nextDelivered ? nowIso : null,
               deliveredByEmail: nextDelivered ? actorEmail : '',
@@ -849,6 +868,9 @@ export default function App() {
 
     const res = await updateOrderStatusInSupabase(order, {
       isDelivered: nextDelivered,
+      ...(nextConfirmed !== order.isConfirmed
+        ? { isConfirmed: nextConfirmed }
+        : {}),
       status: nextStatus,
     });
     if (res.errorMessage) {

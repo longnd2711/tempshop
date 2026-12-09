@@ -6,7 +6,7 @@ import {
   K80_RECEIPT_CANVAS_WIDTH,
   sanitizeOrderReceiptFilename,
 } from './orderReceiptImage';
-import { DEFAULT_SHOP_SETTINGS } from './shopSettings';
+import { buildOrderPrintHtml, DEFAULT_SHOP_SETTINGS } from './shopSettings';
 import { getQuickAdminNavItems } from './adminLogic';
 
 const sampleOrder: OrderRecord = {
@@ -64,7 +64,7 @@ test('sanitizeOrderReceiptFilename strips unsafe characters and builds png filen
   assert.equal(sanitizeOrderReceiptFilename(''), 'don-hang-DON-HANG.png');
 });
 
-test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remaining QR amount, and K80 width', () => {
+test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remaining QR amount, and K80 width without metaLine', () => {
   assert.equal(K80_RECEIPT_CANVAS_WIDTH, 576);
 
   const model = buildK80ReceiptLayoutModel(
@@ -75,7 +75,7 @@ test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remainin
 
   assert.equal(model.fileName, 'don-hang-DH-1206-0001.png');
   assert.equal(model.title, 'HÓA ĐƠN BÁN HÀNG');
-  assert.equal(model.metaLine, 'DH-1206-0001 - Ngày 06/12');
+  assert.equal(model.metaLine, '');
   assert.match(model.customerLine, /Chị Lan/);
   assert.match(model.customerLine, /0912345678/);
 
@@ -105,6 +105,21 @@ test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remainin
   assert.equal(model.qrBlock.amountText, '30,000 đ');
   assert.equal(model.qrBlock.contentText, 'DH-1206-0001');
   assert.ok(model.qrBlock.payload.length > 20);
+
+  // Even when called with legacy 'order' arg, it resolves to HÓA ĐƠN BÁN HÀNG
+  const forcedInvoice = buildK80ReceiptLayoutModel(
+    sampleOrder,
+    DEFAULT_SHOP_SETTINGS,
+    'order',
+  );
+  assert.equal(forcedInvoice.title, 'HÓA ĐƠN BÁN HÀNG');
+
+  // Print HTML omits orderCode-date meta line and QR heading
+  const html = buildOrderPrintHtml(sampleOrder, DEFAULT_SHOP_SETTINGS, 'invoice');
+  assert.match(html, /HÓA ĐƠN BÁN HÀNG/);
+  assert.doesNotMatch(html, /HÓA ĐƠN ĐẶT HÀNG/);
+  assert.doesNotMatch(html, /class="doc-meta-line"/);
+  assert.doesNotMatch(html, /Quét mã QR chuyển khoản/);
 });
 
 test('buildK80ReceiptLayoutModel omits QR block when showBankQr is false or bankAccountNumber is empty', () => {

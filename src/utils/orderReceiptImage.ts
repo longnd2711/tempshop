@@ -1,7 +1,6 @@
 import QRCode from 'qrcode';
 import type { OrderRecord, ShopSettings } from '../types/shop';
 import {
-  formatOrderDayMonth,
   formatPrintNumber,
   formatVndInWords,
   resolveOrderPrintTitle,
@@ -59,12 +58,10 @@ export function sanitizeOrderReceiptFilename(orderCode: string): string {
 export function buildK80ReceiptLayoutModel(
   order: OrderRecord,
   settings: ShopSettings,
-  mode: 'order' | 'invoice' = 'order',
+  _mode: 'order' | 'invoice' = 'invoice',
 ): K80ReceiptLayoutModel {
-  const tpl =
-    mode === 'invoice' ? settings.invoiceTemplate : settings.orderTemplate;
-  const title = resolveOrderPrintTitle(tpl, mode);
-  const dayMonth = formatOrderDayMonth(order);
+  const tpl = settings.invoiceTemplate;
+  const title = resolveOrderPrintTitle(tpl, 'invoice');
   const orderCode = (order.orderCode || 'TAM-TINH').trim();
 
   const customerParts = [
@@ -170,7 +167,7 @@ export function buildK80ReceiptLayoutModel(
     shopName: (settings.shopName || 'VPP Hương Long').trim(),
     headerSubtext: (tpl.headerText || '').trim(),
     title,
-    metaLine: `${orderCode} - Ngày ${dayMonth}`,
+    metaLine: '',
     customerLine: customerParts.join(' - '),
     items,
     summaryLines,
@@ -304,15 +301,19 @@ export function renderK80ReceiptCanvas(
       y += 31;
     }
 
-    // 4. Meta Line
-    y += 4;
-    ctx.font = `700 20px ${RECEIPT_FONT_FAMILY}`;
-    if (render) {
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#000000';
-      ctx.fillText(model.metaLine, centerX, y);
+    // 4. Meta Line (omitted when empty)
+    if (model.metaLine) {
+      y += 4;
+      ctx.font = `700 20px ${RECEIPT_FONT_FAMILY}`;
+      if (render) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#000000';
+        ctx.fillText(model.metaLine, centerX, y);
+      }
+      y += 26;
+    } else {
+      y += 4;
     }
-    y += 26;
 
     // 5. Customer Line
     if (model.customerLine) {
@@ -488,15 +489,7 @@ export function renderK80ReceiptCanvas(
       }
       y += 14;
 
-      ctx.font = `800 19px ${RECEIPT_FONT_FAMILY}`;
-      if (render) {
-        ctx.textAlign = 'center';
-        ctx.fillStyle = '#000000';
-        ctx.fillText('QUÉT MÃ QR CHUYỂN KHOẢN', centerX, y);
-      }
-      y += 28;
-
-      const qrBoxSize = 236;
+      const qrBoxSize = 260;
       if (render) {
         try {
           const qr = QRCode.create(model.qrBlock.payload, {

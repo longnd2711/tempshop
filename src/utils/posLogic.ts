@@ -10,6 +10,7 @@ import type {
   Product,
 } from '../types/shop';
 import {
+  applyCustomerNameToOrderCode,
   buildCategoryDescendantSet,
   buildCategorySidebarTree,
   extractCategories,
@@ -117,9 +118,19 @@ export function getPaymentMethodLabel(raw: unknown): string {
 }
 
 export function resolveOrderDocumentMode(
-  isDelivered?: boolean,
-): 'invoice' | 'order' {
-  return isDelivered ? 'invoice' : 'order';
+  _isDelivered?: boolean,
+): 'invoice' {
+  return 'invoice';
+}
+
+export function syncPosTabOrderCodeWithCustomer(
+  tab: Pick<PosDraftTab, 'orderCode' | 'sourceOrderCode'>,
+  customerName: string,
+): string {
+  if (tab.sourceOrderCode) {
+    return tab.orderCode;
+  }
+  return applyCustomerNameToOrderCode(tab.orderCode, customerName);
 }
 
 export const POS_TABS_STORAGE_KEY = 'vpp_huong_long_pos_tabs_v1';
@@ -646,6 +657,21 @@ export function getIncompletePosOrders(
   });
 }
 
+export function getRecentCompletedPosOrders(
+  orders: OrderRecord[],
+  limit: number = 5,
+): OrderRecord[] {
+  const safeLimit = Math.max(0, Math.floor(limit));
+  return orders
+    .filter((order) => order.status !== 'cancelled' && isOrderCompleted(order))
+    .sort((a, b) => {
+      const timeA = parseOrderTimestamp(a) ?? 0;
+      const timeB = parseOrderTimestamp(b) ?? 0;
+      return timeB - timeA;
+    })
+    .slice(0, safeLimit);
+}
+
 export function resolvePosQtyInputCommit(rawValue: string): {
   valid: boolean;
   quantity: number;
@@ -701,7 +727,8 @@ export function analyzePosQtyInputChange(
 export function buildOrderRecordFromPosTab(
   tab: PosDraftTab,
   options: {
-    markConfirmedAndPaid: boolean;
+    markConfirmedAndPaid?: boolean;
+    completionMode?: 'cash' | 'transfer';
     markConfirmedUnpaid?: boolean;
     now?: Date;
   },
@@ -714,31 +741,38 @@ export function buildOrderRecordFromPosTab(
     normalizedFees,
   );
   const nowIso = now.toISOString();
-  const isConfirmed = options.markConfirmedAndPaid
-    ? true
-    : options.markConfirmedUnpaid
-      ? true
-      : Boolean(tab.isConfirmed);
-  const isDelivered = options.markConfirmedAndPaid
+  const resolvedCompletionMode: 'cash' | 'transfer' | null =
+    options.completionMode ?? (options.markConfirmedAndPaid ? 'cash' : null);
+
+  const isDelivered = resolvedCompletionMode
     ? true
     : Boolean(tab.isDelivered);
-  const isPaid = options.markConfirmedAndPaid
+  const isPaid = resolvedCompletionMode ? true : Boolean(tab.isPaid);
+  const isConfirmed = resolvedCompletionMode
     ? true
-    : Boolean(tab.isPaid);
+    : Boolean(tab.isConfirmed) ||
+      Boolean(options.markConfirmedUnpaid) ||
+      isDelivered ||
+      isPaid;
   const status = deriveOrderLifecycleStatus({
     isConfirmed,
     isDelivered,
     isPaid,
-    currentStatus: options.markConfirmedAndPaid ? 'completed' : 'confirmed',
+    currentStatus: resolvedCompletionMode ? 'completed' : undefined,
   });
 
-  const resolvedPaymentMethod: PaymentMethod = options.markConfirmedAndPaid
-    ? 'cash'
+  const resolvedPaymentMethod: PaymentMethod = resolvedCompletionMode
+    ? resolvedCompletionMode
     : normalizePaymentMethod(tab.paymentMethod);
+
+  const baseOrderCode = tab.orderCode.trim() || generateOrderCode(now);
+  const resolvedOrderCode = tab.sourceOrderCode
+    ? baseOrderCode
+    : applyCustomerNameToOrderCode(baseOrderCode, tab.customerName);
 
   return {
     id: tab.sourceOrderId ?? undefined,
-    orderCode: tab.orderCode.trim() || generateOrderCode(now),
+    orderCode: resolvedOrderCode,
     customerId: tab.customerId ?? null,
     createdAt: now.toLocaleString('vi-VN', {
       day: '2-digit',

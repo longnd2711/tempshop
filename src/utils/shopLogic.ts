@@ -950,6 +950,48 @@ export function decodeRfc4648Base32(encoded: string): number | null {
   return result;
 }
 
+export function encodeOrderMonthCode(month1Based: number): string {
+  const m = Math.floor(month1Based);
+  if (m === 10) return '0';
+  if (m === 11) return 'A';
+  if (m === 12) return 'B';
+  return String(Math.min(9, Math.max(1, m)));
+}
+
+export function formatOrderCustomerSlug(customerName?: string | null): string {
+  const raw = (customerName ?? '').trim();
+  if (!raw) return '';
+  const normLower = normalizeVietnameseText(raw);
+  if (!normLower || normLower === 'khach le') return '';
+
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .replace(/[^a-zA-Z0-9\s_-]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+export function stripOrderCodeCustomerSuffix(orderCode: string): string {
+  const trimmed = (orderCode ?? '').trim();
+  const dashIdx = trimmed.indexOf(' - ');
+  return dashIdx >= 0 ? trimmed.slice(0, dashIdx).trim() : trimmed;
+}
+
+export function applyCustomerNameToOrderCode(
+  orderCode: string,
+  customerName?: string | null,
+): string {
+  const base = stripOrderCodeCustomerSuffix(orderCode);
+  if (!base) return '';
+  const slug = formatOrderCustomerSlug(customerName);
+  return slug ? `${base} - ${slug}` : base;
+}
+
 export function getNextDailyOrderSequence(
   orders: Array<Pick<OrderRecord, 'createdAtIso' | 'createdAt' | 'orderCode'>>,
   now: Date = new Date(),
@@ -958,21 +1000,36 @@ export function getNextDailyOrderSequence(
   const yyyy = now.getFullYear();
   const mm = now.getMonth() + 1;
   const dd = now.getDate();
+  const yearDigit = String(yyyy).slice(-1);
+  const monthCode = encodeOrderMonthCode(mm);
   const mmStr = String(mm).padStart(2, '0');
   const ddStr = String(dd).padStart(2, '0');
-  const codeDayPrefix = `DH-${mmStr}${ddStr}-`;
+  const newDayPrefix = `D${yearDigit}${monthCode}${ddStr}`;
+  const legacyDayPrefix = `DH-${mmStr}${ddStr}-`;
   const vnDateSuffix = `${ddStr}/${mmStr}/${yyyy}`;
 
   let sameDayCount = 0;
   let maxSeqFound = 0;
-  const seenCodes = new Set<string>();
+  const seenBaseCodes = new Set<string>();
 
   const inspectCode = (rawCode?: string) => {
-    const code = (rawCode ?? '').trim().toUpperCase();
-    if (!code || seenCodes.has(code)) return false;
-    seenCodes.add(code);
-    if (code.startsWith(codeDayPrefix)) {
-      const match = code.match(/^DH-\d{4}-\d{4}-([A-Z2-7]{2,})$/);
+    const baseCode = stripOrderCodeCustomerSuffix(rawCode ?? '').toUpperCase();
+    if (!baseCode || seenBaseCodes.has(baseCode)) return false;
+    seenBaseCodes.add(baseCode);
+
+    if (baseCode.startsWith(newDayPrefix)) {
+      const match = baseCode.match(/^D[0-9][0-9AB]\d{2}([A-Z2-7]{2,})$/);
+      if (match?.[1]) {
+        const decoded = decodeRfc4648Base32(match[1]);
+        if (decoded !== null && decoded > maxSeqFound) {
+          maxSeqFound = decoded;
+        }
+      }
+      return true;
+    }
+
+    if (baseCode.startsWith(legacyDayPrefix)) {
+      const match = baseCode.match(/^DH-\d{4}-\d{4}-([A-Z2-7]{2,})$/);
       if (match?.[1]) {
         const decoded = decodeRfc4648Base32(match[1]);
         if (decoded !== null && decoded > maxSeqFound) {
@@ -1018,13 +1075,15 @@ export function getNextDailyOrderSequence(
 export function generateOrderCode(
   now: Date = new Date(),
   dailySequence: number = 1,
+  customerName?: string | null,
 ): string {
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const yearDigit = String(now.getFullYear()).slice(-1);
+  const monthCode = encodeOrderMonthCode(now.getMonth() + 1);
   const dd = String(now.getDate()).padStart(2, '0');
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mi = String(now.getMinutes()).padStart(2, '0');
   const seq = encodeRfc4648Base32(dailySequence, 2);
-  return `DH-${mm}${dd}-${hh}${mi}-${seq}`;
+  const base = `D${yearDigit}${monthCode}${dd}${seq}`;
+  const slug = formatOrderCustomerSlug(customerName);
+  return slug ? `${base} - ${slug}` : base;
 }
 
 export const GUEST_CHECKOUT_STORAGE_KEY = 'vpp_huong_long_guest_checkout_v1';
