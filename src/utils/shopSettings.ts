@@ -1,6 +1,9 @@
 import QRCode from 'qrcode';
 import { HERO_IMAGE } from '../data/catalog';
 import type {
+  EscPosTextEncoding,
+  LanPrinterConfig,
+  MobilePrintMethod,
   OrderRecord,
   PrintPaperSize,
   PrintTemplateConfig,
@@ -14,6 +17,24 @@ export const SHOP_SETTINGS_STORAGE_KEY = 'vpp_huong_long_shop_settings_v1';
 export const K80_MIN_WIDTH_MM = 55;
 export const K80_MAX_WIDTH_MM = 90;
 export const K80_DEFAULT_WIDTH_MM = 80;
+
+export const DEFAULT_LAN_PRINTER_CONFIG: LanPrinterConfig = {
+  enabled: false,
+  printerName: 'KiotViet KV804',
+  ipAddress: '192.168.1.200',
+  port: 9100,
+  paperWidthMm: 80,
+  charsPerLine: 48,
+  mobilePrintMode: 'rawbt-escpos',
+  bridgeUrl: 'http://localhost:9109/print',
+  textEncoding: 'ascii',
+  autoCut: true,
+  printQrInEscPos: true,
+  beepOnPrint: false,
+  openCashDrawer: false,
+  autoPrintOnMobile: true,
+  desktopUseBridge: false,
+};
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   pageTitle: 'Văn phòng phẩm Hương Long — Đồ dùng học sinh, Đồ chơi & Tạp hóa',
@@ -85,8 +106,99 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
     showNote: true,
     showSignature: false,
   },
+  lanPrinter: { ...DEFAULT_LAN_PRINTER_CONFIG },
   defaultCatalogSort: 'popular',
 };
+
+export function isValidIpv4Address(raw: string): boolean {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return false;
+  return match.slice(1).every((part) => {
+    if (part.length > 1 && part.startsWith('0')) return false;
+    const num = Number(part);
+    return Number.isInteger(num) && num >= 0 && num <= 255;
+  });
+}
+
+export function isValidTcpPort(port: unknown): boolean {
+  const num = Number(port);
+  return Number.isInteger(num) && num >= 1 && num <= 65535;
+}
+
+export function resolveEscPosCharsPerLine(paperWidthMm: number): number {
+  return paperWidthMm <= 60 ? 32 : 48;
+}
+
+export function normalizeLanPrinterConfig(raw: unknown): LanPrinterConfig {
+  const obj =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const def = DEFAULT_LAN_PRINTER_CONFIG;
+
+  const rawWidth = Number(obj.paperWidthMm);
+  const paperWidthMm: 58 | 80 = rawWidth === 58 ? 58 : 80;
+
+  const rawChars = Number(obj.charsPerLine);
+  const defaultChars = resolveEscPosCharsPerLine(paperWidthMm);
+  const charsPerLine =
+    Number.isInteger(rawChars) && rawChars >= 24 && rawChars <= 64
+      ? rawChars
+      : defaultChars;
+
+  const rawPort = Number(obj.port);
+  const port = isValidTcpPort(rawPort) ? rawPort : def.port;
+
+  const rawMode = obj.mobilePrintMode;
+  const mobilePrintMode: MobilePrintMethod =
+    rawMode === 'rawbt-escpos' ||
+    rawMode === 'browser-print' ||
+    rawMode === 'bridge-http'
+      ? rawMode
+      : def.mobilePrintMode;
+
+  const rawEncoding = obj.textEncoding;
+  const textEncoding: EscPosTextEncoding =
+    rawEncoding === 'utf8' || rawEncoding === 'ascii'
+      ? rawEncoding
+      : def.textEncoding;
+
+  const rawIp = typeof obj.ipAddress === 'string' ? obj.ipAddress.trim() : '';
+  const rawName =
+    typeof obj.printerName === 'string' ? obj.printerName.trim() : '';
+  const rawBridge =
+    typeof obj.bridgeUrl === 'string' ? obj.bridgeUrl.trim() : '';
+
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : def.enabled,
+    printerName: rawName || def.printerName,
+    ipAddress: rawIp || def.ipAddress,
+    port,
+    paperWidthMm,
+    charsPerLine,
+    mobilePrintMode,
+    bridgeUrl: rawBridge || def.bridgeUrl,
+    textEncoding,
+    autoCut: typeof obj.autoCut === 'boolean' ? obj.autoCut : def.autoCut,
+    printQrInEscPos:
+      typeof obj.printQrInEscPos === 'boolean'
+        ? obj.printQrInEscPos
+        : def.printQrInEscPos,
+    beepOnPrint:
+      typeof obj.beepOnPrint === 'boolean' ? obj.beepOnPrint : def.beepOnPrint,
+    openCashDrawer:
+      typeof obj.openCashDrawer === 'boolean'
+        ? obj.openCashDrawer
+        : def.openCashDrawer,
+    autoPrintOnMobile:
+      typeof obj.autoPrintOnMobile === 'boolean'
+        ? obj.autoPrintOnMobile
+        : def.autoPrintOnMobile,
+    desktopUseBridge:
+      typeof obj.desktopUseBridge === 'boolean'
+        ? obj.desktopUseBridge
+        : def.desktopUseBridge,
+  };
+}
 
 export function normalizeSortOption(
   value: unknown,
@@ -247,6 +359,7 @@ export function normalizeShopSettings(raw: unknown): ShopSettings {
       obj.invoiceTemplate,
       def.invoiceTemplate,
     ),
+    lanPrinter: normalizeLanPrinterConfig(obj.lanPrinter),
     defaultCatalogSort: normalizeSortOption(
       obj.defaultCatalogSort,
       def.defaultCatalogSort ?? 'popular',

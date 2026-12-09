@@ -87,10 +87,8 @@ import {
   stripOrderCodeCustomerSuffix,
   validateCheckoutForm,
 } from '../utils/shopLogic';
-import {
-  DEFAULT_SHOP_SETTINGS,
-  printOrderDocument,
-} from '../utils/shopSettings';
+import { executeSmartOrderPrint } from '../utils/lanPrinter';
+import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import { downloadOrderReceiptImage } from '../utils/orderReceiptImage';
 import { BankTransferQR } from './BankTransferQR';
 import { SafeImage } from './SafeImage';
@@ -868,12 +866,18 @@ export function StaffPosPanel({
 
       const savedOrder = result.order ?? orderRecord;
       const finalOrderCode = savedOrder.orderCode || orderRecord.orderCode;
-      const isDesktopPrint =
-        typeof window !== 'undefined' && window.innerWidth >= 768;
-
-      if (isDesktopPrint) {
-        printOrderDocument(savedOrder, shopSettings, 'invoice');
-      }
+      const printResult = await executeSmartOrderPrint(
+        savedOrder,
+        shopSettings,
+        'invoice',
+      );
+      const printSuffix = printResult.triggered
+        ? printResult.ok
+          ? printResult.channel === 'browser'
+            ? ', mở lệnh in hóa đơn'
+            : `, ${printResult.message.charAt(0).toLowerCase()}${printResult.message.slice(1).replace(/\.$/, '')}`
+          : ` (Lỗi in LAN: ${printResult.message})`
+        : '';
 
       const now = new Date();
       const nextSeq = getNextDailyOrderSequence(orders, now, [
@@ -907,17 +911,13 @@ export function StaffPosPanel({
 
       if (result.synced) {
         setSubmitMessage({
-          type: 'success',
-          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã lưu'} đơn ${finalOrderCode} (${formatVnd(savedOrder.total)} · ${completionSummary})${
-            isDesktopPrint ? ', mở lệnh in hóa đơn' : ''
-          } và chuyển sang đơn mới.`,
+          type: printResult.triggered && !printResult.ok ? 'warning' : 'success',
+          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã lưu'} đơn ${finalOrderCode} (${formatVnd(savedOrder.total)} · ${completionSummary})${printSuffix} và chuyển sang đơn mới.`,
         });
       } else {
         setSubmitMessage({
           type: 'warning',
-          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã lưu tạm'} đơn ${finalOrderCode} trên máy${
-            isDesktopPrint ? ', mở lệnh in hóa đơn' : ''
-          } và chuyển sang đơn mới nhưng chưa đồng bộ Supabase${
+          text: `${isEditingExistingOrder ? 'Đã cập nhật' : 'Đã lưu tạm'} đơn ${finalOrderCode} trên máy${printSuffix} và chuyển sang đơn mới nhưng chưa đồng bộ Supabase${
             result.errorMessage || customerError
               ? ` (${result.errorMessage || customerError})`
               : ''
@@ -2987,10 +2987,26 @@ export function StaffPosPanel({
                           type="button"
                           aria-label={`In hóa đơn ${order.orderCode}`}
                           title={`In hóa đơn ${order.orderCode}`}
-                          onClick={() =>
-                            printOrderDocument(order, shopSettings, 'invoice')
-                          }
-                          className="hidden sm:inline-flex items-center justify-center w-8 h-8 text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shrink-0 cursor-pointer"
+                          onClick={() => {
+                            void executeSmartOrderPrint(
+                              order,
+                              shopSettings,
+                              'invoice',
+                              { forcePrint: true },
+                            ).then((res) => {
+                              if (!res.ok || res.channel !== 'browser') {
+                                setSubmitMessage({
+                                  type: res.ok ? 'success' : 'error',
+                                  text: res.message,
+                                });
+                              }
+                            });
+                          }}
+                          className={`${
+                            shopSettings.lanPrinter?.enabled
+                              ? 'inline-flex'
+                              : 'hidden sm:inline-flex'
+                          } items-center justify-center w-8 h-8 text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors shrink-0 cursor-pointer`}
                         >
                           <Printer className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>

@@ -1,21 +1,38 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  Download,
   Eye,
   LayoutTemplate,
   Printer,
   RotateCcw,
   Save,
   Settings2,
+  Smartphone,
   Store,
+  Wifi,
 } from 'lucide-react';
 import type {
+  EscPosTextEncoding,
+  LanPrinterConfig,
+  MobilePrintMethod,
   OrderRecord,
   PrintPaperSize,
   PrintTemplateConfig,
   ShopSettings,
   SortOption,
 } from '../types/shop';
+import {
+  DEFAULT_LAN_PRINTER_CONFIG,
+  downloadEscPosBinaryFile,
+  executeSmartOrderPrint,
+  isMixedContentLanUrlBlocked,
+  isValidIpv4Address,
+  isValidTcpPort,
+  normalizeLanPrinterConfig,
+  resolveEscPosCharsPerLine,
+} from '../utils/lanPrinter';
 import {
   DEFAULT_SHOP_SETTINGS,
   K80_DEFAULT_WIDTH_MM,
@@ -94,9 +111,15 @@ export function ShopSettingsAdminPanel({
     infoCards: settings.infoCards.map((c) => ({ ...c })),
     orderTemplate: { ...settings.orderTemplate },
     invoiceTemplate: { ...settings.invoiceTemplate },
+    lanPrinter: normalizeLanPrinterConfig(settings.lanPrinter),
   }));
   const [activeSubTab, setActiveSubTab] = useState<SettingsSectionTab>('general');
   const [isSaving, setIsSaving] = useState(false);
+  const [isTestingLanPrint, setIsTestingLanPrint] = useState(false);
+  const [lanTestFeedback, setLanTestFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [statusNotice, setStatusNotice] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -113,6 +136,11 @@ export function ShopSettingsAdminPanel({
     [draft.orderTemplate],
   );
 
+  const normalizedLanPrinter = useMemo<LanPrinterConfig>(
+    () => normalizeLanPrinterConfig(draft.lanPrinter),
+    [draft.lanPrinter],
+  );
+
   const syncedDraft = useMemo<ShopSettings>(
     () => ({
       ...draft,
@@ -124,8 +152,9 @@ export function ShopSettingsAdminPanel({
         ...unifiedPrintTemplate,
         title: 'HÓA ĐƠN BÁN HÀNG',
       },
+      lanPrinter: normalizedLanPrinter,
     }),
-    [draft, unifiedPrintTemplate],
+    [draft, unifiedPrintTemplate, normalizedLanPrinter],
   );
 
   const previewHtml = useMemo(
@@ -176,6 +205,61 @@ export function ShopSettingsAdminPanel({
     setStatusNotice(null);
   };
 
+  const updateLanPrinter = (patch: Partial<LanPrinterConfig>) => {
+    setDraft((prev) => {
+      const current = normalizeLanPrinterConfig(prev.lanPrinter);
+      const nextWidth =
+        patch.paperWidthMm ?? current.paperWidthMm;
+      const autoChars =
+        patch.paperWidthMm !== undefined && patch.charsPerLine === undefined
+          ? resolveEscPosCharsPerLine(nextWidth)
+          : patch.charsPerLine ?? current.charsPerLine;
+      return {
+        ...prev,
+        lanPrinter: {
+          ...current,
+          ...patch,
+          charsPerLine: autoChars,
+        },
+      };
+    });
+    setStatusNotice(null);
+    setLanTestFeedback(null);
+  };
+
+  const handleTestLanPrint = async () => {
+    if (isTestingLanPrint) return;
+    setIsTestingLanPrint(true);
+    setLanTestFeedback(null);
+    try {
+      const testSettings: ShopSettings = {
+        ...syncedDraft,
+        lanPrinter: {
+          ...normalizedLanPrinter,
+          enabled: true,
+          autoPrintOnMobile: true,
+        },
+      };
+      const res = await executeSmartOrderPrint(
+        SAMPLE_PREVIEW_ORDER,
+        testSettings,
+        'invoice',
+        {
+          isMobileViewport: true,
+          forcePrint: true,
+        },
+      );
+      setLanTestFeedback({
+        type: res.ok ? 'success' : 'error',
+        text:
+          res.message ||
+          'Đã tạo lệnh in thử ESC/POS theo cấu hình máy in LAN.',
+      });
+    } finally {
+      setIsTestingLanPrint(false);
+    }
+  };
+
   const handleSave = async () => {
     if (isSaving) return;
     setIsSaving(true);
@@ -198,7 +282,9 @@ export function ShopSettingsAdminPanel({
       infoCards: DEFAULT_SHOP_SETTINGS.infoCards.map((c) => ({ ...c })),
       orderTemplate: { ...DEFAULT_SHOP_SETTINGS.orderTemplate },
       invoiceTemplate: { ...DEFAULT_SHOP_SETTINGS.invoiceTemplate },
+      lanPrinter: { ...DEFAULT_LAN_PRINTER_CONFIG },
     });
+    setLanTestFeedback(null);
     setStatusNotice({
       type: 'success',
       text: 'Đã khôi phục biểu mẫu về nội dung mặc định. Bấm "Lưu cài đặt" để áp dụng.',
@@ -401,6 +487,354 @@ export function ShopSettingsAdminPanel({
               <span className="text-slate-700 font-medium">{fieldLabel}</span>
             </label>
           ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderLanPrinterEditor = () => {
+    const lan = normalizedLanPrinter;
+    const ipValid = isValidIpv4Address(lan.ipAddress);
+    const portValid = isValidTcpPort(lan.port);
+    const mixedContentWarning =
+      lan.mobilePrintMode === 'bridge-http' &&
+      isMixedContentLanUrlBlocked(lan.bridgeUrl);
+
+    return (
+      <div
+        data-testid="lan-printer-settings-card"
+        className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
+          <div>
+            <h4 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+              <Wifi className="w-4 h-4 text-blue-700" aria-hidden="true" />
+              <span>Máy in nhiệt mạng LAN (In từ điện thoại / KV804)</span>
+            </h4>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Lưu sẵn IP, cổng 9100 và thông số ESC/POS để đồng bộ cho mọi điện thoại khi bán hàng.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={lan.enabled}
+              onChange={(e) => updateLanPrinter({ enabled: e.target.checked })}
+              className="rounded border-slate-300 text-blue-700"
+            />
+            <span>Bật in qua cấu hình LAN</span>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label
+              htmlFor="lan-printer-name"
+              className="block text-xs font-medium text-slate-700 mb-1"
+            >
+              Tên máy in
+            </label>
+            <input
+              id="lan-printer-name"
+              type="text"
+              value={lan.printerName}
+              onChange={(e) =>
+                updateLanPrinter({ printerName: e.target.value })
+              }
+              placeholder="VD: KiotViet KV804"
+              className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="lan-printer-mode"
+              className="block text-xs font-medium text-slate-700 mb-1"
+            >
+              Phương thức in trên điện thoại Android
+            </label>
+            <select
+              id="lan-printer-mode"
+              value={lan.mobilePrintMode}
+              onChange={(e) =>
+                updateLanPrinter({
+                  mobilePrintMode: e.target.value as MobilePrintMethod,
+                })
+              }
+              className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-2 focus:outline-blue-700 cursor-pointer"
+            >
+              <option value="rawbt-escpos">
+                App RawBT (ESC/POS trực tiếp trên Android)
+              </option>
+              <option value="browser-print">
+                Trình duyệt + Dịch vụ in hệ thống Android
+              </option>
+              <option value="bridge-http">
+                Print Bridge qua máy tính trung gian LAN
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+          <div className="sm:col-span-6">
+            <div className="flex items-center justify-between mb-1">
+              <label
+                htmlFor="lan-printer-ip"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Địa chỉ IP mạng LAN
+              </label>
+              <span
+                className={`text-[11px] font-semibold ${
+                  ipValid ? 'text-emerald-700' : 'text-rose-600'
+                }`}
+              >
+                {ipValid ? 'IPv4 hợp lệ' : 'Sai định dạng IPv4'}
+              </span>
+            </div>
+            <input
+              id="lan-printer-ip"
+              type="text"
+              inputMode="decimal"
+              value={lan.ipAddress}
+              onChange={(e) => updateLanPrinter({ ipAddress: e.target.value })}
+              placeholder="192.168.1.200"
+              className={`w-full min-h-[40px] px-3 py-2 text-sm font-mono border rounded-lg focus:outline-2 focus:outline-blue-700 ${
+                ipValid ? 'border-slate-300' : 'border-rose-400 bg-rose-50/40'
+              }`}
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <div className="flex items-center justify-between mb-1">
+              <label
+                htmlFor="lan-printer-port"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Cổng TCP
+              </label>
+              {!portValid && (
+                <span className="text-[11px] font-semibold text-rose-600">
+                  1–65535
+                </span>
+              )}
+            </div>
+            <input
+              id="lan-printer-port"
+              type="number"
+              min={1}
+              max={65535}
+              value={lan.port}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                if (Number.isFinite(parsed)) {
+                  updateLanPrinter({ port: Math.round(parsed) });
+                }
+              }}
+              className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <label
+              htmlFor="lan-printer-paper"
+              className="block text-xs font-medium text-slate-700 mb-1"
+            >
+              Khổ cuộn ESC/POS
+            </label>
+            <select
+              id="lan-printer-paper"
+              value={lan.paperWidthMm}
+              onChange={(e) => {
+                const mm = Number(e.target.value) === 58 ? 58 : 80;
+                updateLanPrinter({
+                  paperWidthMm: mm,
+                  charsPerLine: resolveEscPosCharsPerLine(mm),
+                });
+              }}
+              className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-2 focus:outline-blue-700 cursor-pointer"
+            >
+              <option value={80}>80mm (48 ký tự)</option>
+              <option value={58}>58mm (32 ký tự)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label
+              htmlFor="lan-printer-chars"
+              className="block text-xs font-medium text-slate-700 mb-1"
+            >
+              Số ký tự tối đa mỗi dòng bill
+            </label>
+            <input
+              id="lan-printer-chars"
+              type="number"
+              min={24}
+              max={64}
+              value={lan.charsPerLine}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                if (Number.isFinite(parsed)) {
+                  updateLanPrinter({
+                    charsPerLine: Math.min(64, Math.max(24, Math.round(parsed))),
+                  });
+                }
+              }}
+              className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="lan-printer-encoding"
+              className="block text-xs font-medium text-slate-700 mb-1"
+            >
+              Mã ký tự ESC/POS
+            </label>
+            <select
+              id="lan-printer-encoding"
+              value={lan.textEncoding}
+              onChange={(e) =>
+                updateLanPrinter({
+                  textEncoding: e.target.value as EscPosTextEncoding,
+                })
+              }
+              className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-2 focus:outline-blue-700 cursor-pointer"
+            >
+              <option value="ascii">
+                ASCII không dấu (ổn định 100% trên KV804)
+              </option>
+              <option value="utf8">
+                UTF-8 có dấu (khi máy in hỗ trợ UTF-8)
+              </option>
+            </select>
+          </div>
+        </div>
+
+        {lan.mobilePrintMode === 'bridge-http' && (
+          <div className="space-y-2 rounded-lg border border-blue-200 bg-blue-50/60 p-3">
+            <label
+              htmlFor="lan-printer-bridge-url"
+              className="block text-xs font-semibold text-slate-800"
+            >
+              URL Print Bridge nhận lệnh ESC/POS (POST JSON)
+            </label>
+            <input
+              id="lan-printer-bridge-url"
+              type="url"
+              value={lan.bridgeUrl}
+              onChange={(e) => updateLanPrinter({ bridgeUrl: e.target.value })}
+              placeholder="http://localhost:9109/print hoặc https://print.tenmien.vn/print"
+              className="w-full min-h-[38px] px-3 py-1.5 text-xs sm:text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+            />
+            {mixedContentWarning && (
+              <p className="flex items-start gap-1.5 text-[11px] text-amber-800">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  Trang web đang mở qua HTTPS nên trình duyệt Android sẽ chặn URL HTTP tới IP nội bộ. Nên dùng HTTPS tunnel (vd Cloudflare Tunnel) trỏ về <code>scripts/lan-print-bridge.mjs</code> hoặc chọn chế độ <strong>App RawBT</strong>.
+                </span>
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs">
+          {(
+            [
+              ['autoCut', 'Tự động cắt giấy cuối hóa đơn (GS V)'],
+              ['printQrInEscPos', 'In mã QR VietQR bằng lệnh ESC/POS'],
+              ['beepOnPrint', 'Kêu bíp báo hiệu trên máy in'],
+              ['openCashDrawer', 'Mở két tiền (cổng RJ11 trên KV804)'],
+              ['autoPrintOnMobile', 'Tự động gọi in trên điện thoại khi hoàn thành đơn'],
+              ...(lan.mobilePrintMode === 'bridge-http'
+                ? ([
+                    [
+                      'desktopUseBridge',
+                      'Gửi in thẳng qua Bridge cả trên máy tính',
+                    ],
+                  ] as const)
+                : []),
+            ] as const
+          ).map(([fieldKey, fieldLabel]) => (
+            <label
+              key={fieldKey}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 cursor-pointer hover:bg-slate-50"
+            >
+              <input
+                type="checkbox"
+                checked={lan[fieldKey]}
+                onChange={(e) =>
+                  updateLanPrinter({ [fieldKey]: e.target.checked })
+                }
+                className="rounded border-slate-300 text-blue-700"
+              />
+              <span className="text-slate-700 font-medium">{fieldLabel}</span>
+            </label>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            disabled={isTestingLanPrint}
+            onClick={() => void handleTestLanPrint()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer disabled:opacity-60"
+          >
+            <Smartphone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {isTestingLanPrint
+                ? 'Đang gửi lệnh in thử...'
+                : 'In thử ESC/POS (Điện thoại / LAN)'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const res = downloadEscPosBinaryFile(
+                SAMPLE_PREVIEW_ORDER,
+                syncedDraft,
+              );
+              setLanTestFeedback({
+                type: res.ok ? 'success' : 'error',
+                text: res.ok
+                  ? `Đã tải file lệnh ESC/POS mẫu ${res.fileName} (${res.byteLength} bytes).`
+                  : 'Không thể tải file mẫu trên trình duyệt này.',
+              });
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Tải file .bin ESC/POS mẫu</span>
+          </button>
+        </div>
+
+        {lanTestFeedback && (
+          <div
+            role="status"
+            className={`rounded-lg border px-3 py-2 text-xs ${
+              lanTestFeedback.type === 'success'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-amber-200 bg-amber-50 text-amber-900'
+            }`}
+          >
+            {lanTestFeedback.text}
+          </div>
+        )}
+
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs text-slate-700">
+          <p className="font-bold text-slate-900">
+            Hướng dẫn kết nối KiotViet KV804 với điện thoại Android:
+          </p>
+          <p>
+            1. Cắm dây LAN từ KV804 vào modem/router Wi-Fi của cửa hàng và đặt IP tĩnh cho máy in (ví dụ <code>192.168.1.200</code>, cổng <code>9100</code>).
+          </p>
+          <p>
+            2. Điện thoại Android bắt buộc kết nối cùng mạng Wi-Fi nội bộ đó. Vì trình duyệt web HTTPS không mở socket TCP <code>9100</code> trực tiếp được, trên Android hãy cài app <strong>RawBT</strong> (khai báo IP:9100 của KV804 trong RawBT) hoặc chạy script <code>scripts/lan-print-bridge.mjs</code> trên máy tính tại quầy nếu chọn chế độ Print Bridge.
+          </p>
         </div>
       </div>
     );
@@ -981,6 +1415,7 @@ export function ShopSettingsAdminPanel({
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           <div className="xl:col-span-6 space-y-5">
             {renderUnifiedPrintEditor()}
+            {renderLanPrinterEditor()}
           </div>
 
           <div className="xl:col-span-6 bg-white border border-slate-200 rounded-xl p-4 space-y-3">

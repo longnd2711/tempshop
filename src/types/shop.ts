@@ -200,6 +200,28 @@ export interface PurchaseNavigationRequest {
 
 export type PrintPaperSize = 'K80' | 'A5' | 'A4';
 
+export type MobilePrintMethod = 'rawbt-escpos' | 'browser-print' | 'bridge-http';
+
+export type EscPosTextEncoding = 'ascii' | 'utf8';
+
+export interface LanPrinterConfig {
+  enabled: boolean;
+  printerName: string;
+  ipAddress: string;
+  port: number;
+  paperWidthMm: 58 | 80;
+  charsPerLine: number;
+  mobilePrintMode: MobilePrintMethod;
+  bridgeUrl: string;
+  textEncoding: EscPosTextEncoding;
+  autoCut: boolean;
+  printQrInEscPos: boolean;
+  beepOnPrint: boolean;
+  openCashDrawer: boolean;
+  autoPrintOnMobile: boolean;
+  desktopUseBridge: boolean;
+}
+
 export interface PrintTemplateConfig {
   title: string;
   headerText: string;
@@ -254,6 +276,7 @@ export interface ShopSettings {
   footerNote: string;
   orderTemplate: PrintTemplateConfig;
   invoiceTemplate: PrintTemplateConfig;
+  lanPrinter?: LanPrinterConfig;
   defaultCatalogSort?: SortOption;
 }
 

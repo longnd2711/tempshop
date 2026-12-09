@@ -55,10 +55,8 @@ import {
   resolveOrderDocumentMode,
 } from '../utils/posLogic';
 import { formatVnd } from '../utils/shopLogic';
-import {
-  DEFAULT_SHOP_SETTINGS,
-  printOrderDocument,
-} from '../utils/shopSettings';
+import { executeSmartOrderPrint } from '../utils/lanPrinter';
+import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import {
   sortRowsByMultiColumns,
   toggleMultiSort,
@@ -1371,13 +1369,18 @@ export function OrdersPage({
 
                             <button
                               type="button"
-                              onClick={() =>
-                                printOrderDocument(
+                              onClick={() => {
+                                void executeSmartOrderPrint(
                                   order,
                                   shopSettings,
                                   resolveOrderDocumentMode(order.isDelivered),
-                                )
-                              }
+                                  { forcePrint: true },
+                                ).then((res) => {
+                                  if (!res.ok || res.channel !== 'browser') {
+                                    setBulkFeedback(res.message);
+                                  }
+                                });
+                              }}
                               title="In hóa đơn bán hàng"
                               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
                             >
