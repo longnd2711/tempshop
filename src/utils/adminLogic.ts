@@ -87,7 +87,7 @@ export interface AdminTabMeta {
 
 export const ADMIN_TAB_ITEMS: AdminTabMeta[] = [
   { id: 'overview', label: 'Tổng quan', hash: '#/admin/overview' },
-  { id: 'pos', label: 'Bán hàng nhiều tab', hash: '#/admin/pos' },
+  { id: 'pos', label: 'Bán hàng nhiều đơn', hash: '#/admin/pos' },
   { id: 'orders', label: 'Danh sách đơn & doanh thu', hash: '#/admin/orders' },
   { id: 'wholesale', label: 'Xuất bán buôn', hash: '#/admin/wholesale' },
   { id: 'customers', label: 'Khách hàng', hash: '#/admin/customers' },

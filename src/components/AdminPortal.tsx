@@ -199,7 +199,7 @@ const TAB_CONFIG: Array<{
   icon: typeof ClipboardList;
 }> = [
   { id: 'overview', label: 'Tổng quan', icon: BarChart3 },
-  { id: 'pos', label: 'Bán hàng nhiều tab', icon: PlusSquare },
+  { id: 'pos', label: 'Bán hàng nhiều đơn', icon: PlusSquare },
   { id: 'orders', label: 'Danh sách đơn & doanh thu', icon: ClipboardList },
   { id: 'wholesale', label: 'Xuất bán buôn', icon: Truck },
   { id: 'customers', label: 'Khách hàng', icon: Users },
@@ -601,7 +601,7 @@ export function AdminPortal({
             ) : (
               <>
                 Tài khoản nhân viên (<strong>staff</strong>) chỉ có quyền truy cập{' '}
-                <strong>Bán hàng nhiều tab</strong>,{' '}
+                <strong>Bán hàng nhiều đơn</strong>,{' '}
                 <strong>Danh sách đơn &amp; doanh thu</strong>,{' '}
                 <strong>Khách hàng</strong> và <strong>Thu Chi &amp; Công nợ</strong>. Các mục{' '}
                 <strong>Tổng quan</strong>,{' '}
@@ -643,7 +643,7 @@ export function AdminPortal({
             <div className="hidden md:flex md:items-center justify-between gap-3">
               <div>
                 <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-                  Bán hàng nhiều tab ({posDraftTabCount})
+                  Bán hàng nhiều đơn ({posDraftTabCount})
                 </h2>
                 <p className="mt-0.5 text-sm text-slate-600">
                   Lên đơn nhanh nhiều tab song song, quét mã vạch và xử lý danh sách đơn hàng chưa hoàn tất ở ngay bên dưới.

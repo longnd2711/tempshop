@@ -221,7 +221,7 @@ export function Header({
               <button
                 type="button"
                 onClick={() => (onOpenPos ? onOpenPos() : onOpenAdminPortal?.())}
-                aria-label="Mở giao diện bán hàng nhiều tab"
+                aria-label="Mở giao diện Bán hàng nhiều đơn"
                 className="hidden md:inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 active:scale-[0.99] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 cursor-pointer"
               >
                 <PlusSquare className="w-4 h-4 shrink-0" aria-hidden="true" />

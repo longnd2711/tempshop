@@ -558,7 +558,7 @@ export function OrdersPage({
               className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Bán hàng nhiều tab</span>
+              <span>Bán hàng nhiều đơn</span>
             </button>
           )}
           <button
@@ -1593,7 +1593,7 @@ export function OrdersPage({
                             type="button"
                             data-testid="order-items-to-pos"
                             onClick={() => handleOpenOrderInPos(order)}
-                            title="Mở sang tab bán hàng nhiều tab để xử lý đơn"
+                            title="Mở đơn hàng để xử lý"
                             aria-label={`Chuyển đơn ${order.orderCode} sang tab bán hàng để xử lý`}
                             className="group w-full text-left p-2 rounded-lg border border-transparent hover:border-blue-200 hover:bg-blue-50/70 transition-colors cursor-pointer"
                           >
