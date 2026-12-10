@@ -325,6 +325,7 @@ export interface UpsertCustomerInput {
   email?: string | null;
   defaultPriceTierId?: string | null;
   notes: string;
+  allowEmptyPhone?: boolean;
 }
 
 export async function upsertAdminCustomer(
@@ -339,7 +340,8 @@ export async function upsertAdminCustomer(
     const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
     const rawName = input.fullName.trim();
     const rawPhone = normalizeCustomerPhoneInput(input.phone);
-    const cleanPhone = rawPhone || rawName;
+    const shouldAllowEmptyPhone = Boolean(input.allowEmptyPhone || input.id);
+    const cleanPhone = rawPhone || (shouldAllowEmptyPhone ? '' : rawName);
     const cleanName = rawName || cleanPhone;
     const cleanNullable = (val?: string | null) => {
       const trimmed = (val ?? '').trim();
@@ -418,6 +420,12 @@ export async function upsertAdminCustomer(
     }
 
     if (error || !data) {
+      if (error && /customers_phone_key/i.test(error.message)) {
+        return {
+          errorMessage:
+            'Cần chạy script db_creat/upgrade_schema_13.sql trong Supabase SQL Editor để cho phép lưu nhiều khách hàng chưa có số điện thoại.',
+        };
+      }
       return { errorMessage: error?.message ?? 'Không thể lưu thông tin khách hàng.' };
     }
     return {

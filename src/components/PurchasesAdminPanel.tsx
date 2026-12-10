@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Building2,
   Check,
   ChevronDown,
@@ -47,6 +48,7 @@ import {
   parsePurchaseOrdersImportWorkbook,
 } from '../utils/adminExcelLogic';
 import {
+  analyzePurchaseCompletionSummary,
   buildNeedImportCandidates,
   calculatePurchaseSummary,
   calculateSupplierDebtMap,
@@ -65,6 +67,7 @@ import {
   syncDiscountFromAmount,
   syncDiscountFromPercent,
   type NeedImportReason,
+  type PurchaseCompletionSummary,
 } from '../utils/adminLogic';
 import {
   exportNeedImportToExcel,
@@ -106,8 +109,40 @@ interface PurchasesAdminPanelProps {
 
 type PurchasesSubTab = 'receipts' | 'need-import' | 'suppliers';
 type SupplierSelectMode = 'existing' | 'new';
-type LineItemMode = 'existing' | 'new';
 type DiscountDriver = 'percent' | 'amount';
+
+interface DropdownAnchorRect {
+  top: number;
+  bottom: number;
+  left: number;
+  width: number;
+  openUpward: boolean;
+}
+
+interface PendingPurchaseCompletionState {
+  summary: PurchaseCompletionSummary;
+  paidAmount: number;
+  poCode: string;
+  supplierName: string;
+}
+
+function createEmptyPurchaseDraftRow(): PurchaseOrderItem {
+  return {
+    productId: '',
+    sku: '',
+    productName: '',
+    unitLabel: 'Cái',
+    conversionFactor: 1,
+    quantity: 1,
+    unitCost: 0,
+    discountPercent: 0,
+    discountAmount: 0,
+    netUnitCost: 0,
+    sellingPrice: 0,
+    lineTotal: 0,
+    isNewProduct: false,
+  };
+}
 
 const NO_SPINNER_CLASS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
@@ -217,13 +252,22 @@ export function PurchasesAdminPanel({
   const [autoCreatePaymentVoucher, setAutoCreatePaymentVoucher] = useState(true);
   const [purchasePaymentMethod, setPurchasePaymentMethod] = useState<'cash' | 'transfer'>('cash');
 
-  const [itemMode, setItemMode] = useState<LineItemMode>('existing');
-  const [productFilterText, setProductFilterText] = useState('');
-  const [selectedProductId, setSelectedProductId] = useState('');
-  const [selectedPackIdx, setSelectedPackIdx] = useState('0');
+  const [isNewProductDrawerOpen, setIsNewProductDrawerOpen] = useState(false);
   const excelInputRef = useRef<HTMLInputElement>(null);
 
-  // New inline product fields (used when itemMode === 'new')
+  // Inline row search & autocomplete dropdown state
+  const [rowSearchMap, setRowSearchMap] = useState<Record<number, string>>({});
+  const [activeSearchRowIdx, setActiveSearchRowIdx] = useState<number | null>(null);
+  const [activeDropdownRect, setActiveDropdownRect] =
+    useState<DropdownAnchorRect | null>(null);
+  const [highlightedOptionIdx, setHighlightedOptionIdx] = useState(0);
+  const rowInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
+  const dropdownContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusRowIdxRef = useRef<number | null>(null);
+  const [pendingCompletionSummary, setPendingCompletionSummary] =
+    useState<PendingPurchaseCompletionState | null>(null);
+
+  // New inline product fields (used inside + Tạo hàng mới ngay drawer)
   const [newSku, setNewSku] = useState('');
   const [newName, setNewName] = useState('');
   const [newCategoryId, setNewCategoryId] = useState('');
@@ -235,7 +279,7 @@ export function PurchasesAdminPanel({
   const [newVatPercent, setNewVatPercent] = useState('');
   const [newImageUrlsText, setNewImageUrlsText] = useState('');
 
-  // Shared pricing & discount fields
+  // Shared pricing & discount fields for new inline product drawer
   const [draftQty, setDraftQty] = useState('1');
   const [draftUnitCost, setDraftUnitCost] = useState('0');
   const [draftDiscountPercent, setDraftDiscountPercent] = useState('0');
@@ -243,7 +287,9 @@ export function PurchasesAdminPanel({
   const [discountDriver, setDiscountDriver] = useState<DiscountDriver>('percent');
   const [draftSellingPrice, setDraftSellingPrice] = useState('0');
 
-  const [draftItems, setDraftItems] = useState<PurchaseOrderItem[]>([]);
+  const [draftItems, setDraftItems] = useState<PurchaseOrderItem[]>(() => [
+    createEmptyPurchaseDraftRow(),
+  ]);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -372,15 +418,28 @@ export function PurchasesAdminPanel({
     );
   }, [suppliers, supplierSearchQuery]);
 
-  const filteredProductOptions = useMemo(() => {
-    const newestFirst = sortProductsByNewest(products);
-    if (!productFilterText.trim()) return newestFirst;
-    return searchAndRankProducts(newestFirst, productFilterText, {
+  const newestProductsFirst = useMemo(
+    () => sortProductsByNewest(products),
+    [products],
+  );
+
+  const activeRowSearchResults = useMemo(() => {
+    if (activeSearchRowIdx === null) return [];
+    const activeRow = draftItems[activeSearchRowIdx];
+    const typedText = rowSearchMap[activeSearchRowIdx] ?? '';
+    const isUneditedSelected =
+      Boolean(activeRow?.productId) &&
+      typedText.trim() === (activeRow?.productName ?? '').trim();
+    const query = isUneditedSelected ? '' : typedText;
+    if (!query.trim()) {
+      return newestProductsFirst.slice(0, 40);
+    }
+    return searchAndRankProducts(newestProductsFirst, query, {
       includeExtraFields: false,
       secondaryComparator: (a, b) =>
         getProductActivityTimestamp(b) - getProductActivityTimestamp(a),
-    });
-  }, [products, productFilterText]);
+    }).slice(0, 40);
+  }, [activeSearchRowIdx, draftItems, newestProductsFirst, rowSearchMap]);
 
   const sortedNeedImportCandidates = useMemo(
     () =>
@@ -580,15 +639,25 @@ export function PurchasesAdminPanel({
     }
   };
 
-  const selectedProduct = useMemo(
-    () => products.find((p) => p.id === selectedProductId) ?? null,
-    [products, selectedProductId],
-  );
+  const productByIdMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (const p of products) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [products]);
 
-  const effectivePackOptions = useMemo(
+  const filledDraftItemsCount = useMemo(
     () =>
-      selectedProduct ? getEffectivePurchasePackOptions(selectedProduct) : [],
-    [selectedProduct],
+      draftItems.filter((item) =>
+        Boolean(
+          item.productId ||
+            item.isNewProduct ||
+            item.sku.trim() ||
+            item.productName.trim(),
+        ),
+      ).length,
+    [draftItems],
   );
 
   const draftSummary = useMemo(
@@ -601,6 +670,82 @@ export function PurchasesAdminPanel({
       setPaidAmountInput(String(draftSummary.totalAmount));
     }
   }, [draftSummary.totalAmount, isPaidManual]);
+
+  const computeDropdownRectForInput = (
+    inputEl: HTMLInputElement,
+  ): DropdownAnchorRect => {
+    const rect = inputEl.getBoundingClientRect();
+    const viewportHeight = window.innerHeight;
+    const spaceBelow = viewportHeight - rect.bottom;
+    const openUpward = spaceBelow < 240 && rect.top > 240;
+    return {
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left,
+      width: Math.max(340, rect.width),
+      openUpward,
+    };
+  };
+
+  useEffect(() => {
+    if (activeSearchRowIdx === null) {
+      setActiveDropdownRect(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const inputEl = rowInputRefs.current[activeSearchRowIdx];
+      if (!inputEl) {
+        setActiveSearchRowIdx(null);
+        return;
+      }
+      setActiveDropdownRect(computeDropdownRectForInput(inputEl));
+    };
+
+    updatePosition();
+
+    const handleOutsideMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      const activeInput = rowInputRefs.current[activeSearchRowIdx];
+      if (activeInput?.contains(target)) return;
+      if (dropdownContainerRef.current?.contains(target)) return;
+      setActiveSearchRowIdx(null);
+    };
+
+    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('resize', updatePosition);
+    document.addEventListener('mousedown', handleOutsideMouseDown);
+    return () => {
+      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('resize', updatePosition);
+      document.removeEventListener('mousedown', handleOutsideMouseDown);
+    };
+  }, [activeSearchRowIdx]);
+
+  useEffect(() => {
+    const targetIdx = pendingFocusRowIdxRef.current;
+    if (targetIdx === null) return;
+    pendingFocusRowIdxRef.current = null;
+    const el = rowInputRefs.current[targetIdx];
+    if (el) {
+      el.focus();
+      setActiveSearchRowIdx(targetIdx);
+      setHighlightedOptionIdx(0);
+      setActiveDropdownRect(computeDropdownRectForInput(el));
+    }
+  }, [draftItems.length]);
+
+  useEffect(() => {
+    if (!pendingCompletionSummary) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isSubmitting) {
+        setPendingCompletionSummary(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pendingCompletionSummary, isSubmitting]);
 
   const historyStats = useMemo(() => {
     const totalReceipts = purchaseOrders.length;
@@ -644,50 +789,163 @@ export function PurchasesAdminPanel({
     setPoCode(generatePurchaseCode(new Date(), shortOrName, existingPoCodes));
   };
 
-  const handleSelectProduct = (prodId: string) => {
-    setSelectedProductId(prodId);
-    const prod = products.find((p) => p.id === prodId);
-    if (!prod) return;
+  const openInlineRowDropdown = (rowIdx: number, inputEl: HTMLInputElement) => {
+    setActiveSearchRowIdx(rowIdx);
+    setHighlightedOptionIdx(0);
+    setActiveDropdownRect(computeDropdownRectForInput(inputEl));
+  };
+
+  const handleSelectProductForRow = (rowIdx: number, prod: Product) => {
     const packOpts = getEffectivePurchasePackOptions(prod);
     const firstPack = packOpts[0] ?? {
       label: prod.baseUnit ?? prod.unit ?? 'Cái',
       factor: 1,
     };
-    setSelectedPackIdx('0');
+    const conversionFactor = Math.max(0.01, firstPack.factor);
     const baseCost = latestCostMap.get(prod.id) ?? prod.costPrice ?? 0;
     const nextUnitCost =
-      baseCost > 0 ? Math.round(baseCost * firstPack.factor) : 0;
-    setDraftUnitCost(String(nextUnitCost));
-    setDraftDiscountPercent('0');
-    setDraftDiscountAmount('0');
-    setDiscountDriver('percent');
-    setDraftSellingPrice(String(prod.price ?? 0));
+      baseCost > 0 ? Math.round(baseCost * conversionFactor) : 0;
+    const nextSellingPrice = Math.max(0, Number(prod.price) || 0);
+
+    setDraftItems((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== rowIdx) return item;
+        const qty = item.quantity > 0 ? item.quantity : 1;
+        const synced = syncDiscountFromPercent(
+          nextUnitCost,
+          item.discountPercent || 0,
+        );
+        const { netUnitCost, lineTotal } = computePurchaseLineTotal(
+          qty,
+          nextUnitCost,
+          synced.discountAmount,
+        );
+        return {
+          ...item,
+          productId: prod.id,
+          sku: prod.sku,
+          productName: prod.name,
+          unitLabel: firstPack.label,
+          conversionFactor,
+          quantity: qty,
+          unitCost: nextUnitCost,
+          discountPercent: synced.discountPercent,
+          discountAmount: synced.discountAmount,
+          netUnitCost,
+          sellingPrice: nextSellingPrice,
+          lineTotal,
+          isNewProduct: false,
+        };
+      }),
+    );
+    setRowSearchMap((prev) => ({
+      ...prev,
+      [rowIdx]: prod.name,
+    }));
+    setFormError(null);
+    setActiveSearchRowIdx(null);
   };
 
-  const handleSelectPackIndex = (rawIdx: string) => {
-    setSelectedPackIdx(rawIdx);
-    if (!selectedProduct) return;
-    const idx = Math.max(0, Number(rawIdx) || 0);
-    const chosen = effectivePackOptions[idx] ?? effectivePackOptions[0];
-    const conv = chosen ? Math.max(0.01, chosen.factor) : 1;
-    const baseCost =
-      latestCostMap.get(selectedProduct.id) ?? selectedProduct.costPrice ?? 0;
-    const nextUnitCost = baseCost > 0 ? Math.round(baseCost * conv) : 0;
-    setDraftUnitCost(String(nextUnitCost));
-    if (discountDriver === 'percent') {
-      const synced = syncDiscountFromPercent(
-        nextUnitCost,
-        Number(draftDiscountPercent) || 0,
+  const handleRowSearchInputChange = (rowIdx: number, rawValue: string) => {
+    setRowSearchMap((prev) => ({
+      ...prev,
+      [rowIdx]: rawValue,
+    }));
+    const currentRow = draftItems[rowIdx];
+    if (
+      currentRow?.productId &&
+      rawValue.trim() !== currentRow.productName.trim()
+    ) {
+      setDraftItems((prev) =>
+        prev.map((item, idx) =>
+          idx === rowIdx
+            ? {
+                ...item,
+                productId: '',
+                sku: '',
+                productName: '',
+                unitCost: 0,
+                discountPercent: 0,
+                discountAmount: 0,
+                netUnitCost: 0,
+                sellingPrice: 0,
+                lineTotal: 0,
+              }
+            : item,
+        ),
       );
-      setDraftDiscountAmount(String(synced.discountAmount));
-    } else {
-      const synced = syncDiscountFromAmount(
-        nextUnitCost,
-        Number(draftDiscountAmount) || 0,
-      );
-      setDraftDiscountPercent(String(synced.discountPercent));
-      setDraftDiscountAmount(String(synced.discountAmount));
     }
+    const inputEl = rowInputRefs.current[rowIdx];
+    if (inputEl) {
+      setActiveSearchRowIdx(rowIdx);
+      setHighlightedOptionIdx(0);
+      setActiveDropdownRect(computeDropdownRectForInput(inputEl));
+    }
+  };
+
+  const handleClearRowProductSelection = (rowIdx: number) => {
+    setRowSearchMap((prev) => ({
+      ...prev,
+      [rowIdx]: '',
+    }));
+    setDraftItems((prev) =>
+      prev.map((item, idx) =>
+        idx === rowIdx
+          ? {
+              ...createEmptyPurchaseDraftRow(),
+              quantity: item.quantity > 0 ? item.quantity : 1,
+            }
+          : item,
+      ),
+    );
+    const el = rowInputRefs.current[rowIdx];
+    if (el) {
+      el.focus();
+      openInlineRowDropdown(rowIdx, el);
+    }
+  };
+
+  const handleChangeRowPack = (rowIdx: number, packIdx: number) => {
+    setDraftItems((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== rowIdx) return item;
+        const prod = productByIdMap.get(item.productId);
+        if (!prod) return item;
+        const packOpts = getEffectivePurchasePackOptions(prod);
+        const chosen = packOpts[packIdx] ?? packOpts[0];
+        if (!chosen) return item;
+        const nextConv = Math.max(0.01, chosen.factor);
+        const baseCost = latestCostMap.get(prod.id) ?? prod.costPrice ?? 0;
+        const nextUnitCost =
+          baseCost > 0 ? Math.round(baseCost * nextConv) : item.unitCost;
+        const synced = syncDiscountFromPercent(
+          nextUnitCost,
+          item.discountPercent || 0,
+        );
+        const { netUnitCost, lineTotal } = computePurchaseLineTotal(
+          item.quantity,
+          nextUnitCost,
+          synced.discountAmount,
+        );
+        return {
+          ...item,
+          unitLabel: chosen.label,
+          conversionFactor: nextConv,
+          unitCost: nextUnitCost,
+          discountPercent: synced.discountPercent,
+          discountAmount: synced.discountAmount,
+          netUnitCost,
+          lineTotal,
+        };
+      }),
+    );
+  };
+
+  const handleAddBlankRetailRow = () => {
+    const nextIdx = draftItems.length;
+    pendingFocusRowIdxRef.current = nextIdx;
+    setDraftItems((prev) => [...prev, createEmptyPurchaseDraftRow()]);
+    setFormError(null);
   };
 
   const handleDraftUnitCostChange = (rawValue: string) => {
@@ -725,7 +983,7 @@ export function PurchasesAdminPanel({
     setDraftDiscountPercent(String(synced.discountPercent));
   };
 
-  const handleAddDraftItem = () => {
+  const handleAddNewProductToDraft = () => {
     const qty = Number(draftQty);
     const unitCost = Math.max(0, Number(draftUnitCost) || 0);
     const discountAmount = Math.min(
@@ -748,44 +1006,6 @@ export function PurchasesAdminPanel({
       return;
     }
 
-    if (itemMode === 'existing') {
-      if (!selectedProduct) {
-        setFormError('Vui lòng chọn một mặt hàng để thêm vào phiếu nhập.');
-        return;
-      }
-
-      const idx = Math.max(0, Number(selectedPackIdx) || 0);
-      const chosenPack = effectivePackOptions[idx] ??
-        effectivePackOptions[0] ?? {
-          label: selectedProduct.baseUnit ?? selectedProduct.unit,
-          factor: 1,
-        };
-      const conversionFactor = Math.max(0.01, chosenPack.factor);
-      const unitLabel = chosenPack.label;
-
-      setFormError(null);
-      setDraftItems((prev) => [
-        ...prev,
-        {
-          productId: selectedProduct.id,
-          sku: selectedProduct.sku,
-          productName: selectedProduct.name,
-          unitLabel,
-          conversionFactor,
-          quantity: qty,
-          unitCost,
-          discountPercent,
-          discountAmount,
-          netUnitCost,
-          sellingPrice,
-          lineTotal,
-          isNewProduct: false,
-        },
-      ]);
-      setDraftQty('1');
-      return;
-    }
-
     const cleanSku = newSku.trim().toUpperCase();
     const cleanName = newName.trim();
     if (!cleanSku || !cleanName) {
@@ -805,32 +1025,39 @@ export function PurchasesAdminPanel({
     }
 
     setFormError(null);
-    setDraftItems((prev) => [
-      ...prev,
-      {
-        productId: '',
-        sku: cleanSku,
-        productName: cleanName,
-        unitLabel,
-        conversionFactor,
-        quantity: qty,
-        unitCost,
-        discountPercent,
-        discountAmount,
-        netUnitCost,
-        sellingPrice,
-        lineTotal,
-        isNewProduct: true,
-        newProductCategoryId: newCategoryId || null,
-        newProductBarcode: newBarcode.trim() || undefined,
-        newProductBrand: newBrand.trim() || undefined,
-        newProductBaseUnit: baseUnit,
-        newProductUnit: packUnit,
-        newProductConversionRate: convRate,
-        newProductImageUrls: parseImageUrlsInput(newImageUrlsText),
-        newProductVatPercent: parsedNewVat.value,
-      },
-    ]);
+    const newRow: PurchaseOrderItem = {
+      productId: '',
+      sku: cleanSku,
+      productName: cleanName,
+      unitLabel,
+      conversionFactor,
+      quantity: qty,
+      unitCost,
+      discountPercent,
+      discountAmount,
+      netUnitCost,
+      sellingPrice,
+      lineTotal,
+      isNewProduct: true,
+      newProductCategoryId: newCategoryId || null,
+      newProductBarcode: newBarcode.trim() || undefined,
+      newProductBrand: newBrand.trim() || undefined,
+      newProductBaseUnit: baseUnit,
+      newProductUnit: packUnit,
+      newProductConversionRate: convRate,
+      newProductImageUrls: parseImageUrlsInput(newImageUrlsText),
+      newProductVatPercent: parsedNewVat.value,
+    };
+
+    setDraftItems((prev) => {
+      const onlyOneEmptyRow =
+        prev.length === 1 &&
+        !prev[0].productId &&
+        !prev[0].isNewProduct &&
+        !prev[0].sku.trim() &&
+        !prev[0].productName.trim();
+      return onlyOneEmptyRow ? [newRow] : [...prev, newRow];
+    });
 
     setNewSku('');
     setNewName('');
@@ -843,6 +1070,7 @@ export function PurchasesAdminPanel({
     setDraftDiscountPercent('0');
     setDraftDiscountAmount('0');
     setDraftSellingPrice('0');
+    setIsNewProductDrawerOpen(false);
   };
 
   const handleUpdateDraftRow = (
@@ -917,7 +1145,20 @@ export function PurchasesAdminPanel({
   };
 
   const handleRemoveDraftItem = (idx: number) => {
-    setDraftItems((prev) => prev.filter((_, i) => i !== idx));
+    setActiveSearchRowIdx(null);
+    setRowSearchMap((prev) => {
+      const next: Record<number, string> = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        const numKey = Number(k);
+        if (numKey < idx) next[numKey] = v;
+        else if (numKey > idx) next[numKey - 1] = v;
+      });
+      return next;
+    });
+    setDraftItems((prev) => {
+      const filtered = prev.filter((_, i) => i !== idx);
+      return filtered.length > 0 ? filtered : [createEmptyPurchaseDraftRow()];
+    });
   };
 
   const handleImportExcelFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -940,7 +1181,22 @@ export function PurchasesAdminPanel({
     }
 
     setFormError(null);
-    setDraftItems((prev) => [...prev, ...parsed.items]);
+    setDraftItems((prev) => {
+      const hasOnlyEmptyRow =
+        prev.length === 1 &&
+        !prev[0].productId &&
+        !prev[0].isNewProduct &&
+        !prev[0].sku.trim() &&
+        !prev[0].productName.trim();
+      const base = hasOnlyEmptyRow ? [] : prev;
+      const merged = [...base, ...parsed.items];
+      const nextMap: Record<number, string> = {};
+      merged.forEach((it, index) => {
+        if (it.productName) nextMap[index] = it.productName;
+      });
+      setRowSearchMap(nextMap);
+      return merged;
+    });
     setFeedback(
       `Đã nhập ${parsed.items.length} dòng từ "${file.name}" (${parsed.matchedCount} khớp kho, ${parsed.newProductCount} hàng mới).`,
     );
@@ -1011,7 +1267,19 @@ export function PurchasesAdminPanel({
     setNewSupNotes('');
     setNote('');
     setUpdateCostPrice(true);
-    setDraftItems(prefilledItems);
+    const initialRows =
+      prefilledItems.length > 0
+        ? prefilledItems
+        : [createEmptyPurchaseDraftRow()];
+    setDraftItems(initialRows);
+    const initialSearchMap: Record<number, string> = {};
+    initialRows.forEach((it, idx) => {
+      if (it.productName) initialSearchMap[idx] = it.productName;
+    });
+    setRowSearchMap(initialSearchMap);
+    setActiveSearchRowIdx(null);
+    setPendingCompletionSummary(null);
+    setIsNewProductDrawerOpen(false);
     setDraftExtraFees([]);
     setCustomFeeLabel('');
     setCustomFeeAmount('');
@@ -1019,30 +1287,14 @@ export function PurchasesAdminPanel({
     setAutoCreatePaymentVoucher(true);
     setPurchasePaymentMethod('cash');
     setFormError(null);
-    setItemMode('existing');
-    setProductFilterText('');
+    setDraftQty('1');
+    setDraftUnitCost('0');
     setDraftDiscountPercent('0');
     setDraftDiscountAmount('0');
     setDiscountDriver('percent');
+    setDraftSellingPrice('0');
     setNewVatPercent('');
     setNewImageUrlsText('');
-    if (products[0]) {
-      const firstPack = getEffectivePurchasePackOptions(products[0])[0];
-      const baseCost =
-        latestCostMap.get(products[0].id) ?? products[0].costPrice ?? 0;
-      const factor = firstPack ? firstPack.factor : 1;
-      setSelectedProductId(products[0].id);
-      setSelectedPackIdx('0');
-      setDraftUnitCost(
-        String(baseCost > 0 ? Math.round(baseCost * factor) : 0),
-      );
-      setDraftSellingPrice(String(products[0].price ?? 0));
-    } else {
-      setItemMode('new');
-      setSelectedPackIdx('0');
-      setDraftUnitCost('0');
-      setDraftSellingPrice('0');
-    }
     setIsCreateOpen(true);
   };
 
@@ -1136,7 +1388,7 @@ export function PurchasesAdminPanel({
     }
   };
 
-  const handleCreatePurchaseOrder = async (e: FormEvent) => {
+  const handleCreatePurchaseOrder = (e: FormEvent) => {
     e.preventDefault();
     if (!poCode.trim()) {
       setFormError('Vui lòng nhập Mã phiếu nhập.');
@@ -1146,16 +1398,68 @@ export function PurchasesAdminPanel({
       setFormError('Vui lòng nhập Tên nhà cung cấp mới (hoặc chuyển sang chọn NCC cũ).');
       return;
     }
-    if (draftItems.length === 0) {
-      setFormError('Vui lòng thêm ít nhất 1 sản phẩm vào đơn nhập hàng.');
+
+    const validItems: PurchaseOrderItem[] = [];
+    for (let idx = 0; idx < draftItems.length; idx += 1) {
+      const item = draftItems[idx];
+      const typedSearch = (rowSearchMap[idx] ?? '').trim();
+      const isUntouchedBlank =
+        !item.productId &&
+        !item.isNewProduct &&
+        !item.sku.trim() &&
+        !item.productName.trim() &&
+        !typedSearch;
+      if (isUntouchedBlank) continue;
+
+      if (!item.isNewProduct && !item.productId) {
+        setFormError(
+          `Dòng #${idx + 1} ("${typedSearch || 'Chưa chọn'}") chưa chọn mặt hàng từ danh sách. Vui lòng chọn mặt hàng hoặc xóa dòng.`,
+        );
+        return;
+      }
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+        setFormError(
+          `Số lượng nhập tại dòng #${idx + 1} (${item.productName || item.sku}) phải lớn hơn 0.`,
+        );
+        return;
+      }
+      validItems.push(item);
+    }
+
+    if (validItems.length === 0) {
+      setFormError('Vui lòng chọn ít nhất 1 mặt hàng vào phiếu nhập hàng.');
       return;
     }
 
-    const totalBill = draftSummary.totalAmount;
+    const normalizedFees = normalizeExtraFees(draftExtraFees);
+    const summary = analyzePurchaseCompletionSummary({
+      items: validItems,
+      extraFees: normalizedFees,
+      products,
+      latestCostMap,
+    });
     const resolvedPaidAmount = Math.min(
-      totalBill,
+      summary.totalAmount,
       Math.max(0, Math.round(Number(paidAmountInput) || 0)),
     );
+    const resolvedSupplierLabel =
+      supplierMode === 'new'
+        ? newSupName.trim()
+        : selectedSupplier?.name ?? 'Chưa chọn NCC';
+
+    setFormError(null);
+    setActiveSearchRowIdx(null);
+    setPendingCompletionSummary({
+      summary,
+      paidAmount: resolvedPaidAmount,
+      poCode: poCode.trim(),
+      supplierName: resolvedSupplierLabel,
+    });
+  };
+
+  const handleConfirmCompletePurchaseOrder = async () => {
+    if (!pendingCompletionSummary || isSubmitting) return;
+    const { summary, paidAmount: resolvedPaidAmount } = pendingCompletionSummary;
 
     setFormError(null);
     setIsSubmitting(true);
@@ -1179,6 +1483,7 @@ export function PurchasesAdminPanel({
           notes: newSupNotes.trim(),
         });
         if (supRes.errorMessage || !supRes.supplier) {
+          setPendingCompletionSummary(null);
           setFormError(
             supRes.errorMessage ?? 'Không thể lưu nhà cung cấp mới.',
           );
@@ -1198,7 +1503,7 @@ export function PurchasesAdminPanel({
         supplierName: resolvedSupplierName,
         note,
         updateCostPrice,
-        items: draftItems,
+        items: summary.consolidatedItems,
         extraFees: normalizedFees,
         paidAmount: resolvedPaidAmount,
         autoCreateVoucher: autoCreatePaymentVoucher,
@@ -1206,6 +1511,7 @@ export function PurchasesAdminPanel({
       });
 
       if (!res.ok) {
+        setPendingCompletionSummary(null);
         setFormError(res.errorMessage ?? 'Không thể tạo đơn nhập hàng.');
         return;
       }
@@ -1244,15 +1550,21 @@ export function PurchasesAdminPanel({
         }
       }
 
+      setPendingCompletionSummary(null);
       setIsCreateOpen(false);
-      setDraftItems([]);
+      setDraftItems([createEmptyPurchaseDraftRow()]);
+      setRowSearchMap({});
       setDraftExtraFees([]);
       setFeedback(
         supplierMode === 'new'
           ? `Đã tạo nhà cung cấp "${resolvedSupplierName}", lưu đơn nhập hàng ${poCode.trim()}${voucherFeedbackSuffix}.`
           : `Đã lưu đơn nhập hàng ${poCode.trim()}, cập nhật tồn kho${voucherFeedbackSuffix}.`,
       );
-      await onRefresh();
+      await Promise.all([
+        onRefresh(),
+        onRefreshProducts?.(),
+        supplierMode === 'new' ? onRefreshSuppliers() : Promise.resolve(),
+      ]);
     } finally {
       setIsSubmitting(false);
     }
@@ -1928,11 +2240,16 @@ export function PurchasesAdminPanel({
                   )}
                 </div>
 
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-4">
+                <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-                      Thêm mặt hàng vào phiếu
-                    </p>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+                        Danh sách hàng lẻ nhập kho
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Nhập tên, SKU hoặc mã vạch trực tiếp trong từng dòng để chọn sản phẩm; giá nhập và giá bán sẽ tự động điền và chỉ cập nhật vào kho khi xác nhận hoàn tất.
+                      </p>
+                    </div>
 
                     <div className="flex flex-wrap items-center gap-2">
                       <input
@@ -1951,371 +2268,310 @@ export function PurchasesAdminPanel({
                         <span>Nhập từ Excel / CSV</span>
                       </button>
 
-                      <div className="inline-flex p-1 bg-slate-200/80 rounded-lg">
-                        <button
-                          type="button"
-                          onClick={() => setItemMode('existing')}
-                          className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                            itemMode === 'existing'
-                              ? 'bg-white text-slate-900 shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Hàng đã có sẵn
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setItemMode('new');
-                            setSelectedPackIdx('0');
-                            setDraftUnitCost('0');
-                            setDraftDiscountPercent('0');
-                            setDraftDiscountAmount('0');
-                            setDraftSellingPrice('0');
-                          }}
-                          className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                            itemMode === 'new'
-                              ? 'bg-blue-700 text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          + Tạo hàng mới ngay
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {itemMode === 'existing' ? (
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-                      <div className="md:col-span-6 space-y-1.5">
-                        <label className="block text-xs font-medium text-slate-700">
-                          Tìm &amp; chọn hàng hóa có sẵn
-                        </label>
-                        <input
-                          type="search"
-                          value={productFilterText}
-                          onChange={(e) => setProductFilterText(e.target.value)}
-                          placeholder="Lọc nhanh theo tên, SKU hoặc mã vạch..."
-                          className="w-full min-h-[36px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-                        />
-                        <select
-                          aria-label="Chọn mặt hàng cần nhập"
-                          value={selectedProductId}
-                          onChange={(e) => handleSelectProduct(e.target.value)}
-                          className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        >
-                          <option value="">
-                            -- Chọn sản phẩm ({filteredProductOptions.length}) --
-                          </option>
-                          {filteredProductOptions.map((prod) => (
-                            <option key={prod.id} value={prod.id}>
-                              [{prod.sku}] {prod.name} (Tồn: {prod.stock} · Giá bán:{' '}
-                              {formatVnd(prod.price)})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="md:col-span-3">
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Đơn vị nhập
-                        </label>
-                        <select
-                          aria-label="Đơn vị nhập hàng"
-                          value={selectedPackIdx}
-                          onChange={(e) => handleSelectPackIndex(e.target.value)}
-                          disabled={!selectedProduct}
-                          className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        >
-                          {effectivePackOptions.length === 0 ? (
-                            <option value="0">Cơ bản (x1)</option>
-                          ) : (
-                            effectivePackOptions.map((opt, idx) => (
-                              <option
-                                key={`${opt.label}-${opt.factor}`}
-                                value={String(idx)}
-                              >
-                                {opt.label} (x{opt.factor})
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </div>
-
-                      <div className="md:col-span-3">
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Giá bán mới / hiện tại (đ)
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="100"
-                          value={draftSellingPrice}
-                          onChange={(e) => setDraftSellingPrice(e.target.value)}
-                          className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg font-semibold text-blue-700 ${NO_SPINNER_CLASS}`}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Mã hàng (SKU) *
-                        </label>
-                        <input
-                          type="text"
-                          value={newSku}
-                          onChange={(e) => setNewSku(e.target.value)}
-                          placeholder="VD: VPP-MOI-01"
-                          className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="new-product-barcode"
-                          className="block text-xs font-medium text-slate-700 mb-1"
-                        >
-                          Mã vạch (Barcode)
-                        </label>
-                        <input
-                          id="new-product-barcode"
-                          type="text"
-                          value={newBarcode}
-                          onChange={(e) => setNewBarcode(e.target.value)}
-                          placeholder="Quét hoặc nhập mã vạch (893...)"
-                          className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-2">
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Tên hàng hóa mới *
-                        </label>
-                        <input
-                          type="text"
-                          value={newName}
-                          onChange={(e) => setNewName(e.target.value)}
-                          placeholder="VD: Bút dạ quang Pastel hộp 6 cây"
-                          className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Nhóm hàng
-                        </label>
-                        <select
-                          value={newCategoryId}
-                          onChange={(e) => setNewCategoryId(e.target.value)}
-                          className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        >
-                          <option value="">-- Chọn nhóm hàng --</option>
-                          {categories.map((cat) => (
-                            <option key={cat.id} value={cat.id}>
-                              {cat.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Thương hiệu
-                        </label>
-                        <input
-                          type="text"
-                          value={newBrand}
-                          onChange={(e) => setNewBrand(e.target.value)}
-                          placeholder="Thiên Long, Hồng Hà..."
-                          className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                        />
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2">
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                            ĐVT cơ bản
-                          </label>
-                          <input
-                            type="text"
-                            value={newBaseUnit}
-                            onChange={(e) => setNewBaseUnit(e.target.value)}
-                            className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                            ĐVT quy cách
-                          </label>
-                          <input
-                            type="text"
-                            value={newUnit}
-                            onChange={(e) => setNewUnit(e.target.value)}
-                            className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                            Quy đổi
-                          </label>
-                          <input
-                            type="number"
-                            min="1"
-                            step="1"
-                            value={newConversionRate}
-                            onChange={(e) => setNewConversionRate(e.target.value)}
-                            className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                          />
-                        </div>
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Giá bán gồm thuế (đ) *
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="100"
-                          value={draftSellingPrice}
-                          onChange={(e) => setDraftSellingPrice(e.target.value)}
-                          className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg font-semibold text-blue-700 ${NO_SPINNER_CLASS}`}
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="new-product-vat"
-                          className="block text-xs font-medium text-slate-700 mb-1"
-                        >
-                          Thuế VAT (%) <span className="font-normal text-slate-400">(không cộng thêm)</span>
-                        </label>
-                        <input
-                          id="new-product-vat"
-                          type="number"
-                          min="0"
-                          max="100"
-                          step="0.1"
-                          value={newVatPercent}
-                          onChange={(e) => setNewVatPercent(e.target.value)}
-                          placeholder="Theo nhóm hàng"
-                          className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                        />
-                      </div>
-
-                      <div className="sm:col-span-2 lg:col-span-3">
-                        <ProductImageUploader
-                          sku={newSku}
-                          imageUrlsText={newImageUrlsText}
-                          onChangeImageUrlsText={setNewImageUrlsText}
-                          compact
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 items-end pt-1 border-t border-slate-200/80">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Số lượng nhập
-                      </label>
-                      <input
-                        type="number"
-                        min="0.01"
-                        step="1"
-                        value={draftQty}
-                        onChange={(e) => setDraftQty(e.target.value)}
-                        className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Đơn giá nhập (đ)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="100"
-                        value={draftUnitCost}
-                        onChange={(e) => handleDraftUnitCostChange(e.target.value)}
-                        className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Giảm giá %
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.5"
-                        value={draftDiscountPercent}
-                        onChange={(e) =>
-                          handleDraftDiscountPercentChange(e.target.value)
-                        }
-                        className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Giảm giá (đ) (trên ĐV)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="100"
-                        value={draftDiscountAmount}
-                        onChange={(e) =>
-                          handleDraftDiscountAmountChange(e.target.value)
-                        }
-                        className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                      />
-                    </div>
-
-                    <div>
                       <button
                         type="button"
-                        onClick={handleAddDraftItem}
-                        className="w-full min-h-[40px] px-3 py-2 inline-flex items-center justify-center gap-1.5 text-sm font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-lg cursor-pointer"
+                        onClick={() => {
+                          setIsNewProductDrawerOpen((prev) => {
+                            const next = !prev;
+                            if (next) {
+                              setDraftQty('1');
+                              setDraftUnitCost('0');
+                              setDraftDiscountPercent('0');
+                              setDraftDiscountAmount('0');
+                              setDiscountDriver('percent');
+                              setDraftSellingPrice('0');
+                            }
+                            return next;
+                          });
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                          isNewProductDrawerOpen
+                            ? 'bg-blue-700 text-white border-blue-700'
+                            : 'bg-white text-slate-800 hover:bg-slate-100 border-slate-300'
+                        }`}
                       >
-                        <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                        <span>Thêm dòng</span>
+                        <PackagePlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>+ Tạo hàng mới ngay</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleAddBlankRetailRow}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>+ Thêm dòng hàng lẻ</span>
                       </button>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                    <span>
-                      Đơn giá nhập sau giảm:{' '}
-                      <strong className="text-slate-900 tabular-nums">
-                        {formatVnd(previewLine.netUnitCost)}
-                      </strong>
-                      {' · '}Thành tiền dòng:{' '}
-                      <strong className="text-blue-700 tabular-nums">
-                        {formatVnd(previewLine.lineTotal)}
-                      </strong>
-                    </span>
-                    {itemMode === 'existing' && selectedProduct && (
-                      <span>
-                        Giá bán hiện tại trên web:{' '}
-                        <strong>{formatVnd(selectedProduct.price)}</strong>
-                      </span>
-                    )}
-                  </div>
-                </div>
+                  {isNewProductDrawerOpen && (
+                    <div className="p-4 bg-slate-50 border border-blue-200 rounded-xl space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold uppercase tracking-wide text-blue-900">
+                          Tạo nhanh hàng hóa mới vào phiếu
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setIsNewProductDrawerOpen(false)}
+                          aria-label="Đóng khung tạo hàng mới"
+                          className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
 
-                {draftItems.length > 0 && (
-                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Mã hàng (SKU) *
+                          </label>
+                          <input
+                            type="text"
+                            value={newSku}
+                            onChange={(e) => setNewSku(e.target.value)}
+                            placeholder="VD: VPP-MOI-01"
+                            className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="new-product-barcode"
+                            className="block text-xs font-medium text-slate-700 mb-1"
+                          >
+                            Mã vạch (Barcode)
+                          </label>
+                          <input
+                            id="new-product-barcode"
+                            type="text"
+                            value={newBarcode}
+                            onChange={(e) => setNewBarcode(e.target.value)}
+                            placeholder="Quét hoặc nhập mã vạch (893...)"
+                            className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Tên hàng hóa mới *
+                          </label>
+                          <input
+                            type="text"
+                            value={newName}
+                            onChange={(e) => setNewName(e.target.value)}
+                            placeholder="VD: Bút dạ quang Pastel hộp 6 cây"
+                            className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Nhóm hàng
+                          </label>
+                          <select
+                            value={newCategoryId}
+                            onChange={(e) => setNewCategoryId(e.target.value)}
+                            className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          >
+                            <option value="">-- Chọn nhóm hàng --</option>
+                            {categories.map((cat) => (
+                              <option key={cat.id} value={cat.id}>
+                                {cat.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Thương hiệu
+                          </label>
+                          <input
+                            type="text"
+                            value={newBrand}
+                            onChange={(e) => setNewBrand(e.target.value)}
+                            placeholder="Thiên Long, Hồng Hà..."
+                            className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              ĐVT cơ bản
+                            </label>
+                            <input
+                              type="text"
+                              value={newBaseUnit}
+                              onChange={(e) => setNewBaseUnit(e.target.value)}
+                              className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              ĐVT quy cách
+                            </label>
+                            <input
+                              type="text"
+                              value={newUnit}
+                              onChange={(e) => setNewUnit(e.target.value)}
+                              className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              Quy đổi
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={newConversionRate}
+                              onChange={(e) => setNewConversionRate(e.target.value)}
+                              className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Giá bán gồm thuế (đ) *
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="100"
+                            value={draftSellingPrice}
+                            onChange={(e) => setDraftSellingPrice(e.target.value)}
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg font-semibold text-blue-700 ${NO_SPINNER_CLASS}`}
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="new-product-vat"
+                            className="block text-xs font-medium text-slate-700 mb-1"
+                          >
+                            Thuế VAT (%) <span className="font-normal text-slate-400">(không cộng thêm)</span>
+                          </label>
+                          <input
+                            id="new-product-vat"
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="0.1"
+                            value={newVatPercent}
+                            onChange={(e) => setNewVatPercent(e.target.value)}
+                            placeholder="Theo nhóm hàng"
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2 lg:col-span-3">
+                          <ProductImageUploader
+                            sku={newSku}
+                            imageUrlsText={newImageUrlsText}
+                            onChangeImageUrlsText={setNewImageUrlsText}
+                            compact
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 items-end pt-2 border-t border-slate-200/80">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Số lượng nhập
+                          </label>
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="1"
+                            value={draftQty}
+                            onChange={(e) => setDraftQty(e.target.value)}
+                            className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Đơn giá nhập (đ)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="100"
+                            value={draftUnitCost}
+                            onChange={(e) => handleDraftUnitCostChange(e.target.value)}
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Giảm giá %
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="0.5"
+                            value={draftDiscountPercent}
+                            onChange={(e) =>
+                              handleDraftDiscountPercentChange(e.target.value)
+                            }
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1">
+                            Giảm giá (đ) (trên ĐV)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="100"
+                            value={draftDiscountAmount}
+                            onChange={(e) =>
+                              handleDraftDiscountAmountChange(e.target.value)
+                            }
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                          />
+                        </div>
+
+                        <div>
+                          <button
+                            type="button"
+                            onClick={handleAddNewProductToDraft}
+                            className="w-full min-h-[40px] px-3 py-2 inline-flex items-center justify-center gap-1.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                          >
+                            <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                            <span>Thêm hàng mới</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="text-xs text-slate-600">
+                        Đơn giá nhập sau giảm:{' '}
+                        <strong className="text-slate-900 tabular-nums">
+                          {formatVnd(previewLine.netUnitCost)}
+                        </strong>
+                        {' · '}Thành tiền dòng:{' '}
+                        <strong className="text-blue-700 tabular-nums">
+                          {formatVnd(previewLine.lineTotal)}
+                        </strong>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
                     <div className="overflow-x-auto">
-                      <table className="w-full min-w-[960px] text-left border-collapse text-sm">
+                      <table className="w-full min-w-[1040px] text-left border-collapse text-sm">
                         <thead>
                           <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                            <th className="py-2.5 px-3">Mặt hàng</th>
+                            <th className="py-2.5 px-2.5 text-center w-10">#</th>
+                            <th className="py-2.5 px-3 min-w-[270px]">Mặt hàng (gõ tên / mã hàng)</th>
                             <th className="py-2.5 px-3">ĐVT</th>
                             <th className="py-2.5 px-3 text-right">SL</th>
                             <th className="py-2.5 px-3 text-right">Đơn giá nhập</th>
@@ -2323,136 +2579,339 @@ export function PurchasesAdminPanel({
                             <th className="py-2.5 px-3 text-right">Giảm giá (đ)</th>
                             <th className="py-2.5 px-3 text-right">Giá bán (đ)</th>
                             <th className="py-2.5 px-3 text-right">Thành tiền</th>
-                            <th className="py-2.5 px-3 text-right">Xóa</th>
+                            <th className="py-2.5 px-3 text-right w-12">Xóa</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200">
-                          {draftItems.map((item, idx) => (
-                            <tr key={`${item.sku}-${idx}`}>
-                              <td className="py-2.5 px-3">
-                                <div className="flex items-center gap-1.5">
-                                  <p className="font-medium text-slate-900">
-                                    {item.productName}
-                                  </p>
-                                  {item.isNewProduct && (
-                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
-                                      Hàng mới
+                          {draftItems.map((item, idx) => {
+                            const matchedProd = item.productId
+                              ? productByIdMap.get(item.productId)
+                              : undefined;
+                            const rowPackOptions = matchedProd
+                              ? getEffectivePurchasePackOptions(matchedProd)
+                              : [];
+                            const selectedPackIndex = Math.max(
+                              0,
+                              rowPackOptions.findIndex(
+                                (opt) =>
+                                  Math.abs(opt.factor - item.conversionFactor) <
+                                    0.001 &&
+                                  opt.label.trim().toLowerCase() ===
+                                    item.unitLabel.trim().toLowerCase(),
+                              ),
+                            );
+                            const rowSearchValue =
+                              rowSearchMap[idx] ??
+                              (item.productId ? item.productName : '');
+                            const baseUnitName =
+                              matchedProd?.baseUnit ??
+                              matchedProd?.unit ??
+                              item.unitLabel;
+                            const oldImportCost = matchedProd
+                              ? latestCostMap.get(matchedProd.id) ??
+                                matchedProd.costPrice ??
+                                0
+                              : 0;
+
+                            return (
+                              <tr key={`draft-row-${idx}`} className="align-top">
+                                <td className="py-2.5 px-2.5 text-center text-xs text-slate-500 tabular-nums pt-3.5">
+                                  {idx + 1}
+                                </td>
+                                <td className="py-2.5 px-3 min-w-[270px]">
+                                  {item.isNewProduct ? (
+                                    <div>
+                                      <div className="flex items-center gap-1.5">
+                                        <p className="font-medium text-slate-900">
+                                          {item.productName}
+                                        </p>
+                                        <span className="px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
+                                          Hàng mới
+                                        </span>
+                                        {item.newProductVatPercent !== null &&
+                                          item.newProductVatPercent !== undefined && (
+                                            <span className="px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded">
+                                              VAT {item.newProductVatPercent}%
+                                            </span>
+                                          )}
+                                      </div>
+                                      <p className="font-mono text-xs text-slate-500">
+                                        {item.sku}
+                                      </p>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1">
+                                      <div className="relative">
+                                        <Search
+                                          className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                                          aria-hidden="true"
+                                        />
+                                        <input
+                                          ref={(el) => {
+                                            rowInputRefs.current[idx] = el;
+                                          }}
+                                          type="text"
+                                          value={rowSearchValue}
+                                          aria-label={`Tìm hoặc chọn mặt hàng dòng ${idx + 1}`}
+                                          placeholder="Gõ tên, SKU hoặc mã vạch..."
+                                          onFocus={(e) => {
+                                            openInlineRowDropdown(idx, e.currentTarget);
+                                          }}
+                                          onChange={(e) =>
+                                            handleRowSearchInputChange(
+                                              idx,
+                                              e.target.value,
+                                            )
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Escape') {
+                                              setActiveSearchRowIdx(null);
+                                              return;
+                                            }
+                                            if (e.key === 'ArrowDown') {
+                                              e.preventDefault();
+                                              if (activeSearchRowIdx !== idx) {
+                                                openInlineRowDropdown(
+                                                  idx,
+                                                  e.currentTarget,
+                                                );
+                                              } else if (
+                                                activeRowSearchResults.length > 0
+                                              ) {
+                                                setHighlightedOptionIdx((prev) =>
+                                                  (prev + 1) %
+                                                  activeRowSearchResults.length,
+                                                );
+                                              }
+                                              return;
+                                            }
+                                            if (e.key === 'ArrowUp') {
+                                              e.preventDefault();
+                                              if (activeRowSearchResults.length > 0) {
+                                                setHighlightedOptionIdx((prev) =>
+                                                  (prev -
+                                                    1 +
+                                                    activeRowSearchResults.length) %
+                                                  activeRowSearchResults.length,
+                                                );
+                                              }
+                                              return;
+                                            }
+                                            if (e.key === 'Enter') {
+                                              const q = rowSearchValue
+                                                .trim()
+                                                .toLowerCase();
+                                              const exactMatch = q
+                                                ? products.find(
+                                                    (p) =>
+                                                      p.sku
+                                                        .trim()
+                                                        .toLowerCase() === q ||
+                                                      (p.barcode ?? '')
+                                                        .trim()
+                                                        .toLowerCase() === q,
+                                                  )
+                                                : undefined;
+                                              if (exactMatch) {
+                                                e.preventDefault();
+                                                handleSelectProductForRow(
+                                                  idx,
+                                                  exactMatch,
+                                                );
+                                                return;
+                                              }
+                                              if (
+                                                activeSearchRowIdx === idx &&
+                                                activeRowSearchResults.length > 0
+                                              ) {
+                                                e.preventDefault();
+                                                const picked =
+                                                  activeRowSearchResults[
+                                                    highlightedOptionIdx
+                                                  ] ?? activeRowSearchResults[0];
+                                                if (picked) {
+                                                  handleSelectProductForRow(
+                                                    idx,
+                                                    picked,
+                                                  );
+                                                }
+                                              }
+                                            }
+                                          }}
+                                          className={`w-full min-h-[34px] pl-8 pr-7 py-1 text-xs rounded-lg border transition-colors focus:outline-2 focus:outline-blue-700 ${
+                                            item.productId
+                                              ? 'bg-white border-slate-300 font-medium text-slate-900'
+                                              : 'bg-blue-50/40 border-blue-300 text-slate-900 placeholder:text-slate-400'
+                                          }`}
+                                        />
+                                        {(rowSearchValue || item.productId) && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleClearRowProductSelection(idx)
+                                            }
+                                            aria-label={`Xóa mặt hàng dòng ${idx + 1}`}
+                                            className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+
+                                      {matchedProd ? (
+                                        <p className="font-mono text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2">
+                                          <span>{matchedProd.sku}</span>
+                                          <span>· Tồn: {matchedProd.stock} {baseUnitName}</span>
+                                          {oldImportCost > 0 && (
+                                            <span>
+                                              · Nhập cũ: {formatVnd(oldImportCost)}
+                                            </span>
+                                          )}
+                                        </p>
+                                      ) : (
+                                        <p className="text-[11px] text-slate-400">
+                                          Chọn mặt hàng từ danh sách gợi ý
+                                        </p>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">
+                                  {matchedProd && rowPackOptions.length > 1 ? (
+                                    <select
+                                      aria-label={`Đơn vị nhập dòng ${idx + 1}`}
+                                      value={String(selectedPackIndex)}
+                                      onChange={(e) =>
+                                        handleChangeRowPack(
+                                          idx,
+                                          Number(e.target.value),
+                                        )
+                                      }
+                                      className="min-h-[34px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-800"
+                                    >
+                                      {rowPackOptions.map((opt, pIdx) => (
+                                        <option
+                                          key={`${opt.label}-${opt.factor}`}
+                                          value={String(pIdx)}
+                                        >
+                                          {opt.label} (x{opt.factor})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <span className="inline-block pt-1.5">
+                                      {item.unitLabel} (x{item.conversionFactor})
                                     </span>
                                   )}
-                                  {item.isNewProduct &&
-                                    item.newProductVatPercent !== null &&
-                                    item.newProductVatPercent !== undefined && (
-                                      <span className="px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded">
-                                        VAT {item.newProductVatPercent}%
-                                      </span>
-                                    )}
-                                </div>
-                                <p className="font-mono text-xs text-slate-500">
-                                  {item.sku}
-                                </p>
-                              </td>
-                              <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">
-                                {item.unitLabel} (x{item.conversionFactor})
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <input
-                                  type="number"
-                                  min="0.01"
-                                  step="1"
-                                  aria-label={`Số lượng ${item.productName}`}
-                                  value={item.quantity}
-                                  onChange={(e) =>
-                                    handleUpdateDraftRow(idx, {
-                                      quantity: Number(e.target.value),
-                                    })
-                                  }
-                                  className="w-16 px-2 py-1 text-right text-xs border border-slate-300 rounded"
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="100"
-                                  aria-label={`Đơn giá nhập ${item.productName}`}
-                                  value={item.unitCost}
-                                  onChange={(e) =>
-                                    handleUpdateDraftRow(idx, {
-                                      unitCost: Number(e.target.value),
-                                    })
-                                  }
-                                  className={`w-24 px-2 py-1 text-right text-xs border border-slate-300 rounded ${NO_SPINNER_CLASS}`}
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  max="100"
-                                  step="0.5"
-                                  aria-label={`Giảm giá % ${item.productName}`}
-                                  value={item.discountPercent}
-                                  onChange={(e) =>
-                                    handleUpdateDraftRow(idx, {
-                                      discountPercent: Number(e.target.value),
-                                    })
-                                  }
-                                  className={`w-16 px-2 py-1 text-right text-xs border border-slate-300 rounded ${NO_SPINNER_CLASS}`}
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="100"
-                                  aria-label={`Giảm giá (đ) ${item.productName}`}
-                                  value={item.discountAmount}
-                                  onChange={(e) =>
-                                    handleUpdateDraftRow(idx, {
-                                      discountAmount: Number(e.target.value),
-                                    })
-                                  }
-                                  className={`w-24 px-2 py-1 text-right text-xs border border-slate-300 rounded ${NO_SPINNER_CLASS}`}
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="100"
-                                  aria-label={`Giá bán ${item.productName}`}
-                                  value={item.sellingPrice ?? 0}
-                                  onChange={(e) =>
-                                    handleUpdateDraftRow(idx, {
-                                      sellingPrice: Number(e.target.value),
-                                    })
-                                  }
-                                  className={`w-24 px-2 py-1 text-right text-xs font-semibold text-blue-700 border border-slate-300 rounded ${NO_SPINNER_CLASS}`}
-                                />
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-900 whitespace-nowrap">
-                                {formatVnd(item.lineTotal)}
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveDraftItem(idx)}
-                                  aria-label={`Xóa dòng ${item.productName}`}
-                                  className="p-1.5 text-rose-700 hover:bg-rose-50 rounded cursor-pointer"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <input
+                                    type="number"
+                                    min="0.01"
+                                    step="1"
+                                    aria-label={`Số lượng dòng ${idx + 1}`}
+                                    value={item.quantity}
+                                    onChange={(e) =>
+                                      handleUpdateDraftRow(idx, {
+                                        quantity: Number(e.target.value),
+                                      })
+                                    }
+                                    className="w-16 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg"
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="100"
+                                    aria-label={`Đơn giá nhập dòng ${idx + 1}`}
+                                    value={item.unitCost}
+                                    onChange={(e) =>
+                                      handleUpdateDraftRow(idx, {
+                                        unitCost: Number(e.target.value),
+                                      })
+                                    }
+                                    className={`w-24 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max="100"
+                                    step="0.5"
+                                    aria-label={`Giảm giá % dòng ${idx + 1}`}
+                                    value={item.discountPercent}
+                                    onChange={(e) =>
+                                      handleUpdateDraftRow(idx, {
+                                        discountPercent: Number(e.target.value),
+                                      })
+                                    }
+                                    className={`w-16 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="100"
+                                    aria-label={`Giảm giá (đ) dòng ${idx + 1}`}
+                                    value={item.discountAmount}
+                                    onChange={(e) =>
+                                      handleUpdateDraftRow(idx, {
+                                        discountAmount: Number(e.target.value),
+                                      })
+                                    }
+                                    className={`w-24 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="100"
+                                    aria-label={`Giá bán dòng ${idx + 1}`}
+                                    value={item.sellingPrice ?? 0}
+                                    onChange={(e) =>
+                                      handleUpdateDraftRow(idx, {
+                                        sellingPrice: Number(e.target.value),
+                                      })
+                                    }
+                                    className={`w-24 min-h-[34px] px-2 py-1 text-right text-xs font-mono font-semibold text-blue-700 border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-900 whitespace-nowrap pt-3.5">
+                                  {formatVnd(item.lineTotal)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right pt-2.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveDraftItem(idx)}
+                                    aria-label={`Xóa dòng ${idx + 1}`}
+                                    className="p-1.5 text-rose-700 hover:bg-rose-50 rounded cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
 
                     <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-sm">
-                      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                        <button
+                          type="button"
+                          onClick={handleAddBlankRetailRow}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded-lg cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Thêm dòng</span>
+                        </button>
                         <span>
-                          <strong>{draftSummary.itemCount}</strong> mặt hàng (SL:{' '}
+                          <strong>{filledDraftItemsCount}</strong> mặt hàng (SL:{' '}
                           <strong>{draftSummary.totalQuantity}</strong>)
                         </span>
                         <span>
@@ -2479,7 +2938,7 @@ export function PurchasesAdminPanel({
                       </span>
                     </div>
                   </div>
-                )}
+                </div>
 
                 {/* Extra fees & Payment for Purchase Order */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -2728,7 +3187,10 @@ export function PurchasesAdminPanel({
                 <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
                   <button
                     type="button"
-                    onClick={() => setIsCreateOpen(false)}
+                    onClick={() => {
+                      setPendingCompletionSummary(null);
+                      setIsCreateOpen(false);
+                    }}
                     className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
                   >
                     Hủy
@@ -2745,6 +3207,378 @@ export function PurchasesAdminPanel({
                   </button>
                 </div>
               </form>
+            </div>
+          )}
+
+          {isCreateOpen && activeSearchRowIdx !== null && activeDropdownRect && (
+            <div
+              ref={dropdownContainerRef}
+              style={{
+                position: 'fixed',
+                left: activeDropdownRect.left,
+                width: activeDropdownRect.width,
+                ...(activeDropdownRect.openUpward
+                  ? { bottom: window.innerHeight - activeDropdownRect.top + 4 }
+                  : { top: activeDropdownRect.bottom + 4 }),
+                zIndex: 60,
+              }}
+              className="bg-white border border-slate-300 rounded-xl shadow-lg overflow-hidden"
+            >
+              <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                {activeRowSearchResults.length === 0 ? (
+                  <div className="px-3.5 py-3 text-xs text-slate-500">
+                    Không tìm thấy mặt hàng phù hợp. Hãy thử từ khóa khác hoặc bấm &quot;+ Tạo hàng mới ngay&quot;.
+                  </div>
+                ) : (
+                  activeRowSearchResults.map((prod, optIdx) => {
+                    const recentCost =
+                      latestCostMap.get(prod.id) ?? prod.costPrice ?? 0;
+                    const isHighlighted = optIdx === highlightedOptionIdx;
+                    return (
+                      <button
+                        key={prod.id}
+                        type="button"
+                        onMouseEnter={() => setHighlightedOptionIdx(optIdx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectProductForRow(activeSearchRowIdx, prod);
+                        }}
+                        className={`w-full text-left px-3.5 py-2 flex items-start justify-between gap-3 transition-colors cursor-pointer ${
+                          isHighlighted ? 'bg-blue-50' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 truncate">
+                            {prod.name}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-500">
+                            {prod.sku}
+                            {prod.barcode ? ` · ${prod.barcode}` : ''}
+                            {` · Tồn: ${prod.stock}`}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0 text-[11px] tabular-nums">
+                          <p className="font-semibold text-blue-700">
+                            Bán: {formatVnd(prod.price)}
+                          </p>
+                          <p className="text-slate-500">
+                            Nhập: {recentCost > 0 ? formatVnd(recentCost) : '—'}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {pendingCompletionSummary && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="purchase-completion-summary-title"
+              className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+            >
+              <div className="bg-white border border-slate-200 rounded-2xl shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                  <div>
+                    <h3
+                      id="purchase-completion-summary-title"
+                      className="font-display text-lg font-bold text-slate-900"
+                    >
+                      Tóm tắt cuối phiếu trước khi lưu
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Phiếu <strong className="font-mono">{pendingCompletionSummary.poCode}</strong>
+                      {' · '}NCC: <strong>{pendingCompletionSummary.supplierName}</strong>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setPendingCompletionSummary(null)}
+                    aria-label="Quay lại chỉnh sửa phiếu nhập"
+                    className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-5 overflow-y-auto space-y-4">
+                  <div
+                    className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      pendingCompletionSummary.summary.alertItemCount > 0
+                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {pendingCompletionSummary.summary.alertItemCount > 0 ? (
+                        <AlertTriangle
+                          className="w-5 h-5 text-amber-700 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Check
+                          className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div>
+                        <p className="text-sm font-bold">
+                          Tổng số mặt hàng biến động giá nhập đáng chú ý:{' '}
+                          <span className="tabular-nums">
+                            {pendingCompletionSummary.summary.alertItemCount} /{' '}
+                            {pendingCompletionSummary.summary.itemsAnalysis.length}{' '}
+                            mặt hàng
+                          </span>
+                        </p>
+                        {pendingCompletionSummary.summary.alertItemCount > 0 ? (
+                          <p className="text-xs mt-1 text-amber-900">
+                            {pendingCompletionSummary.summary.costIncreaseAlertCount > 0 && (
+                              <span>
+                                Giá nhập tăng &gt; 5%:{' '}
+                                <strong>
+                                  {pendingCompletionSummary.summary.costIncreaseAlertCount}
+                                </strong>{' '}
+                                mặt hàng
+                              </span>
+                            )}
+                            {pendingCompletionSummary.summary.costIncreaseAlertCount > 0 &&
+                              pendingCompletionSummary.summary.lowMarginAlertCount > 0 &&
+                              ' · '}
+                            {pendingCompletionSummary.summary.lowMarginAlertCount > 0 && (
+                              <span>
+                                Biên lợi nhuận &lt; 10%:{' '}
+                                <strong>
+                                  {pendingCompletionSummary.summary.lowMarginAlertCount}
+                                </strong>{' '}
+                                mặt hàng
+                              </span>
+                            )}
+                          </p>
+                        ) : (
+                          <p className="text-xs mt-0.5 text-emerald-800">
+                            Giá nhập không tăng quá 5% và tất cả mặt hàng đều đạt biên lợi nhuận tối thiểu 10%.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-slate-600 shrink-0">
+                      Giá nhập tính = Tổng giá nhập - Tổng giảm giá
+                    </p>
+                  </div>
+
+                  {pendingCompletionSummary.summary.mergedDuplicateGroupsCount > 0 && (
+                    <div className="px-3.5 py-2.5 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg">
+                      Đã tự động gộp{' '}
+                      <strong>
+                        {pendingCompletionSummary.summary.rawRowCount}
+                      </strong>{' '}
+                      dòng hàng trùng sản phẩm thành{' '}
+                      <strong>
+                        {pendingCompletionSummary.summary.consolidatedItems.length}
+                      </strong>{' '}
+                      mặt hàng và tính lại đơn giá nhập, giảm giá trung bình.
+                    </div>
+                  )}
+
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[780px] text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
+                            <th className="py-2.5 px-3">Mặt hàng &amp; SL</th>
+                            <th className="py-2.5 px-3 text-right">Giá nhập tính (Tổng - Giảm)</th>
+                            <th className="py-2.5 px-3 text-right">So giá nhập cũ</th>
+                            <th className="py-2.5 px-3 text-right">Giá bán &amp; Biên LN</th>
+                            <th className="py-2.5 px-3">Cảnh báo</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {pendingCompletionSummary.summary.itemsAnalysis.map(
+                            (row, idx) => {
+                              const prod = row.item.productId
+                                ? productByIdMap.get(row.item.productId)
+                                : undefined;
+                              const baseUnit =
+                                prod?.baseUnit ?? prod?.unit ?? row.item.unitLabel;
+                              return (
+                                <tr
+                                  key={`${row.item.sku}-${idx}`}
+                                  className={row.hasAlert ? 'bg-amber-50/50' : ''}
+                                >
+                                  <td className="py-2.5 px-3">
+                                    <p className="font-semibold text-slate-900">
+                                      {row.item.productName}
+                                    </p>
+                                    <p className="font-mono text-[11px] text-slate-500">
+                                      {row.item.sku} · SL: {row.item.quantity}{' '}
+                                      {row.item.unitLabel}
+                                      {row.item.conversionFactor !== 1
+                                        ? ` (${row.totalBaseQuantity} ${baseUnit})`
+                                        : ''}
+                                      {row.mergedRowCount > 1
+                                        ? ` · Đã gộp ${row.mergedRowCount} dòng`
+                                        : ''}
+                                    </p>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                                    <p className="font-semibold text-slate-900">
+                                      {formatVnd(row.effectiveBaseImportCost)} /{' '}
+                                      {baseUnit}
+                                    </p>
+                                    <p className="text-[11px] text-slate-500">
+                                      {formatVnd(row.totalGrossCost)} -{' '}
+                                      {formatVnd(row.totalDiscountAmount)} ={' '}
+                                      {formatVnd(row.netTotalCost)}
+                                    </p>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                                    {row.oldBaseImportCost !== null ? (
+                                      <>
+                                        <p className="text-slate-700">
+                                          Cũ: {formatVnd(row.oldBaseImportCost)}
+                                        </p>
+                                        {row.costIncreasePercent !== null && (
+                                          <p
+                                            className={`font-semibold ${
+                                              row.isCostIncreaseAlert
+                                                ? 'text-rose-700'
+                                                : row.costIncreasePercent > 0
+                                                  ? 'text-amber-700'
+                                                  : 'text-emerald-700'
+                                            }`}
+                                          >
+                                            {row.costIncreasePercent > 0 ? '+' : ''}
+                                            {row.costIncreasePercent.toFixed(1)}%
+                                          </p>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="text-slate-400">Chưa có</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                                    <p className="font-semibold text-blue-700">
+                                      {formatVnd(row.sellingPrice)}
+                                    </p>
+                                    <p
+                                      className={`font-semibold ${
+                                        row.isLowMarginAlert
+                                          ? 'text-rose-700'
+                                          : 'text-emerald-700'
+                                      }`}
+                                    >
+                                      LN: {row.profitMarginPercent.toFixed(1)}%
+                                    </p>
+                                  </td>
+                                  <td className="py-2.5 px-3">
+                                    {row.hasAlert ? (
+                                      <div className="space-y-1">
+                                        {row.isCostIncreaseAlert && (
+                                          <div className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded">
+                                            <AlertTriangle
+                                              className="w-3 h-3 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <span>
+                                              Giá nhập tăng{' '}
+                                              {row.costIncreasePercent?.toFixed(1)}% (&gt;5%)
+                                            </span>
+                                          </div>
+                                        )}
+                                        {row.isLowMarginAlert && (
+                                          <div className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-rose-800 bg-rose-100 border border-rose-300 rounded">
+                                            <AlertTriangle
+                                              className="w-3 h-3 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <span>
+                                              Biên LN {row.profitMarginPercent.toFixed(1)}% (&lt;10%)
+                                            </span>
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-emerald-700 font-medium">
+                                        Đạt chuẩn
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            },
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs tabular-nums">
+                    <div>
+                      <span className="text-slate-500 block">Tiền hàng sau giảm</span>
+                      <strong className="text-sm text-slate-900">
+                        {formatVnd(pendingCompletionSummary.summary.itemsTotal)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Phụ phí nhập</span>
+                      <strong className="text-sm text-slate-900">
+                        +{formatVnd(pendingCompletionSummary.summary.extraFeeTotal)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Tổng phiếu</span>
+                      <strong className="text-sm text-blue-700">
+                        {formatVnd(pendingCompletionSummary.summary.totalAmount)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Thanh toán ngay</span>
+                      <strong className="text-sm text-emerald-700">
+                        {formatVnd(pendingCompletionSummary.paidAmount)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Còn nợ NCC</span>
+                      <strong className="text-sm text-amber-700">
+                        {formatVnd(
+                          Math.max(
+                            0,
+                            pendingCompletionSummary.summary.totalAmount -
+                              pendingCompletionSummary.paidAmount,
+                          ),
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setPendingCompletionSummary(null)}
+                    className="min-h-[40px] px-4 py-2 text-sm font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    Quay lại chỉnh sửa
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => void handleConfirmCompletePurchaseOrder()}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {isSubmitting ? 'Đang lưu phiếu...' : 'Xác nhận hoàn tất'}
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

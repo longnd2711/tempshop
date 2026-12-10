@@ -3,6 +3,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  GitMerge,
   Pencil,
   Plus,
   Printer,
@@ -25,6 +26,7 @@ import {
 } from '../lib/supabaseOrders';
 import type {
   CategoryNode,
+  CustomerRecord,
   DeletedOrderRecord,
   DeliveryMethod,
   OrderNavigationRequest,
@@ -41,6 +43,7 @@ import {
   parseOrdersImportWorkbook,
 } from '../utils/adminExcelLogic';
 import {
+  buildOrderCustomerMergeLookup,
   canDeleteOrdersForRole,
   canRestoreDeletedOrdersForRole,
   canRoleRunBulkOrderAction,
@@ -54,8 +57,10 @@ import {
   getOrderQuickDateRangePreset,
   getOrderRemainingDebt,
   getStaffMinOrderDateTime,
+  getVisibleOrderQuickPresets,
   parseOrderTimestamp,
   type OrderQuickDatePreset,
+  type OrderUnpaidMergeInfo,
 } from '../utils/adminLogic';
 import {
   getPaymentMethodLabel,
@@ -78,6 +83,7 @@ import { SortableTableHeader } from './SortableTableHeader';
 
 interface OrdersPageProps {
   orders: OrderRecord[];
+  customers?: CustomerRecord[];
   products: Product[];
   categories?: CategoryNode[];
   userRole?: UserRole;
@@ -122,6 +128,15 @@ interface OrdersPageProps {
     adjustedProductCount: number;
     errorMessage?: string;
   }>;
+  onMergeCustomerUnpaidOrders?: (
+    customer: CustomerRecord,
+    sourceOrders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    mergedOrder?: OrderRecord;
+    deletedCount?: number;
+    errorMessage?: string;
+  }>;
   deletedOrders?: DeletedOrderRecord[];
   isLoadingDeletedOrders?: boolean;
   onRestoreDeletedOrder?: (deletedOrder: DeletedOrderRecord) => Promise<{
@@ -133,6 +148,7 @@ interface OrdersPageProps {
 
 export function OrdersPage({
   orders,
+  customers = [],
   products,
   categories = [],
   userRole,
@@ -154,6 +170,7 @@ export function OrdersPage({
   onCreateOrder,
   onBulkUpdateOrders,
   onBulkDeleteOrders,
+  onMergeCustomerUnpaidOrders,
   deletedOrders = [],
   isLoadingDeletedOrders = false,
   onRestoreDeletedOrder,
@@ -169,6 +186,10 @@ export function OrdersPage({
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [isBulkSubmitting, setIsBulkSubmitting] = useState(false);
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+  const [pendingMergeContext, setPendingMergeContext] =
+    useState<OrderUnpaidMergeInfo | null>(null);
+  const [isMergingUnpaid, setIsMergingUnpaid] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
 
   const defaultDateRange = useMemo(() => getOrderDefaultDateRangePreset(), []);
   const staffMinDateTime = useMemo(() => getStaffMinOrderDateTime(), []);
@@ -236,19 +257,22 @@ export function OrdersPage({
     setDateFrom(nextValue);
   };
 
+  const visibleQuickPresets = useMemo(
+    () => getVisibleOrderQuickPresets(userRole),
+    [userRole],
+  );
+
   const matchedQuickPreset = useMemo<OrderQuickDatePreset | null>(() => {
-    const presets: OrderQuickDatePreset[] = ['today', '7d', '1m', '3d'];
     return (
-      presets.find((preset) => {
-        if (preset === '1m' && userRole === 'staff') return false;
-        const range = getOrderQuickDateRangePreset(preset);
+      visibleQuickPresets.find((preset) => {
+        const range = getOrderQuickDateRangePreset(preset.id);
         return (
           clampOrderFromDateForRole(range.from, userRole) === dateFrom &&
           range.to === dateTo
         );
-      }) ?? null
+      })?.id ?? null
     );
-  }, [dateFrom, dateTo, userRole]);
+  }, [visibleQuickPresets, dateFrom, dateTo, userRole]);
 
   const handleApplyQuickDatePreset = (preset: OrderQuickDatePreset) => {
     if (preset === '1m' && userRole === 'staff') return;
@@ -369,6 +393,25 @@ export function OrdersPage({
   const showRevenueKpi = canViewOrderRevenueMetrics(userRole);
   const canDeleteOrders = canDeleteOrdersForRole(userRole);
   const canRestoreDeletedOrders = canRestoreDeletedOrdersForRole(userRole);
+  const canMergeUnpaidOrders =
+    canDeleteOrders && Boolean(onMergeCustomerUnpaidOrders);
+
+  const unpaidMergeLookup = useMemo(
+    () => buildOrderCustomerMergeLookup(orders, customers),
+    [orders, customers],
+  );
+
+  useEffect(() => {
+    if (!pendingMergeContext || isMergingUnpaid) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPendingMergeContext(null);
+        setMergeError(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pendingMergeContext, isMergingUnpaid]);
 
   useEffect(() => {
     if (!canRestoreDeletedOrders && orderViewMode === 'deleted') {
@@ -533,6 +576,44 @@ export function OrdersPage({
       );
     } finally {
       setRestoringDeletedOrderId(null);
+    }
+  };
+
+  const handleConfirmMergeUnpaidOrders = async () => {
+    if (
+      !onMergeCustomerUnpaidOrders ||
+      !pendingMergeContext ||
+      pendingMergeContext.unpaidOrders.length < 2 ||
+      isMergingUnpaid
+    ) {
+      return;
+    }
+    setMergeError(null);
+    setIsMergingUnpaid(true);
+    try {
+      const res = await onMergeCustomerUnpaidOrders(
+        pendingMergeContext.customer,
+        pendingMergeContext.unpaidOrders,
+      );
+      if (!res.ok) {
+        setMergeError(
+          res.errorMessage ?? 'Không thể gộp các đơn chưa thanh toán.',
+        );
+        return;
+      }
+      const mergedCount =
+        res.deletedCount ?? pendingMergeContext.unpaidOrders.length;
+      const customerLabel =
+        pendingMergeContext.customer.fullName ||
+        pendingMergeContext.customer.phone ||
+        'khách hàng';
+      setPendingMergeContext(null);
+      setBulkFeedback(
+        `Đã gộp ${mergedCount} đơn chưa thanh toán của ${customerLabel} thành đơn ${res.mergedOrder?.orderCode ?? ''} (Ghi chú: Đơn gộp).`,
+      );
+      onRefresh();
+    } finally {
+      setIsMergingUnpaid(false);
     }
   };
 
@@ -875,16 +956,7 @@ export function OrdersPage({
                 <span className="text-[11px] font-medium text-slate-500 mr-1">
                   Thống kê nhanh:
                 </span>
-                {(
-                  [
-                    { id: 'today', label: 'Hôm nay' },
-                    { id: '7d', label: '7 ngày' },
-                    ...(userRole === 'staff'
-                      ? []
-                      : [{ id: '1m' as const, label: '1 tháng' }]),
-                    { id: '3d', label: 'Mặc định (3 ngày)' },
-                  ] as Array<{ id: OrderQuickDatePreset; label: string }>
-                ).map((preset) => {
+                {visibleQuickPresets.map((preset) => {
                   const isActive = matchedQuickPreset === preset.id;
                   return (
                     <button
@@ -892,11 +964,7 @@ export function OrdersPage({
                       type="button"
                       data-testid={`orders-quick-preset-${preset.id}`}
                       aria-pressed={isActive}
-                      onClick={() =>
-                        preset.id === '3d'
-                          ? handleResetOrderFilters()
-                          : handleApplyQuickDatePreset(preset.id)
-                      }
+                      onClick={() => handleApplyQuickDatePreset(preset.id)}
                       className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
                         isActive
                           ? 'bg-blue-700 text-white border-blue-700'
@@ -1847,6 +1915,33 @@ export function OrdersPage({
                               <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                               <span>In đơn hàng</span>
                             </button>
+
+                            {(() => {
+                              const rowKey = order.id ?? order.orderCode;
+                              const mergeInfo =
+                                canMergeUnpaidOrders && order.status !== 'cancelled'
+                                  ? unpaidMergeLookup.get(rowKey)
+                                  : undefined;
+                              if (!mergeInfo) return null;
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid={`merge-unpaid-orders-${rowKey}`}
+                                  onClick={() => {
+                                    setMergeError(null);
+                                    setPendingMergeContext(mergeInfo);
+                                  }}
+                                  title={`Gộp ${mergeInfo.unpaidOrders.length} đơn chưa thanh toán`}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-md cursor-pointer"
+                                >
+                                  <GitMerge
+                                    className="w-3.5 h-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>Gộp đơn chưa thanh toán</span>
+                                </button>
+                              );
+                            })()}
                           </div>
                         </td>
                       </tr>
@@ -1868,6 +1963,143 @@ export function OrdersPage({
             />
           )}
         </>
+
+        {pendingMergeContext && (
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="orders-merge-unpaid-title"
+            data-testid="orders-merge-unpaid-dialog"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          >
+            <div className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <GitMerge className="w-5 h-5 text-amber-700 shrink-0" aria-hidden="true" />
+                  <h3
+                    id="orders-merge-unpaid-title"
+                    className="font-display text-base sm:text-lg font-bold text-slate-900"
+                  >
+                    Gộp đơn chưa thanh toán
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={isMergingUnpaid}
+                  onClick={() => {
+                    setPendingMergeContext(null);
+                    setMergeError(null);
+                  }}
+                  aria-label="Đóng hộp thoại gộp đơn"
+                  className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3 text-xs sm:text-sm text-slate-700">
+                <p>
+                  Khách hàng{' '}
+                  <strong className="text-slate-900">
+                    {pendingMergeContext.customer.fullName ||
+                      pendingMergeContext.customer.phone ||
+                      'Khách hàng'}
+                  </strong>
+                  {pendingMergeContext.customer.phone
+                    ? ` (${pendingMergeContext.customer.phone})`
+                    : ''}{' '}
+                  hiện có{' '}
+                  <strong className="text-amber-900">
+                    {pendingMergeContext.unpaidOrders.length} đơn chưa thanh toán
+                  </strong>
+                  . Xác nhận gộp thành 1 đơn tổng?
+                </p>
+
+                <div className="max-h-52 overflow-y-auto divide-y divide-slate-200 border border-slate-200 rounded-lg bg-slate-50/60 text-xs">
+                  {pendingMergeContext.unpaidOrders.map((item) => (
+                    <div
+                      key={item.id ?? item.orderCode}
+                      className="px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono font-semibold text-slate-900">
+                          {item.orderCode}
+                        </span>
+                        <span className="text-slate-500 ml-2">
+                          {item.createdAt}
+                        </span>
+                      </div>
+                      <div className="text-right tabular-nums shrink-0">
+                        <span className="font-semibold text-slate-900">
+                          {formatVnd(item.total)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span>Tổng giá trị các đơn:</span>
+                    <strong className="tabular-nums">
+                      {formatVnd(
+                        pendingMergeContext.unpaidOrders.reduce(
+                          (sum, item) => sum + item.total,
+                          0,
+                        ),
+                      )}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Công nợ đang tính:</span>
+                    <strong className="tabular-nums text-rose-800">
+                      {formatVnd(pendingMergeContext.totalRemainingDebt)}
+                    </strong>
+                  </div>
+                  <p className="pt-1 text-[11px] leading-relaxed text-amber-900">
+                    Đơn tổng mới có ghi chú <strong>&quot;Đơn gộp&quot;</strong> và{' '}
+                    {pendingMergeContext.unpaidOrders.length} đơn cũ sẽ được chuyển vào lịch sử đơn đã xóa.
+                  </p>
+                </div>
+
+                {mergeError && (
+                  <div
+                    role="alert"
+                    className="px-3 py-2 text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-lg"
+                  >
+                    {mergeError}
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isMergingUnpaid}
+                  onClick={() => {
+                    setPendingMergeContext(null);
+                    setMergeError(null);
+                  }}
+                  className="px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-orders-merge-unpaid-button"
+                  disabled={isMergingUnpaid}
+                  onClick={() => void handleConfirmMergeUnpaidOrders()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  <GitMerge className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {isMergingUnpaid ? 'Đang gộp đơn...' : 'Xác nhận gộp đơn'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
     </div>
   );
 }

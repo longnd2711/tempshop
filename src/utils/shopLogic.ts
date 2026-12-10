@@ -1409,6 +1409,7 @@ export function resolveCustomerNameAndPhone(input: {
   fullName: string;
   phone: string;
   autoPrependZero?: boolean;
+  allowEmptyPhone?: boolean;
 }): {
   fullName: string;
   phone: string;
@@ -1455,7 +1456,9 @@ export function resolveCustomerNameAndPhone(input: {
       : normalizeCustomerPhoneInput(rawPhone, {
           autoPrependZero: input.autoPrependZero,
         })
-    : rawName;
+    : input.allowEmptyPhone
+      ? ''
+      : rawName;
   const resolvedFullName = rawName || normalizedPhone;
 
   return {

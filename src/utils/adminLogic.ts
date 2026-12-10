@@ -564,6 +564,19 @@ export function getOrderDefaultDateRangePreset(now: Date = new Date()): {
 
 export type OrderQuickDatePreset = 'today' | '7d' | '1m' | '3d';
 
+export function getVisibleOrderQuickPresets(
+  userRole?: UserRole,
+): Array<{ id: OrderQuickDatePreset; label: string }> {
+  return [
+    { id: 'today', label: 'Hôm nay' },
+    { id: '3d', label: '3 ngày' },
+    { id: '7d', label: '1 tuần' },
+    ...(userRole === 'staff'
+      ? []
+      : [{ id: '1m' as const, label: '1 tháng' }]),
+  ];
+}
+
 export function getOrderQuickDateRangePreset(
   preset: OrderQuickDatePreset,
   now: Date = new Date(),
@@ -1390,6 +1403,7 @@ export function getLatestProductImportCostMap(
   const costBySku = new Map<string, number>();
 
   for (const { po } of sortedOrders) {
+    if (po.status === 'cancelled') continue;
     for (const item of po.items) {
       const unitCost = Math.max(0, Number(item.unitCost) || 0);
       const discountAmt = Math.min(
@@ -2986,7 +3000,7 @@ export function buildMergedUnpaidOrder(params: {
   return {
     order: {
       orderCode,
-      customerId: customer.id,
+      customerId: customer.id.trim() || null,
       createdAt: formatDateTime24hWithWeekday(now),
       createdAtIso: nowIso,
       customerName,
@@ -3015,6 +3029,420 @@ export function buildMergedUnpaidOrder(params: {
       syncedToSupabase: false,
     },
     paidAmountAlready: Math.min(total, Math.max(0, Math.round(paidAmountAlready))),
+  };
+}
+
+export interface OrderUnpaidMergeInfo {
+  customer: CustomerRecord;
+  unpaidOrders: OrderRecord[];
+  totalRemainingDebt: number;
+}
+
+export function buildOrderCustomerMergeLookup(
+  orders: OrderRecord[],
+  customers: CustomerRecord[] = [],
+): Map<string, OrderUnpaidMergeInfo> {
+  const result = new Map<string, OrderUnpaidMergeInfo>();
+  const cache = new Map<string, OrderUnpaidMergeInfo | null>();
+
+  for (const order of orders) {
+    if (order.status === 'cancelled') continue;
+    const rowKey = order.id ?? order.orderCode;
+    if (!rowKey) continue;
+
+    const matchedCustomer = findCustomerForOrderTarget(customers, {
+      customerId: order.customerId,
+      phone: order.phone,
+    });
+
+    const cleanOrderCustomerId = (order.customerId ?? '').trim();
+    const phoneTokens = extractCustomerPhoneTokens(order.phone);
+    const hasIdentity =
+      Boolean(matchedCustomer) ||
+      Boolean(cleanOrderCustomerId) ||
+      phoneTokens.length > 0;
+    if (!hasIdentity) continue;
+
+    const cacheKey = matchedCustomer
+      ? `cust:${matchedCustomer.id}`
+      : cleanOrderCustomerId
+        ? `id:${cleanOrderCustomerId}`
+        : `phone:${[...phoneTokens].sort().join('|')}`;
+
+    let info = cache.get(cacheKey);
+    if (info === undefined) {
+      const targetCustomer: CustomerRecord = matchedCustomer ?? {
+        id: cleanOrderCustomerId,
+        phone: order.phone.trim(),
+        fullName: order.customerName.trim() || order.phone.trim() || 'Khách hàng',
+        defaultAddress: order.address ?? '',
+        notes: '',
+        totalOrders: 0,
+        totalSpent: 0,
+        lastOrderAt: '',
+      };
+
+      const unpaidOrders = getCustomerMergeableUnpaidOrders(
+        orders,
+        targetCustomer,
+      );
+      if (unpaidOrders.length > 1) {
+        const totalRemainingDebt = unpaidOrders.reduce(
+          (sum, item) => sum + getOrderRemainingDebt(item),
+          0,
+        );
+        info = {
+          customer: targetCustomer,
+          unpaidOrders,
+          totalRemainingDebt,
+        };
+      } else {
+        info = null;
+      }
+      cache.set(cacheKey, info);
+    }
+
+    if (info) {
+      result.set(rowKey, info);
+    }
+  }
+
+  return result;
+}
+
+export interface ConsolidatedPurchaseItemsResult {
+  items: PurchaseOrderItem[];
+  mergedRowCountByKey: number[];
+  rawRowCount: number;
+  mergedDuplicateGroupsCount: number;
+}
+
+export interface PurchaseCompletionItemAnalysis {
+  item: PurchaseOrderItem;
+  mergedRowCount: number;
+  totalGrossCost: number;
+  totalDiscountAmount: number;
+  netTotalCost: number;
+  totalBaseQuantity: number;
+  effectiveBaseImportCost: number;
+  oldBaseImportCost: number | null;
+  costIncreasePercent: number | null;
+  sellingPrice: number;
+  profitMarginPercent: number;
+  isCostIncreaseAlert: boolean;
+  isLowMarginAlert: boolean;
+  hasAlert: boolean;
+}
+
+export interface PurchaseCompletionSummary {
+  rawRowCount: number;
+  consolidatedItems: PurchaseOrderItem[];
+  mergedDuplicateGroupsCount: number;
+  totalGrossAmount: number;
+  totalDiscountAmount: number;
+  itemsTotal: number;
+  extraFeeTotal: number;
+  totalAmount: number;
+  alertItemCount: number;
+  costIncreaseAlertCount: number;
+  lowMarginAlertCount: number;
+  itemsAnalysis: PurchaseCompletionItemAnalysis[];
+}
+
+export function consolidatePurchaseOrderItems(
+  items: PurchaseOrderItem[],
+  products: Product[] = [],
+): ConsolidatedPurchaseItemsResult {
+  const productById = new Map<string, Product>();
+  const productBySku = new Map<string, Product>();
+  for (const prod of products) {
+    productById.set(prod.id, prod);
+    if (prod.sku?.trim()) {
+      productBySku.set(prod.sku.trim().toUpperCase(), prod);
+    }
+  }
+
+  const groups: Array<{ key: string; rows: PurchaseOrderItem[] }> = [];
+  const groupIndexByKey = new Map<string, number>();
+
+  items.forEach((rawItem, idx) => {
+    const cleanId = (rawItem.productId ?? '').trim();
+    const cleanSku = (rawItem.sku ?? '').trim().toUpperCase();
+    const matchedProduct =
+      (cleanId ? productById.get(cleanId) : undefined) ??
+      (cleanSku ? productBySku.get(cleanSku) : undefined);
+
+    const groupKey = matchedProduct
+      ? `prod:${matchedProduct.id}`
+      : cleanId
+        ? `id:${cleanId}`
+        : cleanSku
+          ? `sku:${cleanSku}`
+          : `row:${idx}`;
+
+    const existingGroupIdx = groupIndexByKey.get(groupKey);
+    if (existingGroupIdx !== undefined) {
+      groups[existingGroupIdx].rows.push(rawItem);
+    } else {
+      groupIndexByKey.set(groupKey, groups.length);
+      groups.push({ key: groupKey, rows: [rawItem] });
+    }
+  });
+
+  const consolidatedItems: PurchaseOrderItem[] = [];
+  const mergedRowCountByKey: number[] = [];
+  let mergedDuplicateGroupsCount = 0;
+
+  for (const group of groups) {
+    const rows = group.rows;
+    if (rows.length > 1) {
+      mergedDuplicateGroupsCount += 1;
+    }
+
+    const first = rows[0];
+    const cleanId = (first.productId ?? '').trim();
+    const cleanSku = (first.sku ?? '').trim().toUpperCase();
+    const matchedProduct =
+      (cleanId ? productById.get(cleanId) : undefined) ??
+      (cleanSku ? productBySku.get(cleanSku) : undefined);
+
+    const firstConv = Math.max(0.01, Number(first.conversionFactor) || 1);
+    const firstUnitNorm = (first.unitLabel || '').trim().toLowerCase();
+    const allSamePack = rows.every((r) => {
+      const rConv = Math.max(0.01, Number(r.conversionFactor) || 1);
+      const rUnitNorm = (r.unitLabel || '').trim().toLowerCase();
+      return (
+        Math.abs(rConv - firstConv) < 0.001 &&
+        (rUnitNorm === firstUnitNorm || (!rUnitNorm && !firstUnitNorm))
+      );
+    });
+
+    const targetConversionFactor = allSamePack ? firstConv : 1;
+    const targetUnitLabel = allSamePack
+      ? first.unitLabel.trim() ||
+        matchedProduct?.baseUnit?.trim() ||
+        matchedProduct?.unit?.trim() ||
+        'Cái'
+      : matchedProduct?.baseUnit?.trim() ||
+        matchedProduct?.unit?.trim() ||
+        first.unitLabel.trim() ||
+        'Cái';
+
+    let totalTargetQty = 0;
+    let totalGross = 0;
+    let totalDiscount = 0;
+    let resolvedSellingPrice: number | undefined = undefined;
+    let newProdSource: PurchaseOrderItem | undefined = undefined;
+
+    for (const row of rows) {
+      const qty = Math.max(0, Number(row.quantity) || 0);
+      const conv = Math.max(0.01, Number(row.conversionFactor) || 1);
+      const unitCost = Math.max(0, Number(row.unitCost) || 0);
+      const discountAmt = Math.min(
+        unitCost,
+        Math.max(0, Number(row.discountAmount) || 0),
+      );
+      totalTargetQty += allSamePack ? qty : qty * conv;
+      totalGross += qty * unitCost;
+      totalDiscount += qty * discountAmt;
+
+      if (
+        row.sellingPrice !== undefined &&
+        Number.isFinite(Number(row.sellingPrice))
+      ) {
+        resolvedSellingPrice = Math.max(0, Number(row.sellingPrice));
+      }
+      if (row.isNewProduct && !newProdSource) {
+        newProdSource = row;
+      }
+    }
+
+    const cleanTotalQty = Number(totalTargetQty.toFixed(2));
+    const totalNet = Math.max(0, totalGross - totalDiscount);
+    const avgUnitCost =
+      cleanTotalQty > 0 ? Number((totalGross / cleanTotalQty).toFixed(2)) : 0;
+    const avgNetUnitCost =
+      cleanTotalQty > 0 ? Number((totalNet / cleanTotalQty).toFixed(2)) : 0;
+    const avgDiscountAmount = Math.max(
+      0,
+      Number((avgUnitCost - avgNetUnitCost).toFixed(2)),
+    );
+    const avgDiscountPercent =
+      avgUnitCost > 0
+        ? Math.min(
+            100,
+            Number(((avgDiscountAmount / avgUnitCost) * 100).toFixed(2)),
+          )
+        : 0;
+
+    const mergedItem: PurchaseOrderItem = {
+      ...(newProdSource ?? first),
+      productId: matchedProduct?.id ?? first.productId,
+      sku: matchedProduct?.sku ?? first.sku,
+      productName: matchedProduct?.name ?? first.productName,
+      unitLabel: targetUnitLabel,
+      conversionFactor: targetConversionFactor,
+      quantity: cleanTotalQty,
+      unitCost: avgUnitCost,
+      discountPercent: avgDiscountPercent,
+      discountAmount: avgDiscountAmount,
+      netUnitCost: avgNetUnitCost,
+      sellingPrice:
+        resolvedSellingPrice !== undefined
+          ? resolvedSellingPrice
+          : matchedProduct?.price,
+      lineTotal: Math.round(totalNet),
+      isNewProduct: matchedProduct ? false : Boolean(newProdSource ?? first.isNewProduct),
+    };
+
+    consolidatedItems.push(mergedItem);
+    mergedRowCountByKey.push(rows.length);
+  }
+
+  return {
+    items: consolidatedItems,
+    mergedRowCountByKey,
+    rawRowCount: items.length,
+    mergedDuplicateGroupsCount,
+  };
+}
+
+export function analyzePurchaseCompletionSummary(params: {
+  items: PurchaseOrderItem[];
+  extraFees?: ExtraFeeItem[];
+  products: Product[];
+  latestCostMap: Map<string, number>;
+}): PurchaseCompletionSummary {
+  const { items, extraFees = [], products, latestCostMap } = params;
+  const consolidated = consolidatePurchaseOrderItems(items, products);
+
+  const productById = new Map<string, Product>();
+  const productBySku = new Map<string, Product>();
+  for (const prod of products) {
+    productById.set(prod.id, prod);
+    if (prod.sku?.trim()) {
+      productBySku.set(prod.sku.trim().toUpperCase(), prod);
+    }
+  }
+
+  let totalGrossAmount = 0;
+  let totalDiscountAmount = 0;
+  let itemsTotal = 0;
+  let alertItemCount = 0;
+  let costIncreaseAlertCount = 0;
+  let lowMarginAlertCount = 0;
+
+  const itemsAnalysis: PurchaseCompletionItemAnalysis[] =
+    consolidated.items.map((item, idx) => {
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
+      const unitCost = Math.max(0, Number(item.unitCost) || 0);
+      const discountAmt = Math.min(
+        unitCost,
+        Math.max(0, Number(item.discountAmount) || 0),
+      );
+
+      const itemGross = Math.round(qty * unitCost);
+      const itemDiscount = Math.round(qty * discountAmt);
+      const netTotalCost = Math.max(0, itemGross - itemDiscount);
+      const totalBaseQuantity = Math.max(
+        0.01,
+        Number((qty * conv).toFixed(2)),
+      );
+      const effectiveBaseImportCost =
+        netTotalCost > 0
+          ? Number((netTotalCost / totalBaseQuantity).toFixed(2))
+          : 0;
+
+      totalGrossAmount += itemGross;
+      totalDiscountAmount += itemDiscount;
+      itemsTotal += netTotalCost;
+
+      const prod =
+        (item.productId ? productById.get(item.productId) : undefined) ??
+        (item.sku ? productBySku.get(item.sku.trim().toUpperCase()) : undefined);
+
+      const rawOldCost = prod
+        ? latestCostMap.get(prod.id) ?? prod.costPrice ?? 0
+        : 0;
+      const oldBaseImportCost =
+        !item.isNewProduct && rawOldCost > 0 ? rawOldCost : null;
+
+      const costIncreasePercent =
+        oldBaseImportCost !== null && oldBaseImportCost > 0
+          ? Number(
+              (
+                ((effectiveBaseImportCost - oldBaseImportCost) /
+                  oldBaseImportCost) *
+                100
+              ).toFixed(2),
+            )
+          : null;
+
+      const isCostIncreaseAlert =
+        oldBaseImportCost !== null &&
+        oldBaseImportCost > 0 &&
+        (effectiveBaseImportCost - oldBaseImportCost) / oldBaseImportCost >
+          0.05;
+
+      const sellingPrice =
+        item.sellingPrice !== undefined &&
+        Number.isFinite(Number(item.sellingPrice))
+          ? Math.max(0, Number(item.sellingPrice))
+          : Math.max(0, Number(prod?.price ?? 0));
+
+      const profitMarginPercent =
+        sellingPrice > 0
+          ? Number(
+              (
+                ((sellingPrice - effectiveBaseImportCost) / sellingPrice) *
+                100
+              ).toFixed(2),
+            )
+          : effectiveBaseImportCost > 0
+            ? -100
+            : 0;
+
+      const isLowMarginAlert = profitMarginPercent < 10;
+      const hasAlert = isCostIncreaseAlert || isLowMarginAlert;
+
+      if (hasAlert) alertItemCount += 1;
+      if (isCostIncreaseAlert) costIncreaseAlertCount += 1;
+      if (isLowMarginAlert) lowMarginAlertCount += 1;
+
+      return {
+        item,
+        mergedRowCount: consolidated.mergedRowCountByKey[idx] ?? 1,
+        totalGrossCost: itemGross,
+        totalDiscountAmount: itemDiscount,
+        netTotalCost,
+        totalBaseQuantity,
+        effectiveBaseImportCost,
+        oldBaseImportCost,
+        costIncreasePercent,
+        sellingPrice,
+        profitMarginPercent,
+        isCostIncreaseAlert,
+        isLowMarginAlert,
+        hasAlert,
+      };
+    });
+
+  const extraFeeTotal = sumExtraFees(extraFees);
+
+  return {
+    rawRowCount: consolidated.rawRowCount,
+    consolidatedItems: consolidated.items,
+    mergedDuplicateGroupsCount: consolidated.mergedDuplicateGroupsCount,
+    totalGrossAmount,
+    totalDiscountAmount,
+    itemsTotal,
+    extraFeeTotal,
+    totalAmount: itemsTotal + extraFeeTotal,
+    alertItemCount,
+    costIncreaseAlertCount,
+    lowMarginAlertCount,
+    itemsAnalysis,
   };
 }
 

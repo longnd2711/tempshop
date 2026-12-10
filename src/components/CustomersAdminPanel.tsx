@@ -352,6 +352,7 @@ export function CustomersAdminPanel({
     const resolved = resolveCustomerNameAndPhone({
       fullName: form.fullName,
       phone: form.phone,
+      allowEmptyPhone: true,
     });
     if (resolved.hasError) {
       setFormError(
@@ -379,6 +380,7 @@ export function CustomersAdminPanel({
         bankName: form.bankName.trim() || null,
         email: form.email.trim() || null,
         notes: form.notes,
+        allowEmptyPhone: true,
       });
 
       if (res.errorMessage) {
@@ -474,6 +476,7 @@ export function CustomersAdminPanel({
     const resolved = resolveCustomerNameAndPhone({
       fullName: mergeForm.fullName,
       phone: mergeForm.phone,
+      allowEmptyPhone: true,
     });
     if (resolved.hasError) {
       setMergeError(
@@ -1192,7 +1195,7 @@ export function CustomersAdminPanel({
                     onChange={(e) =>
                       setForm((prev) => ({ ...prev, phone: e.target.value }))
                     }
-                    placeholder="0916319452 hoặc 2 số (, ; /). Để trống sẽ tự lấy theo tên"
+                    placeholder="0916319452 hoặc 2 số (, ; /) — để trống nếu chưa có SĐT"
                     className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>

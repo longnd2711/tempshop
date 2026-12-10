@@ -81,6 +81,7 @@ import {
   resolvePosSearchEnterAction,
   savePosTabsState,
   setPosItemQuantity,
+  shouldHidePosFilterOnCategorySelect,
   splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
@@ -510,9 +511,17 @@ export function StaffPosPanel({
     setPendingQtyInput('');
   };
 
-  const handleSelectCategoryFilter = (nextCategory: string) => {
+  const handleSelectCategoryFilter = (
+    nextCategory: string,
+    isChildCategory: boolean = false,
+  ) => {
     setCategoryFilter(nextCategory);
-    setIsMobileFilterOpen(false);
+    if (
+      isChildCategory ||
+      shouldHidePosFilterOnCategorySelect(nextCategory, categoryGroupsState.allGroups)
+    ) {
+      setIsMobileFilterOpen(false);
+    }
   };
 
   const commitProductToActiveTab = (
@@ -981,11 +990,6 @@ export function StaffPosPanel({
           activeSourceOrder ??
           buildOrderRecordFromPosTab(activeTab, { markConfirmedAndPaid: false });
         const finalOrderCode = readOnlyOrder.orderCode || activeTab.orderCode;
-        const printResult = await executeSmartOrderPrint(
-          readOnlyOrder,
-          shopSettings,
-          'invoice',
-        );
         const now = new Date();
         const existingCodes = [
           ...orders.map((o) => o.orderCode),
@@ -1003,11 +1007,8 @@ export function StaffPosPanel({
         setTabs(nextState.tabs);
         setActiveTabId(nextState.activeTabId);
         setSubmitMessage({
-          type: printResult.triggered && !printResult.ok ? 'warning' : 'success',
-          text:
-            printResult.triggered && !printResult.ok
-              ? `Đã đóng tab chỉ xem ${finalOrderCode} (${printResult.message}).`
-              : `Đã in lại đơn ${finalOrderCode} (${formatVnd(readOnlyOrder.total)}) và chuyển sang đơn mới.`,
+          type: 'success',
+          text: `Đã đóng tab chỉ xem ${finalOrderCode} (${formatVnd(readOnlyOrder.total)}) và chuyển sang đơn mới.`,
         });
         focusSearchInput();
       } finally {
@@ -1059,11 +1060,10 @@ export function StaffPosPanel({
 
       const savedOrder = result.order ?? orderRecord;
       const finalOrderCode = savedOrder.orderCode || orderRecord.orderCode;
-      const printResult = await executeSmartOrderPrint(
-        savedOrder,
-        shopSettings,
-        'invoice',
-      );
+      const printResult =
+        mode === 'save'
+          ? { triggered: false, channel: 'skipped' as const, ok: true, message: '' }
+          : await executeSmartOrderPrint(savedOrder, shopSettings, 'invoice');
       const printSuffix = printResult.triggered
         ? printResult.ok
           ? printResult.channel === 'browser'
@@ -1825,7 +1825,7 @@ export function StaffPosPanel({
                       <button
                         key={child.id}
                         type="button"
-                        onClick={() => handleSelectCategoryFilter(child.name)}
+                        onClick={() => handleSelectCategoryFilter(child.name, true)}
                         aria-pressed={isChildActive}
                         className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
                           isChildActive
@@ -2113,7 +2113,7 @@ export function StaffPosPanel({
               className="px-3 py-2.5 text-xs font-medium text-amber-950 bg-amber-50 border border-amber-200 rounded-lg leading-relaxed"
             >
               <strong>Chế độ chỉ xem:</strong> {posEditLockReason} Bạn vẫn có thể bấm{' '}
-              <strong>In</strong>, <strong>Lưu &amp; In</strong> hoặc{' '}
+              <strong>In</strong>, <strong>Lưu đơn</strong> hoặc{' '}
               <strong>Tải ảnh</strong>.
             </div>
           )}
@@ -3133,7 +3133,7 @@ export function StaffPosPanel({
             })()}
           </div>
 
-          {/* 3 Action Buttons: Tải ảnh, In & Lưu & In (sticky on mobile, in-flow on desktop) */}
+          {/* 3 Action Buttons: Tải ảnh, In & Lưu đơn (sticky on mobile, in-flow on desktop) */}
           <div
             data-testid="pos-action-bar"
             className="sticky bottom-2 z-30 lg:static bg-white/95 backdrop-blur-xs lg:bg-transparent border border-slate-200 lg:border-0 lg:border-t lg:border-slate-200 rounded-xl lg:rounded-none p-2.5 lg:p-0 lg:pt-2.5 shadow-lg lg:shadow-none grid grid-cols-3 gap-2"
@@ -3181,11 +3181,11 @@ export function StaffPosPanel({
                 activeTab.items.length === 0
               }
               onClick={() => void handleCompleteOrSaveOrder('save')}
-              title="Lưu đơn theo tình trạng hiện tại, in hóa đơn & chuyển sang đơn mới (F8)"
+              title="Lưu đơn theo tình trạng hiện tại & chuyển sang đơn mới (F8)"
               className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
-              <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{isSubmitting ? 'Đang lưu...' : 'Lưu & In'}</span>
+              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{isSubmitting ? 'Đang lưu...' : 'Lưu đơn'}</span>
               <span className="hidden md:inline text-[10px] font-mono text-blue-100">
                 (F8)
               </span>

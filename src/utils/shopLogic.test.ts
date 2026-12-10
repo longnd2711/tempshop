@@ -84,11 +84,13 @@ import {
   mapSupabaseUserProfileRow,
 } from '../lib/supabaseAdmin';
 import {
+  analyzePurchaseCompletionSummary,
   buildBulkCategoryUpdatePayload,
   buildBulkProductUpdatePayload,
   buildMergedCustomerPreview,
   buildMergedUnpaidOrder,
   buildNeedImportCandidates,
+  buildOrderCustomerMergeLookup,
   buildRevenueChartData,
   calculateCashbookSummary,
   calculateCustomerDebtMap,
@@ -116,6 +118,7 @@ import {
   computeOrderAutoVoucherAmount,
   computePurchaseLineTotal,
   computeRefundAdjustedPayment,
+  consolidatePurchaseOrderItems,
   doesOrderBelongToCustomer,
   filterCashVouchersForRole,
   filterCustomersForBulk,
@@ -139,6 +142,7 @@ import {
   getOrderStatusTransitionError,
   getStaffMinOrderDateTime,
   getTodayFullDayPreset,
+  getVisibleOrderQuickPresets,
   getVisibleRevenueModesForRole,
   getYesterdayEveningPreset,
   isOrderCompleted as isAdminOrderCompleted,
@@ -239,6 +243,7 @@ import {
   savePosTabsState,
   searchPosProducts,
   setPosItemQuantity,
+  shouldHidePosFilterOnCategorySelect,
   splitCustomerAddresses,
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
@@ -6543,6 +6548,569 @@ test('customer lookup, mergeable unpaid orders filtering, and buildMergedUnpaidO
     true,
   );
 });
+
+test('resolveCustomerNameAndPhone preserves cleared phone when allowEmptyPhone is true', () => {
+  assert.deepEqual(
+    resolveCustomerNameAndPhone({
+      fullName: 'Chị Lan CT2',
+      phone: '',
+      allowEmptyPhone: true,
+    }),
+    { fullName: 'Chị Lan CT2', phone: '', hasError: false },
+  );
+  assert.equal(
+    resolveCustomerNameAndPhone({
+      fullName: '',
+      phone: '',
+      allowEmptyPhone: true,
+    }).hasError,
+    true,
+  );
+  assert.equal(
+    resolveCustomerNameAndPhone({
+      fullName: 'Chị Lan CT2',
+      phone: '123',
+      allowEmptyPhone: true,
+    }).hasError,
+    true,
+  );
+});
+
+test('shouldHidePosFilterOnCategorySelect keeps filter visible on parent category click and hides on child or all', () => {
+  const groups = [
+    { id: 'grp-1', name: 'Văn phòng phẩm', count: 10, children: [] },
+    { id: 'grp-2', name: 'Đồ chơi', count: 5, children: [] },
+  ];
+  assert.equal(shouldHidePosFilterOnCategorySelect('Văn phòng phẩm', groups), false);
+  assert.equal(shouldHidePosFilterOnCategorySelect('Đồ chơi', groups), false);
+  assert.equal(shouldHidePosFilterOnCategorySelect('Bút viết', groups), true);
+  assert.equal(shouldHidePosFilterOnCategorySelect('all', groups), true);
+});
+
+test('consolidatePurchaseOrderItems merges duplicate rows (same pack and mixed packs) accurately', () => {
+  const catalog: Product[] = [
+    {
+      ...sampleProducts[0],
+      id: 'prod-pen',
+      sku: 'BUT-01',
+      name: 'Bút bi TL',
+      unit: 'Hộp',
+      baseUnit: 'Cây',
+      conversionRate: 10,
+      costPrice: 3000,
+      price: 5000,
+    },
+    {
+      ...sampleProducts[1],
+      id: 'prod-nb',
+      sku: 'VO-96',
+      name: 'Vở ô ly 96 trang',
+      unit: 'Quyển',
+      baseUnit: 'Quyển',
+      conversionRate: 1,
+      costPrice: 6000,
+      price: 9000,
+    },
+  ];
+
+  // Duplicate rows with mixed pack units (1 Hộp x10 @ 35,000 - 5,000 + 5 Cây @ 4,000)
+  // Total base qty = 15 Cây; Total net = 30,000 + 20,000 = 50,000
+  const sameAndMixed = consolidatePurchaseOrderItems(
+    [
+      {
+        productId: 'prod-pen',
+        sku: 'BUT-01',
+        productName: 'Bút bi TL',
+        unitLabel: 'Hộp',
+        conversionFactor: 10,
+        quantity: 1,
+        unitCost: 35000,
+        discountPercent: 14.29,
+        discountAmount: 5000,
+        netUnitCost: 30000,
+        sellingPrice: 5500,
+        lineTotal: 30000,
+        isNewProduct: false,
+      },
+      {
+        productId: 'prod-nb',
+        sku: 'VO-96',
+        productName: 'Vở ô ly 96 trang',
+        unitLabel: 'Quyển',
+        conversionFactor: 1,
+        quantity: 4,
+        unitCost: 6000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 6000,
+        sellingPrice: 9000,
+        lineTotal: 24000,
+        isNewProduct: false,
+      },
+      {
+        productId: 'prod-pen',
+        sku: 'BUT-01',
+        productName: 'Bút bi TL',
+        unitLabel: 'Cây',
+        conversionFactor: 1,
+        quantity: 5,
+        unitCost: 4000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 4000,
+        sellingPrice: 6000,
+        lineTotal: 20000,
+        isNewProduct: false,
+      },
+      {
+        productId: 'prod-nb',
+        sku: 'VO-96',
+        productName: 'Vở ô ly 96 trang',
+        unitLabel: 'Quyển',
+        conversionFactor: 1,
+        quantity: 6,
+        unitCost: 7000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 7000,
+        sellingPrice: 9500,
+        lineTotal: 42000,
+        isNewProduct: false,
+      },
+    ],
+    catalog,
+  );
+
+  assert.equal(sameAndMixed.rawRowCount, 4);
+  assert.equal(sameAndMixed.mergedDuplicateGroupsCount, 2);
+  assert.equal(sameAndMixed.items.length, 2);
+
+  const mergedPen = sameAndMixed.items[0];
+  assert.equal(mergedPen.conversionFactor, 1);
+  assert.equal(mergedPen.unitLabel, 'Cây');
+  assert.equal(mergedPen.quantity, 15);
+  assert.equal(mergedPen.lineTotal, 50000);
+  assert.equal(mergedPen.sellingPrice, 6000);
+
+  const mergedNb = sameAndMixed.items[1];
+  assert.equal(mergedNb.conversionFactor, 1);
+  assert.equal(mergedNb.quantity, 10);
+  // 24,000 + 42,000 = 66,000 -> avg 6,600
+  assert.equal(mergedNb.unitCost, 6600);
+  assert.equal(mergedNb.netUnitCost, 6600);
+  assert.equal(mergedNb.lineTotal, 66000);
+  assert.equal(mergedNb.sellingPrice, 9500);
+});
+
+test('analyzePurchaseCompletionSummary computes effective cost (gross - discount) and flags >5% cost increase or <10% profit margin', () => {
+  const catalog: Product[] = [
+    {
+      ...sampleProducts[0],
+      id: 'p-exact5',
+      sku: 'SKU-5',
+      name: 'Mặt hàng tăng đúng 5%',
+      costPrice: 10000,
+      price: 20000,
+    },
+    {
+      ...sampleProducts[1],
+      id: 'p-cost-up',
+      sku: 'SKU-UP',
+      name: 'Mặt hàng tăng trên 5% + biên LN thấp',
+      costPrice: 10000,
+      price: 11500,
+    },
+    {
+      ...sampleProducts[2],
+      id: 'p-exact10-margin',
+      sku: 'SKU-10M',
+      name: 'Mặt hàng biên LN đúng 10%',
+      costPrice: 9000,
+      price: 10000,
+    },
+    {
+      ...sampleProducts[0],
+      id: 'p-discount-safe',
+      sku: 'SKU-DISC',
+      name: 'Mặt hàng giảm giá kéo giá nhập tính xuống an toàn',
+      costPrice: 10000,
+      price: 15000,
+    },
+  ];
+  const latestCostMap = new Map<string, number>();
+
+  const summary = analyzePurchaseCompletionSummary({
+    items: [
+      // +5% exact -> should NOT trigger >5% alert; margin = (20000-10500)/20000 = 47.5% -> NO alert
+      {
+        productId: 'p-exact5',
+        sku: 'SKU-5',
+        productName: 'Mặt hàng tăng đúng 5%',
+        unitLabel: 'Cái',
+        conversionFactor: 1,
+        quantity: 2,
+        unitCost: 10500,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 10500,
+        sellingPrice: 20000,
+        lineTotal: 21000,
+        isNewProduct: false,
+      },
+      // +6% cost increase (10600 vs 10000) AND margin = (11500-10600)/11500 = 7.83% (<10%)
+      // Counts as 1 alerted item in alertItemCount, 1 in costIncreaseAlertCount, 1 in lowMarginAlertCount
+      {
+        productId: 'p-cost-up',
+        sku: 'SKU-UP',
+        productName: 'Mặt hàng tăng trên 5% + biên LN thấp',
+        unitLabel: 'Cái',
+        conversionFactor: 1,
+        quantity: 5,
+        unitCost: 10600,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 10600,
+        sellingPrice: 11500,
+        lineTotal: 53000,
+        isNewProduct: false,
+      },
+      // Margin exact 10%: (10000-9000)/10000 = 10% -> NOT <10%
+      {
+        productId: 'p-exact10-margin',
+        sku: 'SKU-10M',
+        productName: 'Mặt hàng biên LN đúng 10%',
+        unitLabel: 'Cái',
+        conversionFactor: 1,
+        quantity: 3,
+        unitCost: 9000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 9000,
+        sellingPrice: 10000,
+        lineTotal: 27000,
+        isNewProduct: false,
+      },
+      // Gross unitCost = 12000 (+20%), discount = 2000/unit -> Tổng giá nhập 24000 - Tổng giảm 4000 = 20000 => 10000/đv (+0%)
+      {
+        productId: 'p-discount-safe',
+        sku: 'SKU-DISC',
+        productName: 'Mặt hàng giảm giá kéo giá nhập tính xuống an toàn',
+        unitLabel: 'Cái',
+        conversionFactor: 1,
+        quantity: 2,
+        unitCost: 12000,
+        discountPercent: 16.67,
+        discountAmount: 2000,
+        netUnitCost: 10000,
+        sellingPrice: 15000,
+        lineTotal: 20000,
+        isNewProduct: false,
+      },
+    ],
+    extraFees: [{ label: 'Vận chuyển', amount: 5000 }],
+    products: catalog,
+    latestCostMap,
+  });
+
+  assert.equal(summary.alertItemCount, 1);
+  assert.equal(summary.costIncreaseAlertCount, 1);
+  assert.equal(summary.lowMarginAlertCount, 1);
+  assert.equal(summary.itemsAnalysis[0]?.isCostIncreaseAlert, false);
+  assert.equal(summary.itemsAnalysis[0]?.hasAlert, false);
+  assert.equal(summary.itemsAnalysis[1]?.isCostIncreaseAlert, true);
+  assert.equal(summary.itemsAnalysis[1]?.isLowMarginAlert, true);
+  assert.equal(summary.itemsAnalysis[1]?.hasAlert, true);
+  assert.equal(summary.itemsAnalysis[2]?.isLowMarginAlert, false);
+  assert.equal(summary.itemsAnalysis[2]?.hasAlert, false);
+  assert.equal(summary.itemsAnalysis[3]?.totalGrossCost, 24000);
+  assert.equal(summary.itemsAnalysis[3]?.totalDiscountAmount, 4000);
+  assert.equal(summary.itemsAnalysis[3]?.netTotalCost, 20000);
+  assert.equal(summary.itemsAnalysis[3]?.effectiveBaseImportCost, 10000);
+  assert.equal(summary.itemsAnalysis[3]?.hasAlert, false);
+  assert.equal(summary.totalAmount, 21000 + 53000 + 27000 + 20000 + 5000);
+});
+
+test('getVisibleOrderQuickPresets returns exact ordered buttons (Hôm nay, 3 ngày, 1 tuần, 1 tháng) and hides 1 tháng for staff', () => {
+  assert.deepEqual(getVisibleOrderQuickPresets('admin'), [
+    { id: 'today', label: 'Hôm nay' },
+    { id: '3d', label: '3 ngày' },
+    { id: '7d', label: '1 tuần' },
+    { id: '1m', label: '1 tháng' },
+  ]);
+
+  assert.deepEqual(getVisibleOrderQuickPresets('manager'), [
+    { id: 'today', label: 'Hôm nay' },
+    { id: '3d', label: '3 ngày' },
+    { id: '7d', label: '1 tuần' },
+    { id: '1m', label: '1 tháng' },
+  ]);
+
+  assert.deepEqual(getVisibleOrderQuickPresets('staff'), [
+    { id: 'today', label: 'Hôm nay' },
+    { id: '3d', label: '3 ngày' },
+    { id: '7d', label: '1 tuần' },
+  ]);
+});
+
+test('buildOrderCustomerMergeLookup identifies customers with more than 1 unpaid order across customerId and phone fallback', () => {
+  const customers = [
+    {
+      id: 'cust-lan',
+      phone: '0912345678',
+      fullName: 'Chị Lan',
+      defaultAddress: 'P1205 CT2 Green Star',
+      notes: '',
+      totalOrders: 3,
+      totalSpent: 15000,
+      lastOrderAt: '',
+    },
+    {
+      id: 'cust-single',
+      phone: '0988777666',
+      fullName: 'Anh Hùng',
+      defaultAddress: 'Số 10',
+      notes: '',
+      totalOrders: 2,
+      totalSpent: 50000,
+      lastOrderAt: '',
+    },
+  ];
+
+  const orders: OrderRecord[] = [
+    {
+      id: 'o-lan-1',
+      orderCode: 'DH-1206-1324-AB',
+      customerId: null,
+      createdAt: '20:24 06/12/2026',
+      createdAtIso: '2026-12-06T13:24:00.000Z',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      deliveryMethod: 'delivery',
+      address: 'P1205 CT2 Green Star',
+      note: '',
+      paymentMethod: 'transfer',
+      items: [],
+      subtotal: 5000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 5000,
+      status: 'pending',
+      isConfirmed: false,
+      isDelivered: false,
+      isPaid: false,
+    },
+    {
+      id: 'o-lan-2',
+      orderCode: 'DH-1206-1325-AB',
+      customerId: 'cust-lan',
+      createdAt: '20:25 06/12/2026',
+      createdAtIso: '2026-12-06T13:25:00.000Z',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      deliveryMethod: 'delivery',
+      address: 'P1205 CT2 Green Star',
+      note: '',
+      paymentMethod: 'transfer',
+      items: [],
+      subtotal: 5000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 5000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+    {
+      id: 'o-lan-cancelled',
+      orderCode: 'DH-1206-1326-AB',
+      customerId: 'cust-lan',
+      createdAt: '20:26 06/12/2026',
+      createdAtIso: '2026-12-06T13:26:00.000Z',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      deliveryMethod: 'delivery',
+      address: 'P1205 CT2 Green Star',
+      note: '',
+      paymentMethod: 'transfer',
+      items: [],
+      subtotal: 7000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 7000,
+      status: 'cancelled',
+      isConfirmed: false,
+      isDelivered: false,
+      isPaid: false,
+    },
+    // Customer with only 1 unpaid order + 1 paid order -> should NOT show merge
+    {
+      id: 'o-single-1',
+      orderCode: 'DH-1206-1400-CD',
+      customerId: 'cust-single',
+      createdAt: '20:30 06/12/2026',
+      createdAtIso: '2026-12-06T13:30:00.000Z',
+      customerName: 'Anh Hùng',
+      phone: '0988777666',
+      deliveryMethod: 'pickup',
+      address: 'Tại quầy',
+      note: '',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 20000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 20000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: false,
+    },
+    {
+      id: 'o-single-2',
+      orderCode: 'DH-1206-1401-CD',
+      customerId: 'cust-single',
+      createdAt: '20:31 06/12/2026',
+      createdAtIso: '2026-12-06T13:31:00.000Z',
+      customerName: 'Anh Hùng',
+      phone: '0988777666',
+      deliveryMethod: 'pickup',
+      address: 'Tại quầy',
+      note: '',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 30000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 30000,
+      status: 'completed',
+      isConfirmed: true,
+      isDelivered: true,
+      isPaid: true,
+    },
+    // Phone-only customer without row in customers table -> still detected with 2 unpaid orders
+    {
+      id: 'o-phone-1',
+      orderCode: 'DH-1206-1500-EF',
+      customerId: null,
+      createdAt: '20:40 06/12/2026',
+      createdAtIso: '2026-12-06T13:40:00.000Z',
+      customerName: 'Cô Hoa',
+      phone: '0901112223',
+      deliveryMethod: 'pickup',
+      address: '',
+      note: '',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 12000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 12000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+    {
+      id: 'o-phone-2',
+      orderCode: 'DH-1206-1501-EF',
+      customerId: null,
+      createdAt: '20:45 06/12/2026',
+      createdAtIso: '2026-12-06T13:45:00.000Z',
+      customerName: 'Cô Hoa',
+      phone: '0901112223',
+      deliveryMethod: 'pickup',
+      address: '',
+      note: '',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 18000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 18000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+    // Anonymous walk-in orders with empty phone and no customerId -> never grouped
+    {
+      id: 'o-anon-1',
+      orderCode: 'DH-1206-1600-GH',
+      customerId: null,
+      createdAt: '21:00 06/12/2026',
+      createdAtIso: '2026-12-06T14:00:00.000Z',
+      customerName: 'Khách lẻ',
+      phone: '',
+      deliveryMethod: 'pickup',
+      address: '',
+      note: '',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 10000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 10000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+    {
+      id: 'o-anon-2',
+      orderCode: 'DH-1206-1601-GH',
+      customerId: null,
+      createdAt: '21:05 06/12/2026',
+      createdAtIso: '2026-12-06T14:05:00.000Z',
+      customerName: 'Khách lẻ',
+      phone: '',
+      deliveryMethod: 'pickup',
+      address: '',
+      note: '',
+      paymentMethod: 'cash',
+      items: [],
+      subtotal: 10000,
+      discountAmount: 0,
+      shippingFee: 0,
+      total: 10000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+  ];
+
+  const lookup = buildOrderCustomerMergeLookup(orders, customers);
+
+  const lan1 = lookup.get('o-lan-1');
+  const lan2 = lookup.get('o-lan-2');
+  assert.ok(lan1);
+  assert.ok(lan2);
+  assert.equal(lan1.customer.id, 'cust-lan');
+  assert.deepEqual(
+    lan1.unpaidOrders.map((o) => o.orderCode),
+    ['DH-1206-1324-AB', 'DH-1206-1325-AB'],
+  );
+  assert.equal(lan1.totalRemainingDebt, 5000);
+  assert.equal(lookup.has('o-lan-cancelled'), false);
+
+  assert.equal(lookup.has('o-single-1'), false);
+  assert.equal(lookup.has('o-single-2'), false);
+
+  const phone1 = lookup.get('o-phone-1');
+  assert.ok(phone1);
+  assert.equal(phone1.unpaidOrders.length, 2);
+  assert.equal(phone1.totalRemainingDebt, 30000);
+  const mergedPhoneOrder = buildMergedUnpaidOrder({
+    customer: phone1.customer,
+    sourceOrders: phone1.unpaidOrders,
+  });
+  assert.equal(mergedPhoneOrder.order.customerId, null);
+
+  assert.equal(lookup.has('o-anon-1'), false);
+  assert.equal(lookup.has('o-anon-2'), false);
+});
+
 
 
 

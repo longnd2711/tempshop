@@ -700,6 +700,7 @@ export function AdminPortal({
         {activeTab === 'orders' && (
           <OrdersPage
             orders={orders}
+            customers={customers}
             deletedOrders={deletedOrders}
             isLoadingDeletedOrders={isLoadingDeletedOrders}
             products={posProducts}
@@ -718,6 +719,7 @@ export function AdminPortal({
             onCreateOrder={onCreateOrder}
             onBulkUpdateOrders={onBulkUpdateOrders}
             onBulkDeleteOrders={onBulkDeleteOrders}
+            onMergeCustomerUnpaidOrders={onMergeCustomerUnpaidOrders}
             onRestoreDeletedOrder={onRestoreDeletedOrder}
             onOpenCashVoucher={handleOpenCashVoucher}
             onViewCustomerOrderHistory={handleViewCustomerOrderHistory}

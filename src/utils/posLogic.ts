@@ -581,6 +581,21 @@ export function buildPosMainCategoryGroups(
   };
 }
 
+export function shouldHidePosFilterOnCategorySelect(
+  selectedCategory: string,
+  allGroups: CategorySidebarGroup[],
+): boolean {
+  const clean = (selectedCategory || 'all').trim();
+  if (!clean || clean === 'all' || normalizeCategoryKey(clean) === 'all') {
+    return true;
+  }
+  const normSelected = normalizeCategoryKey(clean);
+  const isParentGroup = allGroups.some(
+    (group) => normalizeCategoryKey(group.name) === normSelected,
+  );
+  return !isParentGroup;
+}
+
 export function filterPosProductsByCategoryAndQuery(
   products: Product[],
   selectedCategory: string,
