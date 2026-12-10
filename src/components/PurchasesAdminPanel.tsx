@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Clock,
   Download,
   FileSpreadsheet,
   PackagePlus,
@@ -14,6 +15,7 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  Save,
   Search,
   Trash2,
   X,
@@ -53,6 +55,7 @@ import {
   calculatePurchaseSummary,
   calculateSupplierDebtMap,
   computePurchaseLineTotal,
+  evaluatePurchaseDraftConflicts,
   EXTRA_FEE_PRESETS,
   formatStockBoundInput,
   generatePurchaseCode,
@@ -60,20 +63,29 @@ import {
   getEffectivePurchasePackOptions,
   getLatestProductImportCostMap,
   getPurchaseOrderRemainingDebt,
+  loadStoredPurchaseDrafts,
   normalizeExtraFees,
   parseImageUrlsInput,
   parseNullableStockBound,
   parseNullableVatPercent,
+  parsePurchaseIntegerInput,
+  removePurchaseOrderDraft,
+  resolvePurchaseItemIdentity,
+  resolvePurchaseRowOnProductSelect,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
+  upsertPurchaseOrderDraft,
   type NeedImportReason,
   type PurchaseCompletionSummary,
+  type PurchaseDraftConflictItem,
+  type PurchaseOrderDraft,
 } from '../utils/adminLogic';
 import {
   exportNeedImportToExcel,
   parsePurchaseImportWorkbook,
 } from '../utils/purchaseExcelLogic';
 import {
+  formatVnNumber,
   formatVnd,
   getProductActivityTimestamp,
   normalizeVietnameseText,
@@ -130,6 +142,7 @@ function createEmptyPurchaseDraftRow(): PurchaseOrderItem {
   return {
     productId: '',
     sku: '',
+    barcode: '',
     productName: '',
     unitLabel: 'Cái',
     conversionFactor: 1,
@@ -141,6 +154,7 @@ function createEmptyPurchaseDraftRow(): PurchaseOrderItem {
     sellingPrice: 0,
     lineTotal: 0,
     isNewProduct: false,
+    identityConfirmed: false,
   };
 }
 
@@ -266,6 +280,7 @@ export function PurchasesAdminPanel({
   const pendingFocusRowIdxRef = useRef<number | null>(null);
   const [pendingCompletionSummary, setPendingCompletionSummary] =
     useState<PendingPurchaseCompletionState | null>(null);
+  const [isConflictModalOpen, setIsConflictModalOpen] = useState(false);
 
   // New inline product fields (used inside + Tạo hàng mới ngay drawer)
   const [newSku, setNewSku] = useState('');
@@ -290,6 +305,17 @@ export function PurchasesAdminPanel({
   const [draftItems, setDraftItems] = useState<PurchaseOrderItem[]>(() => [
     createEmptyPurchaseDraftRow(),
   ]);
+  const [savedDrafts, setSavedDrafts] = useState<PurchaseOrderDraft[]>(() =>
+    loadStoredPurchaseDrafts(),
+  );
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [customUomRowMap, setCustomUomRowMap] = useState<Record<number, boolean>>(
+    {},
+  );
+  const [qtyInputMap, setQtyInputMap] = useState<Record<number, string>>({});
+  const [conversionInputMap, setConversionInputMap] = useState<
+    Record<number, string>
+  >({});
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -647,6 +673,16 @@ export function PurchasesAdminPanel({
     return map;
   }, [products]);
 
+  const productBySkuMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (const p of products) {
+      if (p.sku?.trim()) {
+        map.set(p.sku.trim().toUpperCase(), p);
+      }
+    }
+    return map;
+  }, [products]);
+
   const filledDraftItemsCount = useMemo(
     () =>
       draftItems.filter((item) =>
@@ -654,11 +690,25 @@ export function PurchasesAdminPanel({
           item.productId ||
             item.isNewProduct ||
             item.sku.trim() ||
+            (item.barcode ?? item.newProductBarcode ?? '').trim() ||
             item.productName.trim(),
         ),
       ).length,
     [draftItems],
   );
+
+  const draftConflicts = useMemo(
+    () => evaluatePurchaseDraftConflicts(draftItems, products),
+    [draftItems, products],
+  );
+
+  const draftConflictByRow = useMemo(() => {
+    const map = new Map<number, PurchaseDraftConflictItem>();
+    for (const c of draftConflicts) {
+      map.set(c.rowIndex, c);
+    }
+    return map;
+  }, [draftConflicts]);
 
   const draftSummary = useMemo(
     () => calculatePurchaseSummary(draftItems, draftExtraFees),
@@ -737,15 +787,18 @@ export function PurchasesAdminPanel({
   }, [draftItems.length]);
 
   useEffect(() => {
-    if (!pendingCompletionSummary) return;
+    if (!pendingCompletionSummary && !isConflictModalOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !isSubmitting) {
-        setPendingCompletionSummary(null);
+      if (event.key !== 'Escape') return;
+      if (pendingCompletionSummary) {
+        if (!isSubmitting) setPendingCompletionSummary(null);
+      } else if (isConflictModalOpen) {
+        setIsConflictModalOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [pendingCompletionSummary, isSubmitting]);
+  }, [pendingCompletionSummary, isConflictModalOpen, isSubmitting]);
 
   const historyStats = useMemo(() => {
     const totalReceipts = purchaseOrders.length;
@@ -763,6 +816,20 @@ export function PurchasesAdminPanel({
     );
     return { totalReceipts, totalImportValue, totalPayable, totalItemsImported };
   }, [purchaseOrders]);
+
+  const newDrawerIdentity = useMemo(
+    () =>
+      resolvePurchaseItemIdentity(
+        {
+          sku: newSku,
+          barcode: newBarcode,
+          productName: newName,
+          isNewProduct: true,
+        },
+        products,
+      ),
+    [newSku, newBarcode, newName, products],
+  );
 
   const previewLine = useMemo(() => {
     const unitCost = Number(draftUnitCost) || 0;
@@ -796,48 +863,29 @@ export function PurchasesAdminPanel({
   };
 
   const handleSelectProductForRow = (rowIdx: number, prod: Product) => {
-    const packOpts = getEffectivePurchasePackOptions(prod);
-    const firstPack = packOpts[0] ?? {
-      label: prod.baseUnit ?? prod.unit ?? 'Cái',
-      factor: 1,
-    };
-    const conversionFactor = Math.max(0.01, firstPack.factor);
-    const baseCost = latestCostMap.get(prod.id) ?? prod.costPrice ?? 0;
-    const nextUnitCost =
-      baseCost > 0 ? Math.round(baseCost * conversionFactor) : 0;
-    const nextSellingPrice = Math.max(0, Number(prod.price) || 0);
-
     setDraftItems((prev) =>
-      prev.map((item, idx) => {
-        if (idx !== rowIdx) return item;
-        const qty = item.quantity > 0 ? item.quantity : 1;
-        const synced = syncDiscountFromPercent(
-          nextUnitCost,
-          item.discountPercent || 0,
-        );
-        const { netUnitCost, lineTotal } = computePurchaseLineTotal(
-          qty,
-          nextUnitCost,
-          synced.discountAmount,
-        );
-        return {
-          ...item,
-          productId: prod.id,
-          sku: prod.sku,
-          productName: prod.name,
-          unitLabel: firstPack.label,
-          conversionFactor,
-          quantity: qty,
-          unitCost: nextUnitCost,
-          discountPercent: synced.discountPercent,
-          discountAmount: synced.discountAmount,
-          netUnitCost,
-          sellingPrice: nextSellingPrice,
-          lineTotal,
-          isNewProduct: false,
-        };
-      }),
+      prev.map((item, idx) =>
+        idx === rowIdx
+          ? resolvePurchaseRowOnProductSelect({
+              currentRow: item,
+              product: prod,
+              latestCostMap,
+            })
+          : item,
+      ),
     );
+    setCustomUomRowMap((prev) => {
+      if (!prev[rowIdx]) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
+    setConversionInputMap((prev) => {
+      if (prev[rowIdx] === undefined) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
     setRowSearchMap((prev) => ({
       ...prev,
       [rowIdx]: prod.name,
@@ -846,12 +894,242 @@ export function PurchasesAdminPanel({
     setActiveSearchRowIdx(null);
   };
 
+  const handleUpdateDraftRowIdentity = (
+    rowIdx: number,
+    patch: {
+      sku?: string;
+      barcode?: string;
+      productName?: string;
+    },
+  ) => {
+    let nextSearchName: string | undefined;
+
+    setDraftItems((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== rowIdx) return item;
+        const nextSku =
+          patch.sku !== undefined ? patch.sku.toUpperCase() : item.sku;
+        const nextBarcode =
+          patch.barcode !== undefined
+            ? patch.barcode
+            : item.barcode ?? item.newProductBarcode ?? '';
+        const nextName =
+          patch.productName !== undefined ? patch.productName : item.productName;
+
+        const cleanSku = nextSku.trim().toUpperCase();
+        const cleanBarcode = nextBarcode.trim();
+        const cleanName = nextName.trim();
+
+        const identity = resolvePurchaseItemIdentity(
+          {
+            sku: cleanSku,
+            barcode: cleanBarcode,
+            productName: cleanName,
+            isNewProduct: item.isNewProduct,
+            identityConfirmed: false,
+          },
+          products,
+        );
+
+        // Blank row: no SKU, no barcode, no name
+        if (!cleanSku && !cleanBarcode && !cleanName) {
+          return {
+            ...item,
+            productId: '',
+            sku: '',
+            barcode: '',
+            newProductBarcode: undefined,
+            productName: '',
+            isNewProduct: false,
+            identityConfirmed: false,
+          };
+        }
+
+        // Neither SKU nor Barcode exists in catalog -> strictly a NEW product
+        if (identity.isNewProduct) {
+          return {
+            ...item,
+            productId: '',
+            sku: nextSku,
+            barcode: nextBarcode,
+            newProductBarcode: cleanBarcode || undefined,
+            productName: nextName,
+            isNewProduct: true,
+            identityConfirmed: false,
+            newProductBaseUnit: item.newProductBaseUnit || item.unitLabel || 'Cái',
+            newProductUnit: item.newProductUnit || item.unitLabel || 'Cái',
+            newProductConversionRate:
+              item.newProductConversionRate || item.conversionFactor || 1,
+          };
+        }
+
+        // Split conflict (SKU -> Product A, Barcode -> Product B)
+        if (identity.conflictReason === 'sku_barcode_split_conflict') {
+          return {
+            ...item,
+            productId: '',
+            sku: nextSku,
+            barcode: nextBarcode,
+            newProductBarcode: undefined,
+            productName: nextName,
+            isNewProduct: false,
+            identityConfirmed: false,
+          };
+        }
+
+        const matchedProd = identity.matchedProduct;
+        if (!matchedProd) {
+          return {
+            ...item,
+            sku: nextSku,
+            barcode: nextBarcode,
+            productName: nextName,
+            identityConfirmed: false,
+          };
+        }
+
+        // If the row didn't have a productName yet (user typed/scanned a code on a blank row), populate catalog defaults while preserving entered quantity and manualUnitCost!
+        if (!cleanName && patch.productName === undefined) {
+          const resolvedRow = resolvePurchaseRowOnProductSelect({
+            currentRow: item,
+            product: matchedProd,
+            latestCostMap,
+          });
+          nextSearchName = matchedProd.name;
+          return {
+            ...resolvedRow,
+            sku: cleanSku || matchedProd.sku,
+            barcode: cleanBarcode || matchedProd.barcode || '',
+          };
+        }
+
+        const resolvedSku =
+          identity.conflictReason === 'sku_mismatch_for_existing_barcode'
+            ? nextSku
+            : cleanSku
+              ? nextSku
+              : matchedProd.sku.trim().toUpperCase();
+        const resolvedBarcode =
+          identity.conflictReason === 'barcode_mismatch_for_existing_sku'
+            ? nextBarcode
+            : cleanBarcode
+              ? nextBarcode
+              : (matchedProd.barcode ?? '').trim();
+
+        return {
+          ...item,
+          productId: matchedProd.id,
+          sku: resolvedSku,
+          barcode: resolvedBarcode,
+          newProductBarcode: undefined,
+          productName: nextName,
+          isNewProduct: false,
+          identityConfirmed: false,
+        };
+      }),
+    );
+
+    if (patch.productName !== undefined) {
+      setRowSearchMap((prev) => ({
+        ...prev,
+        [rowIdx]: patch.productName!,
+      }));
+    } else if (nextSearchName !== undefined) {
+      setRowSearchMap((prev) => ({
+        ...prev,
+        [rowIdx]: nextSearchName!,
+      }));
+    }
+    setFormError(null);
+  };
+
+  const handleConfirmRowCatalogIdentity = (
+    rowIdx: number,
+    mode: 'use-catalog-name' | 'keep-entered-name',
+  ) => {
+    let confirmedName = '';
+    setDraftItems((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== rowIdx) return item;
+        const identity = resolvePurchaseItemIdentity(item, products);
+        const matchedProd = identity.matchedProduct;
+        if (!matchedProd) return item;
+        const nextName =
+          mode === 'use-catalog-name'
+            ? matchedProd.name
+            : item.productName.trim() || matchedProd.name;
+        confirmedName = nextName;
+        const packOpts = getEffectivePurchasePackOptions(matchedProd);
+        const keepCurrentPack =
+          item.productId === matchedProd.id && item.unitLabel.trim();
+        const firstPack = packOpts[0] ?? {
+          label: matchedProd.baseUnit ?? matchedProd.unit ?? 'Cái',
+          factor: 1,
+        };
+        const baseCost =
+          latestCostMap.get(matchedProd.id) ?? matchedProd.costPrice ?? 0;
+        const nextUnitCost =
+          item.unitCost > 0
+            ? item.unitCost
+            : baseCost > 0
+              ? Math.round(
+                  baseCost *
+                    Math.max(
+                      0.01,
+                      keepCurrentPack ? item.conversionFactor : firstPack.factor,
+                    ),
+                )
+              : 0;
+        const nextSelling =
+          item.sellingPrice !== undefined && item.sellingPrice > 0
+            ? item.sellingPrice
+            : Math.max(0, Number(matchedProd.price) || 0);
+        const { netUnitCost, lineTotal } = computePurchaseLineTotal(
+          item.quantity,
+          nextUnitCost,
+          item.discountAmount,
+        );
+        return {
+          ...item,
+          productId: matchedProd.id,
+          sku: matchedProd.sku,
+          barcode: matchedProd.barcode ?? (item.barcode || ''),
+          newProductBarcode: undefined,
+          productName: nextName,
+          unitLabel: keepCurrentPack ? item.unitLabel : firstPack.label,
+          conversionFactor: keepCurrentPack
+            ? item.conversionFactor
+            : Math.max(0.01, firstPack.factor),
+          unitCost: nextUnitCost,
+          netUnitCost,
+          sellingPrice: nextSelling,
+          lineTotal,
+          isNewProduct: false,
+          identityConfirmed: true,
+        };
+      }),
+    );
+    if (confirmedName) {
+      setRowSearchMap((prev) => ({
+        ...prev,
+        [rowIdx]: confirmedName,
+      }));
+    }
+    setFormError(null);
+  };
+
   const handleRowSearchInputChange = (rowIdx: number, rawValue: string) => {
+    const currentRow = draftItems[rowIdx];
+    const hasConflict = draftConflictByRow.has(rowIdx);
+    if (currentRow?.isNewProduct || hasConflict) {
+      handleUpdateDraftRowIdentity(rowIdx, { productName: rawValue });
+      return;
+    }
+
     setRowSearchMap((prev) => ({
       ...prev,
       [rowIdx]: rawValue,
     }));
-    const currentRow = draftItems[rowIdx];
     if (
       currentRow?.productId &&
       rawValue.trim() !== currentRow.productName.trim()
@@ -863,13 +1141,9 @@ export function PurchasesAdminPanel({
                 ...item,
                 productId: '',
                 sku: '',
+                barcode: '',
                 productName: '',
-                unitCost: 0,
-                discountPercent: 0,
-                discountAmount: 0,
-                netUnitCost: 0,
-                sellingPrice: 0,
-                lineTotal: 0,
+                identityConfirmed: false,
               }
             : item,
         ),
@@ -888,15 +1162,46 @@ export function PurchasesAdminPanel({
       ...prev,
       [rowIdx]: '',
     }));
+    setCustomUomRowMap((prev) => {
+      if (!prev[rowIdx]) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
+    setConversionInputMap((prev) => {
+      if (prev[rowIdx] === undefined) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
     setDraftItems((prev) =>
-      prev.map((item, idx) =>
-        idx === rowIdx
-          ? {
-              ...createEmptyPurchaseDraftRow(),
-              quantity: item.quantity > 0 ? item.quantity : 1,
-            }
-          : item,
-      ),
+      prev.map((item, idx) => {
+        if (idx !== rowIdx) return item;
+        const preservedQty = Math.max(1, Math.round(Number(item.quantity) || 1));
+        const preserveManual =
+          Boolean(item.manualUnitCost) && Number(item.unitCost) > 0;
+        const nextUnitCost = preserveManual
+          ? Math.max(0, Math.round(Number(item.unitCost)))
+          : 0;
+        const synced = preserveManual
+          ? syncDiscountFromPercent(nextUnitCost, item.discountPercent || 0)
+          : { discountPercent: 0, discountAmount: 0, netUnitCost: 0 };
+        const { netUnitCost, lineTotal } = computePurchaseLineTotal(
+          preservedQty,
+          nextUnitCost,
+          synced.discountAmount,
+        );
+        return {
+          ...createEmptyPurchaseDraftRow(),
+          quantity: preservedQty,
+          unitCost: nextUnitCost,
+          manualUnitCost: preserveManual,
+          discountPercent: synced.discountPercent,
+          discountAmount: synced.discountAmount,
+          netUnitCost,
+          lineTotal,
+        };
+      }),
     );
     const el = rowInputRefs.current[rowIdx];
     if (el) {
@@ -906,6 +1211,18 @@ export function PurchasesAdminPanel({
   };
 
   const handleChangeRowPack = (rowIdx: number, packIdx: number) => {
+    setCustomUomRowMap((prev) => {
+      if (!prev[rowIdx]) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
+    setConversionInputMap((prev) => {
+      if (prev[rowIdx] === undefined) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
     setDraftItems((prev) =>
       prev.map((item, idx) => {
         if (idx !== rowIdx) return item;
@@ -916,8 +1233,13 @@ export function PurchasesAdminPanel({
         if (!chosen) return item;
         const nextConv = Math.max(0.01, chosen.factor);
         const baseCost = latestCostMap.get(prod.id) ?? prod.costPrice ?? 0;
-        const nextUnitCost =
-          baseCost > 0 ? Math.round(baseCost * nextConv) : item.unitCost;
+        const preserveManual =
+          Boolean(item.manualUnitCost) && Number(item.unitCost) > 0;
+        const nextUnitCost = preserveManual
+          ? Math.max(0, Math.round(Number(item.unitCost)))
+          : baseCost > 0
+            ? Math.round(baseCost * nextConv)
+            : item.unitCost;
         const synced = syncDiscountFromPercent(
           nextUnitCost,
           item.discountPercent || 0,
@@ -941,6 +1263,45 @@ export function PurchasesAdminPanel({
     );
   };
 
+  const handleEnableCustomUom = (rowIdx: number) => {
+    setCustomUomRowMap((prev) => ({
+      ...prev,
+      [rowIdx]: true,
+    }));
+    setConversionInputMap((prev) => ({
+      ...prev,
+      [rowIdx]: String(draftItems[rowIdx]?.conversionFactor ?? 1),
+    }));
+  };
+
+  const handleUpdateCustomUom = (
+    rowIdx: number,
+    patch: { unitLabel?: string; conversionFactor?: number },
+  ) => {
+    setDraftItems((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== rowIdx) return item;
+        const nextLabel =
+          patch.unitLabel !== undefined ? patch.unitLabel : item.unitLabel;
+        const nextFactor =
+          patch.conversionFactor !== undefined &&
+          Number.isFinite(patch.conversionFactor) &&
+          patch.conversionFactor > 0
+            ? Number(patch.conversionFactor.toFixed(2))
+            : item.conversionFactor;
+        return {
+          ...item,
+          unitLabel: nextLabel,
+          conversionFactor: nextFactor,
+          newProductUnit: item.isNewProduct ? nextLabel : item.newProductUnit,
+          newProductConversionRate: item.isNewProduct
+            ? nextFactor
+            : item.newProductConversionRate,
+        };
+      }),
+    );
+  };
+
   const handleAddBlankRetailRow = () => {
     const nextIdx = draftItems.length;
     pendingFocusRowIdxRef.current = nextIdx;
@@ -949,18 +1310,19 @@ export function PurchasesAdminPanel({
   };
 
   const handleDraftUnitCostChange = (rawValue: string) => {
-    setDraftUnitCost(rawValue);
-    const unitCost = Math.max(0, Number(rawValue) || 0);
+    const cleanCost = parsePurchaseIntegerInput(rawValue);
+    const cleanStr = rawValue.replace(/[^\d]/g, '') === '' ? '' : String(cleanCost);
+    setDraftUnitCost(cleanStr);
     if (discountDriver === 'percent') {
       const synced = syncDiscountFromPercent(
-        unitCost,
+        cleanCost,
         Number(draftDiscountPercent) || 0,
       );
       setDraftDiscountAmount(String(synced.discountAmount));
     } else {
       const synced = syncDiscountFromAmount(
-        unitCost,
-        Number(draftDiscountAmount) || 0,
+        cleanCost,
+        parsePurchaseIntegerInput(draftDiscountAmount),
       );
       setDraftDiscountPercent(String(synced.discountPercent));
       setDraftDiscountAmount(String(synced.discountAmount));
@@ -970,53 +1332,73 @@ export function PurchasesAdminPanel({
   const handleDraftDiscountPercentChange = (rawValue: string) => {
     setDraftDiscountPercent(rawValue);
     setDiscountDriver('percent');
-    const unitCost = Math.max(0, Number(draftUnitCost) || 0);
+    const unitCost = parsePurchaseIntegerInput(draftUnitCost);
     const synced = syncDiscountFromPercent(unitCost, Number(rawValue) || 0);
     setDraftDiscountAmount(String(synced.discountAmount));
   };
 
   const handleDraftDiscountAmountChange = (rawValue: string) => {
-    setDraftDiscountAmount(rawValue);
+    const cleanAmt = parsePurchaseIntegerInput(rawValue);
+    const cleanStr = rawValue.replace(/[^\d]/g, '') === '' ? '' : String(cleanAmt);
+    setDraftDiscountAmount(cleanStr);
     setDiscountDriver('amount');
-    const unitCost = Math.max(0, Number(draftUnitCost) || 0);
-    const synced = syncDiscountFromAmount(unitCost, Number(rawValue) || 0);
+    const unitCost = parsePurchaseIntegerInput(draftUnitCost);
+    const synced = syncDiscountFromAmount(unitCost, cleanAmt);
     setDraftDiscountPercent(String(synced.discountPercent));
   };
 
   const handleAddNewProductToDraft = () => {
-    const qty = Number(draftQty);
-    const unitCost = Math.max(0, Number(draftUnitCost) || 0);
+    const qty = parsePurchaseIntegerInput(draftQty);
+    const unitCost = parsePurchaseIntegerInput(draftUnitCost);
     const discountAmount = Math.min(
       unitCost,
-      Math.max(0, Number(draftDiscountAmount) || 0),
+      parsePurchaseIntegerInput(draftDiscountAmount),
     );
     const discountPercent =
       unitCost > 0
         ? Number(((discountAmount / unitCost) * 100).toFixed(2))
         : Math.min(100, Math.max(0, Number(draftDiscountPercent) || 0));
-    const sellingPrice = Math.max(0, Number(draftSellingPrice) || 0);
+    const sellingPrice = parsePurchaseIntegerInput(draftSellingPrice);
     const { netUnitCost, lineTotal } = computePurchaseLineTotal(
       qty,
       unitCost,
       discountAmount,
     );
 
-    if (!Number.isFinite(qty) || qty <= 0) {
-      setFormError('Số lượng nhập phải lớn hơn 0.');
+    if (!Number.isInteger(qty) || qty < 1) {
+      setFormError('Số lượng nhập phải là số nguyên lớn hơn 0.');
       return;
     }
 
     const cleanSku = newSku.trim().toUpperCase();
+    const cleanBarcode = newBarcode.trim();
     const cleanName = newName.trim();
-    if (!cleanSku || !cleanName) {
-      setFormError('Vui lòng nhập Mã hàng (SKU) và Tên hàng hóa mới.');
+    if ((!cleanSku && !cleanBarcode) || !cleanName) {
+      setFormError('Vui lòng nhập Mã hàng (hoặc Mã vạch) và Tên hàng hóa.');
+      return;
+    }
+
+    const identity = resolvePurchaseItemIdentity(
+      {
+        sku: cleanSku,
+        barcode: cleanBarcode,
+        productName: cleanName,
+        isNewProduct: true,
+      },
+      products,
+    );
+
+    if (identity.isNewProduct && !cleanSku) {
+      setFormError('Hàng hóa mới bắt buộc phải có Mã hàng (SKU).');
       return;
     }
 
     const baseUnit = newBaseUnit.trim() || 'Cái';
     const packUnit = newUnit.trim() || baseUnit;
     const convRate = Math.max(0.01, Number(newConversionRate) || 1);
-    const unitLabel = baseUnit;
+    const unitLabel = identity.matchedProduct
+      ? identity.matchedProduct.baseUnit ?? identity.matchedProduct.unit ?? baseUnit
+      : baseUnit;
     const conversionFactor = 1;
     const parsedNewVat = parseNullableVatPercent(newVatPercent);
     if (!parsedNewVat.isValid) {
@@ -1026,38 +1408,63 @@ export function PurchasesAdminPanel({
 
     setFormError(null);
     const newRow: PurchaseOrderItem = {
-      productId: '',
-      sku: cleanSku,
+      productId:
+        identity.matchedProduct &&
+        identity.conflictReason !== 'sku_barcode_split_conflict'
+          ? identity.matchedProduct.id
+          : '',
+      sku: cleanSku || identity.matchedProduct?.sku || '',
+      barcode: cleanBarcode || identity.matchedProduct?.barcode || '',
       productName: cleanName,
       unitLabel,
       conversionFactor,
       quantity: qty,
       unitCost,
+      manualUnitCost: unitCost > 0,
       discountPercent,
       discountAmount,
       netUnitCost,
       sellingPrice,
       lineTotal,
-      isNewProduct: true,
-      newProductCategoryId: newCategoryId || null,
-      newProductBarcode: newBarcode.trim() || undefined,
-      newProductBrand: newBrand.trim() || undefined,
-      newProductBaseUnit: baseUnit,
-      newProductUnit: packUnit,
-      newProductConversionRate: convRate,
-      newProductImageUrls: parseImageUrlsInput(newImageUrlsText),
-      newProductVatPercent: parsedNewVat.value,
+      isNewProduct: identity.isNewProduct,
+      identityConfirmed: false,
+      newProductCategoryId: identity.isNewProduct ? newCategoryId || null : null,
+      newProductBarcode:
+        identity.isNewProduct && cleanBarcode ? cleanBarcode : undefined,
+      newProductBrand: identity.isNewProduct
+        ? newBrand.trim() || undefined
+        : undefined,
+      newProductBaseUnit: identity.isNewProduct ? baseUnit : undefined,
+      newProductUnit: identity.isNewProduct ? packUnit : undefined,
+      newProductConversionRate: identity.isNewProduct ? convRate : undefined,
+      newProductImageUrls: identity.isNewProduct
+        ? parseImageUrlsInput(newImageUrlsText)
+        : undefined,
+      newProductVatPercent: identity.isNewProduct ? parsedNewVat.value : null,
     };
 
-    setDraftItems((prev) => {
-      const onlyOneEmptyRow =
-        prev.length === 1 &&
-        !prev[0].productId &&
-        !prev[0].isNewProduct &&
-        !prev[0].sku.trim() &&
-        !prev[0].productName.trim();
-      return onlyOneEmptyRow ? [newRow] : [...prev, newRow];
-    });
+    const onlyOneEmptyRow =
+      draftItems.length === 1 &&
+      !draftItems[0].productId &&
+      !draftItems[0].isNewProduct &&
+      !draftItems[0].sku.trim() &&
+      !(draftItems[0].barcode ?? '').trim() &&
+      !draftItems[0].productName.trim();
+    const nextRows = onlyOneEmptyRow ? [newRow] : [...draftItems, newRow];
+    const insertedRowIdx = nextRows.length - 1;
+    setDraftItems(nextRows);
+    setRowSearchMap((prevMap) => ({
+      ...prevMap,
+      [insertedRowIdx]: cleanName,
+    }));
+
+    if (identity.hasCatalogConflict) {
+      setFeedback(
+        identity.conflictMessage ??
+          'Mã hàng hoặc Mã vạch đã tồn tại trong kho với tên khác. Cần xác nhận lại hoặc sửa trước khi hoàn tất.',
+      );
+      setIsConflictModalOpen(true);
+    }
 
     setNewSku('');
     setNewName('');
@@ -1088,12 +1495,16 @@ export function PurchasesAdminPanel({
         if (i !== idx) return item;
         const nextQty =
           patch.quantity !== undefined
-            ? Math.max(0.01, Number(patch.quantity) || 0)
+            ? Math.max(1, Math.round(Number(patch.quantity) || 1))
             : item.quantity;
         const nextUnitCost =
           patch.unitCost !== undefined
-            ? Math.max(0, Number(patch.unitCost) || 0)
+            ? Math.max(0, Math.round(Number(patch.unitCost) || 0))
             : item.unitCost;
+        const nextManualUnitCost =
+          patch.unitCost !== undefined
+            ? nextUnitCost > 0
+            : item.manualUnitCost;
 
         let nextDiscountPct = item.discountPercent;
         let nextDiscountAmt = item.discountAmount;
@@ -1108,7 +1519,7 @@ export function PurchasesAdminPanel({
         } else if (patch.discountAmount !== undefined) {
           const synced = syncDiscountFromAmount(
             nextUnitCost,
-            patch.discountAmount,
+            Math.round(Number(patch.discountAmount) || 0),
           );
           nextDiscountPct = synced.discountPercent;
           nextDiscountAmt = synced.discountAmount;
@@ -1131,12 +1542,13 @@ export function PurchasesAdminPanel({
           ...item,
           quantity: nextQty,
           unitCost: nextUnitCost,
+          manualUnitCost: nextManualUnitCost,
           discountPercent: nextDiscountPct,
           discountAmount: nextDiscountAmt,
           netUnitCost,
           sellingPrice:
             patch.sellingPrice !== undefined
-              ? Math.max(0, Number(patch.sellingPrice) || 0)
+              ? Math.max(0, Math.round(Number(patch.sellingPrice) || 0))
               : item.sellingPrice,
           lineTotal,
         };
@@ -1144,17 +1556,25 @@ export function PurchasesAdminPanel({
     );
   };
 
+  const shiftRowIndexMapAfterRemove = <T,>(
+    prev: Record<number, T>,
+    removedIdx: number,
+  ): Record<number, T> => {
+    const next: Record<number, T> = {};
+    Object.entries(prev).forEach(([k, v]) => {
+      const numKey = Number(k);
+      if (numKey < removedIdx) next[numKey] = v;
+      else if (numKey > removedIdx) next[numKey - 1] = v;
+    });
+    return next;
+  };
+
   const handleRemoveDraftItem = (idx: number) => {
     setActiveSearchRowIdx(null);
-    setRowSearchMap((prev) => {
-      const next: Record<number, string> = {};
-      Object.entries(prev).forEach(([k, v]) => {
-        const numKey = Number(k);
-        if (numKey < idx) next[numKey] = v;
-        else if (numKey > idx) next[numKey - 1] = v;
-      });
-      return next;
-    });
+    setRowSearchMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
+    setCustomUomRowMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
+    setQtyInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
+    setConversionInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
     setDraftItems((prev) => {
       const filtered = prev.filter((_, i) => i !== idx);
       return filtered.length > 0 ? filtered : [createEmptyPurchaseDraftRow()];
@@ -1181,25 +1601,35 @@ export function PurchasesAdminPanel({
     }
 
     setFormError(null);
-    setDraftItems((prev) => {
-      const hasOnlyEmptyRow =
-        prev.length === 1 &&
-        !prev[0].productId &&
-        !prev[0].isNewProduct &&
-        !prev[0].sku.trim() &&
-        !prev[0].productName.trim();
-      const base = hasOnlyEmptyRow ? [] : prev;
-      const merged = [...base, ...parsed.items];
-      const nextMap: Record<number, string> = {};
-      merged.forEach((it, index) => {
-        if (it.productName) nextMap[index] = it.productName;
-      });
-      setRowSearchMap(nextMap);
-      return merged;
+    const hasOnlyEmptyRow =
+      draftItems.length === 1 &&
+      !draftItems[0].productId &&
+      !draftItems[0].isNewProduct &&
+      !draftItems[0].sku.trim() &&
+      !(draftItems[0].barcode ?? '').trim() &&
+      !draftItems[0].productName.trim();
+    const base = hasOnlyEmptyRow ? [] : draftItems;
+    const nextItems = [...base, ...parsed.items];
+    const nextMap: Record<number, string> = {};
+    nextItems.forEach((it, index) => {
+      if (it.productName) nextMap[index] = it.productName;
     });
+    setDraftItems(nextItems);
+    setRowSearchMap(nextMap);
+    setCustomUomRowMap({});
+    setQtyInputMap({});
+    setConversionInputMap({});
+    const combinedConflicts = evaluatePurchaseDraftConflicts(nextItems, products);
+    const conflictSuffix =
+      parsed.conflictCount > 0 || combinedConflicts.length > 0
+        ? `, ${Math.max(parsed.conflictCount, combinedConflicts.length)} dòng trùng mã nhưng khác tên/mã vạch cần xác nhận lại`
+        : '';
     setFeedback(
-      `Đã nhập ${parsed.items.length} dòng từ "${file.name}" (${parsed.matchedCount} khớp kho, ${parsed.newProductCount} hàng mới).`,
+      `Đã nhập ${parsed.items.length} dòng từ "${file.name}" (${parsed.matchedCount} khớp mã, ${parsed.newProductCount} hàng mới${conflictSuffix}).`,
     );
+    if (parsed.conflictCount > 0 || combinedConflicts.length > 0) {
+      setIsConflictModalOpen(true);
+    }
   };
 
   const handleAddPurchasePresetFee = (label: string) => {
@@ -1247,6 +1677,7 @@ export function PurchasesAdminPanel({
 
   const openNewPurchaseOrder = (prefilledItems: PurchaseOrderItem[] = []) => {
     setSubTab('receipts');
+    setActiveDraftId(null);
     const initialMode: SupplierSelectMode =
       suppliers.length > 0 ? 'existing' : 'new';
     setIsPoCodeManual(false);
@@ -1277,8 +1708,12 @@ export function PurchasesAdminPanel({
       if (it.productName) initialSearchMap[idx] = it.productName;
     });
     setRowSearchMap(initialSearchMap);
+    setCustomUomRowMap({});
+    setQtyInputMap({});
+    setConversionInputMap({});
     setActiveSearchRowIdx(null);
     setPendingCompletionSummary(null);
+    setIsConflictModalOpen(false);
     setIsNewProductDrawerOpen(false);
     setDraftExtraFees([]);
     setCustomFeeLabel('');
@@ -1298,6 +1733,128 @@ export function PurchasesAdminPanel({
     setIsCreateOpen(true);
   };
 
+  const handleSavePurchaseDraft = () => {
+    const hasMeaningfulSupplier =
+      supplierMode === 'existing'
+        ? Boolean(selectedSupplierId)
+        : Boolean(newSupName.trim() || newSupPhone.trim());
+    if (
+      filledDraftItemsCount === 0 &&
+      !hasMeaningfulSupplier &&
+      !note.trim() &&
+      draftExtraFees.length === 0
+    ) {
+      setFormError(
+        'Vui lòng nhập ít nhất 1 mặt hàng hoặc thông tin phiếu trước khi lưu tạm.',
+      );
+      return;
+    }
+
+    const customUomRows = Object.entries(customUomRowMap)
+      .filter(([, enabled]) => Boolean(enabled))
+      .map(([idxStr]) => Number(idxStr));
+
+    const { drafts } = upsertPurchaseOrderDraft({
+      id: activeDraftId ?? undefined,
+      poCode: poCode.trim() || generatePurchaseCode(new Date(), null, existingPoCodes),
+      supplierMode,
+      selectedSupplierId,
+      newSupplier: {
+        name: newSupName,
+        shortName: newSupShortName,
+        taxCode: newSupTaxCode,
+        phone: newSupPhone,
+        address: newSupAddress,
+        area: newSupArea,
+        paymentTerms: newSupPaymentTerms,
+        bankAccount: newSupBankAccount,
+        bankName: newSupBankName,
+        email: newSupEmail,
+        supplyCategory: newSupCategory,
+        notes: newSupNotes,
+      },
+      note,
+      updateCostPrice,
+      items: draftItems,
+      extraFees: normalizeExtraFees(draftExtraFees),
+      paidAmountInput,
+      isPaidManual,
+      autoCreatePaymentVoucher,
+      purchasePaymentMethod,
+      customUomRows,
+    });
+
+    setSavedDrafts(drafts);
+    setActiveDraftId(null);
+    setIsConflictModalOpen(false);
+    setPendingCompletionSummary(null);
+    setIsCreateOpen(false);
+    setFormError(null);
+    setFeedback(
+      `Đã lưu tạm phiếu nhập ${poCode.trim() || 'mới'} (${filledDraftItemsCount} mặt hàng). Tồn kho chưa thay đổi cho tới khi bạn hoàn tất nhập hàng.`,
+    );
+  };
+
+  const handleResumePurchaseDraft = (draft: PurchaseOrderDraft) => {
+    setSubTab('receipts');
+    setActiveDraftId(draft.id);
+    setPoCode(draft.poCode);
+    setIsPoCodeManual(true);
+    setSupplierMode(draft.supplierMode);
+    setSelectedSupplierId(draft.selectedSupplierId);
+    setNewSupName(draft.newSupplier.name);
+    setNewSupShortName(draft.newSupplier.shortName);
+    setNewSupTaxCode(draft.newSupplier.taxCode);
+    setNewSupPhone(draft.newSupplier.phone);
+    setNewSupAddress(draft.newSupplier.address);
+    setNewSupArea(draft.newSupplier.area);
+    setNewSupPaymentTerms(draft.newSupplier.paymentTerms);
+    setNewSupBankAccount(draft.newSupplier.bankAccount);
+    setNewSupBankName(draft.newSupplier.bankName);
+    setNewSupEmail(draft.newSupplier.email);
+    setNewSupCategory(draft.newSupplier.supplyCategory);
+    setNewSupNotes(draft.newSupplier.notes);
+    setNote(draft.note);
+    setUpdateCostPrice(draft.updateCostPrice);
+    const restoredItems =
+      draft.items.length > 0 ? draft.items : [createEmptyPurchaseDraftRow()];
+    setDraftItems(restoredItems);
+    const restoredSearchMap: Record<number, string> = {};
+    restoredItems.forEach((it, idx) => {
+      if (it.productName) restoredSearchMap[idx] = it.productName;
+    });
+    setRowSearchMap(restoredSearchMap);
+    const restoredCustomUom: Record<number, boolean> = {};
+    (draft.customUomRows ?? []).forEach((rowIdx) => {
+      restoredCustomUom[rowIdx] = true;
+    });
+    setCustomUomRowMap(restoredCustomUom);
+    setQtyInputMap({});
+    setConversionInputMap({});
+    setDraftExtraFees(normalizeExtraFees(draft.extraFees));
+    setCustomFeeLabel('');
+    setCustomFeeAmount('');
+    setPaidAmountInput(draft.paidAmountInput ?? '0');
+    setIsPaidManual(Boolean(draft.isPaidManual));
+    setAutoCreatePaymentVoucher(draft.autoCreatePaymentVoucher ?? true);
+    setPurchasePaymentMethod(draft.purchasePaymentMethod ?? 'cash');
+    setActiveSearchRowIdx(null);
+    setPendingCompletionSummary(null);
+    setIsConflictModalOpen(false);
+    setIsNewProductDrawerOpen(false);
+    setFormError(null);
+    setIsCreateOpen(true);
+  };
+
+  const handleDeletePurchaseDraft = (draftId: string) => {
+    const nextDrafts = removePurchaseOrderDraft(draftId);
+    setSavedDrafts(nextDrafts);
+    if (activeDraftId === draftId) {
+      setActiveDraftId(null);
+    }
+    setFeedback('Đã xóa phiếu nhập lưu tạm.');
+  };
+
   const handleCreatePurchaseFromSelectedNeeds = () => {
     if (checkedNeedRows.length === 0) return;
     const prefilled: PurchaseOrderItem[] = checkedNeedRows.map((row) => {
@@ -1312,6 +1869,7 @@ export function PurchasesAdminPanel({
       return {
         productId: row.product.id,
         sku: row.product.sku,
+        barcode: row.product.barcode ?? '',
         productName: row.product.name,
         unitLabel: baseLabel,
         conversionFactor: 1,
@@ -1323,6 +1881,7 @@ export function PurchasesAdminPanel({
         sellingPrice: row.product.price,
         lineTotal,
         isNewProduct: false,
+        identityConfirmed: false,
       };
     });
     openNewPurchaseOrder(prefilled);
@@ -1388,8 +1947,7 @@ export function PurchasesAdminPanel({
     }
   };
 
-  const handleCreatePurchaseOrder = (e: FormEvent) => {
-    e.preventDefault();
+  const proceedToCompletionSummary = () => {
     if (!poCode.trim()) {
       setFormError('Vui lòng nhập Mã phiếu nhập.');
       return;
@@ -1399,14 +1957,24 @@ export function PurchasesAdminPanel({
       return;
     }
 
+    if (draftConflicts.length > 0) {
+      setFormError(
+        `Còn ${draftConflicts.length} dòng bị trùng Mã hàng / Mã vạch nhưng khác Tên hàng hoặc chéo mã. Vui lòng xác nhận lại, đổi tên hàng hoặc sửa mã hàng / mã vạch.`,
+      );
+      setIsConflictModalOpen(true);
+      return;
+    }
+
     const validItems: PurchaseOrderItem[] = [];
     for (let idx = 0; idx < draftItems.length; idx += 1) {
       const item = draftItems[idx];
       const typedSearch = (rowSearchMap[idx] ?? '').trim();
+      const hasBarcode = Boolean((item.barcode ?? item.newProductBarcode ?? '').trim());
       const isUntouchedBlank =
         !item.productId &&
         !item.isNewProduct &&
         !item.sku.trim() &&
+        !hasBarcode &&
         !item.productName.trim() &&
         !typedSearch;
       if (isUntouchedBlank) continue;
@@ -1414,6 +1982,12 @@ export function PurchasesAdminPanel({
       if (!item.isNewProduct && !item.productId) {
         setFormError(
           `Dòng #${idx + 1} ("${typedSearch || 'Chưa chọn'}") chưa chọn mặt hàng từ danh sách. Vui lòng chọn mặt hàng hoặc xóa dòng.`,
+        );
+        return;
+      }
+      if (item.isNewProduct && (!item.sku.trim() || !item.productName.trim())) {
+        setFormError(
+          `Dòng #${idx + 1} là hàng mới nhưng còn thiếu Mã hàng (SKU) hoặc Tên hàng hóa.`,
         );
         return;
       }
@@ -1438,10 +2012,12 @@ export function PurchasesAdminPanel({
       products,
       latestCostMap,
     });
-    const resolvedPaidAmount = Math.min(
-      summary.totalAmount,
-      Math.max(0, Math.round(Number(paidAmountInput) || 0)),
-    );
+    const resolvedPaidAmount = isPaidManual
+      ? Math.min(
+          summary.totalAmount,
+          Math.max(0, Math.round(Number(paidAmountInput) || 0)),
+        )
+      : summary.totalAmount;
     const resolvedSupplierLabel =
       supplierMode === 'new'
         ? newSupName.trim()
@@ -1449,12 +2025,18 @@ export function PurchasesAdminPanel({
 
     setFormError(null);
     setActiveSearchRowIdx(null);
+    setIsConflictModalOpen(false);
     setPendingCompletionSummary({
       summary,
       paidAmount: resolvedPaidAmount,
       poCode: poCode.trim(),
       supplierName: resolvedSupplierLabel,
     });
+  };
+
+  const handleCreatePurchaseOrder = (e: FormEvent) => {
+    e.preventDefault();
+    proceedToCompletionSummary();
   };
 
   const handleConfirmCompletePurchaseOrder = async () => {
@@ -1550,10 +2132,18 @@ export function PurchasesAdminPanel({
         }
       }
 
+      if (activeDraftId) {
+        setSavedDrafts(removePurchaseOrderDraft(activeDraftId));
+        setActiveDraftId(null);
+      }
       setPendingCompletionSummary(null);
+      setIsConflictModalOpen(false);
       setIsCreateOpen(false);
       setDraftItems([createEmptyPurchaseDraftRow()]);
       setRowSearchMap({});
+      setCustomUomRowMap({});
+      setQtyInputMap({});
+      setConversionInputMap({});
       setDraftExtraFees([]);
       setFeedback(
         supplierMode === 'new'
@@ -1880,15 +2470,125 @@ export function PurchasesAdminPanel({
             />
           )}
 
+          {savedDrafts.length > 0 && (
+            <div
+              data-testid="saved-purchase-drafts-panel"
+              className="p-4 bg-amber-50/70 border border-amber-200 rounded-2xl space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
+                  <h3 className="text-sm font-bold text-amber-950">
+                    Phiếu nhập lưu tạm ({savedDrafts.length})
+                  </h3>
+                </div>
+                <span className="text-xs text-amber-900">
+                  Chưa cộng vào tồn kho hay công nợ NCC
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+                {savedDrafts.map((draft) => {
+                  const filledCount = draft.items.filter((it) =>
+                    Boolean(
+                      it.productId ||
+                        it.isNewProduct ||
+                        it.sku.trim() ||
+                        (it.barcode ?? it.newProductBarcode ?? '').trim() ||
+                        it.productName.trim(),
+                    ),
+                  ).length;
+                  const estSummary = calculatePurchaseSummary(
+                    draft.items,
+                    draft.extraFees,
+                  );
+                  const draftSupplierName =
+                    draft.supplierMode === 'new'
+                      ? draft.newSupplier.name.trim() || 'NCC mới'
+                      : suppliers.find((s) => s.id === draft.selectedSupplierId)
+                          ?.name || 'Chưa chọn NCC';
+                  const savedTimeLabel = new Date(
+                    draft.savedAtIso,
+                  ).toLocaleString('vi-VN', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    day: '2-digit',
+                    month: '2-digit',
+                  });
+
+                  return (
+                    <div
+                      key={draft.id}
+                      className={`p-3 bg-white border rounded-xl flex flex-col justify-between gap-2.5 ${
+                        activeDraftId === draft.id
+                          ? 'border-blue-400 ring-1 ring-blue-200'
+                          : 'border-amber-200'
+                      }`}
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-bold text-slate-900">
+                            {draft.poCode}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 bg-amber-100 border border-amber-200 rounded">
+                            Lưu lúc {savedTimeLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 truncate">
+                          NCC: <strong>{draftSupplierName}</strong>
+                        </p>
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {filledCount} mặt hàng · Tạm tính:{' '}
+                          <strong className="text-blue-700">
+                            {formatVnd(estSummary.totalAmount)}
+                          </strong>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100">
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePurchaseDraft(draft.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 border border-rose-200 rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Xóa tạm</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResumePurchaseDraft(draft)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Tiếp tục nhập</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {isCreateOpen && (
             <div className="bg-white border border-blue-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5">
               <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-                <h3 className="font-display text-lg font-bold text-slate-900">
-                  Phiếu nhập hàng mới
-                </h3>
+                <div className="flex items-center gap-2.5">
+                  <h3 className="font-display text-lg font-bold text-slate-900">
+                    {activeDraftId ? 'Tiếp tục phiếu nhập lưu tạm' : 'Phiếu nhập hàng mới'}
+                  </h3>
+                  {activeDraftId && (
+                    <span className="px-2 py-0.5 text-[11px] font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded">
+                      Đang sửa bản tạm
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
-                  onClick={() => setIsCreateOpen(false)}
+                  onClick={() => {
+                    setIsConflictModalOpen(false);
+                    setIsCreateOpen(false);
+                  }}
                   aria-label="Đóng phiếu nhập hàng"
                   className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
                 >
@@ -1897,6 +2597,7 @@ export function PurchasesAdminPanel({
               </div>
 
               <form
+                noValidate
                 onSubmit={(e) => void handleCreatePurchaseOrder(e)}
                 className="space-y-5"
               >
@@ -2425,8 +3126,8 @@ export function PurchasesAdminPanel({
                             </label>
                             <input
                               type="number"
-                              min="1"
-                              step="1"
+                              min="0.01"
+                              step="any"
                               value={newConversionRate}
                               onChange={(e) => setNewConversionRate(e.target.value)}
                               className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
@@ -2439,11 +3140,19 @@ export function PurchasesAdminPanel({
                             Giá bán gồm thuế (đ) *
                           </label>
                           <input
-                            type="number"
-                            min="0"
-                            step="100"
+                            type="text"
+                            inputMode="numeric"
                             value={draftSellingPrice}
-                            onChange={(e) => setDraftSellingPrice(e.target.value)}
+                            onChange={(e) =>
+                              setDraftSellingPrice(
+                                e.target.value.replace(/[^\d]/g, ''),
+                              )
+                            }
+                            onBlur={() => {
+                              if (draftSellingPrice === '') {
+                                setDraftSellingPrice('0');
+                              }
+                            }}
                             className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg font-semibold text-blue-700 ${NO_SPINNER_CLASS}`}
                           />
                         </div>
@@ -2460,7 +3169,7 @@ export function PurchasesAdminPanel({
                             type="number"
                             min="0"
                             max="100"
-                            step="0.1"
+                            step="any"
                             value={newVatPercent}
                             onChange={(e) => setNewVatPercent(e.target.value)}
                             placeholder="Theo nhóm hàng"
@@ -2484,12 +3193,18 @@ export function PurchasesAdminPanel({
                             Số lượng nhập
                           </label>
                           <input
-                            type="number"
-                            min="0.01"
-                            step="1"
+                            type="text"
+                            inputMode="numeric"
                             value={draftQty}
-                            onChange={(e) => setDraftQty(e.target.value)}
-                            className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                            onChange={(e) =>
+                              setDraftQty(e.target.value.replace(/[^\d]/g, ''))
+                            }
+                            onBlur={() => {
+                              if (!draftQty || parseInt(draftQty, 10) < 1) {
+                                setDraftQty('1');
+                              }
+                            }}
+                            className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                           />
                         </div>
 
@@ -2498,12 +3213,16 @@ export function PurchasesAdminPanel({
                             Đơn giá nhập (đ)
                           </label>
                           <input
-                            type="number"
-                            min="0"
-                            step="100"
+                            type="text"
+                            inputMode="numeric"
                             value={draftUnitCost}
                             onChange={(e) => handleDraftUnitCostChange(e.target.value)}
-                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                            onBlur={() => {
+                              if (draftUnitCost === '') {
+                                setDraftUnitCost('0');
+                              }
+                            }}
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
                           />
                         </div>
 
@@ -2515,7 +3234,7 @@ export function PurchasesAdminPanel({
                             type="number"
                             min="0"
                             max="100"
-                            step="0.5"
+                            step="any"
                             value={draftDiscountPercent}
                             onChange={(e) =>
                               handleDraftDiscountPercentChange(e.target.value)
@@ -2529,14 +3248,18 @@ export function PurchasesAdminPanel({
                             Giảm giá (đ) (trên ĐV)
                           </label>
                           <input
-                            type="number"
-                            min="0"
-                            step="100"
+                            type="text"
+                            inputMode="numeric"
                             value={draftDiscountAmount}
                             onChange={(e) =>
                               handleDraftDiscountAmountChange(e.target.value)
                             }
-                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                            onBlur={() => {
+                              if (draftDiscountAmount === '') {
+                                setDraftDiscountAmount('0');
+                              }
+                            }}
+                            className={`w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
                           />
                         </div>
 
@@ -2552,34 +3275,81 @@ export function PurchasesAdminPanel({
                         </div>
                       </div>
 
-                      <div className="text-xs text-slate-600">
-                        Đơn giá nhập sau giảm:{' '}
-                        <strong className="text-slate-900 tabular-nums">
-                          {formatVnd(previewLine.netUnitCost)}
-                        </strong>
-                        {' · '}Thành tiền dòng:{' '}
-                        <strong className="text-blue-700 tabular-nums">
-                          {formatVnd(previewLine.lineTotal)}
-                        </strong>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                        <div>
+                          Đơn giá nhập sau giảm:{' '}
+                          <strong className="text-slate-900 tabular-nums">
+                            {formatVnd(previewLine.netUnitCost)}
+                          </strong>
+                          {' · '}Thành tiền dòng:{' '}
+                          <strong className="text-blue-700 tabular-nums">
+                            {formatVnd(previewLine.lineTotal)}
+                          </strong>
+                        </div>
+                        {(newSku.trim() || newBarcode.trim()) && (
+                          <div>
+                            {newDrawerIdentity.isNewProduct && !newDrawerIdentity.hasCatalogConflict ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
+                                <Check className="w-3 h-3" aria-hidden="true" />
+                                Mã mới — tạo thành Hàng mới
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded">
+                                <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                {newDrawerIdentity.conflictMessage ??
+                                  `Trùng với "${newDrawerIdentity.matchedProduct?.name ?? ''}" trong kho`}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
+                    </div>
+                  )}
+
+                  {draftConflicts.length > 0 && (
+                    <div
+                      role="alert"
+                      data-testid="purchase-conflict-banner"
+                      className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle
+                          className="w-4 h-4 text-amber-700 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                        <div>
+                          <p className="font-bold">
+                            Phát hiện {draftConflicts.length} dòng trùng Mã hàng / Mã vạch nhưng khác Tên hàng hoặc chéo mã
+                          </p>
+                          <p className="text-amber-900 mt-0.5">
+                            Chỉ tính là hàng mới nếu Mã hàng hoặc Mã vạch đều mới. Vui lòng xác nhận lại, đổi tên hàng, hoặc sửa trực tiếp Mã hàng / Mã vạch ở bảng bên dưới.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsConflictModalOpen(true)}
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        Kiểm tra &amp; Xác nhận ({draftConflicts.length})
+                      </button>
                     </div>
                   )}
 
                   <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
                     <div className="overflow-x-auto">
-                      <table className="w-full min-w-[1040px] text-left border-collapse text-sm">
+                      <table className="w-full min-w-[1060px] text-left border-collapse text-sm">
                         <thead>
                           <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                            <th className="py-2.5 px-2.5 text-center w-10">#</th>
-                            <th className="py-2.5 px-3 min-w-[270px]">Mặt hàng (gõ tên / mã hàng)</th>
-                            <th className="py-2.5 px-3">ĐVT</th>
-                            <th className="py-2.5 px-3 text-right">SL</th>
-                            <th className="py-2.5 px-3 text-right">Đơn giá nhập</th>
-                            <th className="py-2.5 px-3 text-right">Giảm giá %</th>
-                            <th className="py-2.5 px-3 text-right">Giảm giá (đ)</th>
-                            <th className="py-2.5 px-3 text-right">Giá bán (đ)</th>
-                            <th className="py-2.5 px-3 text-right">Thành tiền</th>
-                            <th className="py-2.5 px-3 text-right w-12">Xóa</th>
+                            <th className="py-2.5 px-2 text-center w-9">#</th>
+                            <th className="py-2.5 px-2.5 w-36">Mã hàng / Mã vạch</th>
+                            <th className="py-2.5 px-2.5 min-w-[230px]">Mặt hàng (gõ tên / mã hàng)</th>
+                            <th className="py-2.5 px-2.5 min-w-[165px]">ĐVT &amp; Quy đổi</th>
+                            <th className="py-2.5 px-2 text-right w-20">SL</th>
+                            <th className="py-2.5 px-2.5 text-right w-40">Đơn giá nhập / Giá bán</th>
+                            <th className="py-2.5 px-2.5 text-right w-36">Giảm giá (% / đ)</th>
+                            <th className="py-2.5 px-2.5 text-right w-28">Thành tiền</th>
+                            <th className="py-2.5 px-2 text-right w-10">Xóa</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200">
@@ -2590,41 +3360,236 @@ export function PurchasesAdminPanel({
                             const rowPackOptions = matchedProd
                               ? getEffectivePurchasePackOptions(matchedProd)
                               : [];
-                            const selectedPackIndex = Math.max(
-                              0,
-                              rowPackOptions.findIndex(
-                                (opt) =>
-                                  Math.abs(opt.factor - item.conversionFactor) <
-                                    0.001 &&
-                                  opt.label.trim().toLowerCase() ===
-                                    item.unitLabel.trim().toLowerCase(),
-                              ),
+                            const exactPackIndex = rowPackOptions.findIndex(
+                              (opt) =>
+                                Math.abs(opt.factor - item.conversionFactor) <
+                                  0.001 &&
+                                opt.label.trim().toLowerCase() ===
+                                  item.unitLabel.trim().toLowerCase(),
                             );
+                            const isCustomUomMode =
+                              Boolean(customUomRowMap[idx]) ||
+                              !matchedProd ||
+                              rowPackOptions.length === 0 ||
+                              exactPackIndex === -1;
                             const rowSearchValue =
                               rowSearchMap[idx] ??
                               (item.productId ? item.productName : '');
                             const baseUnitName =
                               matchedProd?.baseUnit ??
                               matchedProd?.unit ??
+                              item.newProductBaseUnit ??
                               item.unitLabel;
                             const oldImportCost = matchedProd
                               ? latestCostMap.get(matchedProd.id) ??
                                 matchedProd.costPrice ??
                                 0
                               : 0;
+                            const rowConflict = draftConflictByRow.get(idx);
+                            const rowBarcodeValue =
+                              item.barcode ??
+                              item.newProductBarcode ??
+                              matchedProd?.barcode ??
+                              '';
 
                             return (
-                              <tr key={`draft-row-${idx}`} className="align-top">
-                                <td className="py-2.5 px-2.5 text-center text-xs text-slate-500 tabular-nums pt-3.5">
+                              <tr
+                                key={`draft-row-${idx}`}
+                                className={`align-top ${
+                                  rowConflict ? 'bg-amber-50/60' : ''
+                                }`}
+                              >
+                                <td className="py-2.5 px-2 text-center text-xs text-slate-500 tabular-nums pt-4">
                                   {idx + 1}
                                 </td>
-                                <td className="py-2.5 px-3 min-w-[270px]">
-                                  {item.isNewProduct ? (
-                                    <div>
-                                      <div className="flex items-center gap-1.5">
-                                        <p className="font-medium text-slate-900">
-                                          {item.productName}
-                                        </p>
+                                <td className="py-2.5 px-2.5 w-36">
+                                  <div className="space-y-1.5">
+                                    <input
+                                      type="text"
+                                      value={item.sku}
+                                      aria-label={`Mã hàng dòng ${idx + 1}`}
+                                      placeholder="Mã hàng..."
+                                      onChange={(e) =>
+                                        handleUpdateDraftRowIdentity(idx, {
+                                          sku: e.target.value,
+                                        })
+                                      }
+                                      className={`w-full min-h-[30px] px-2 py-1 text-xs font-mono uppercase rounded-lg border focus:outline-2 focus:outline-blue-700 ${
+                                        rowConflict
+                                          ? 'bg-white border-amber-400 text-amber-950'
+                                          : 'bg-white border-slate-300 text-slate-900'
+                                      }`}
+                                    />
+                                    <input
+                                      type="text"
+                                      value={rowBarcodeValue}
+                                      aria-label={`Mã vạch dòng ${idx + 1}`}
+                                      placeholder="Mã vạch..."
+                                      onChange={(e) =>
+                                        handleUpdateDraftRowIdentity(idx, {
+                                          barcode: e.target.value,
+                                        })
+                                      }
+                                      className={`w-full min-h-[30px] px-2 py-1 text-xs font-mono rounded-lg border focus:outline-2 focus:outline-blue-700 ${
+                                        rowConflict
+                                          ? 'bg-white border-amber-400 text-amber-950'
+                                          : 'bg-white border-slate-300 text-slate-900'
+                                      }`}
+                                    />
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-2.5 min-w-[230px]">
+                                  <div className="space-y-1">
+                                    <div className="relative">
+                                      <Search
+                                        className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                                        aria-hidden="true"
+                                      />
+                                      <input
+                                        ref={(el) => {
+                                          rowInputRefs.current[idx] = el;
+                                        }}
+                                        type="text"
+                                        value={
+                                          item.isNewProduct || rowConflict
+                                            ? item.productName
+                                            : rowSearchValue
+                                        }
+                                        aria-label={`Tìm hoặc nhập tên mặt hàng dòng ${idx + 1}`}
+                                        placeholder={
+                                          item.isNewProduct || rowConflict
+                                            ? 'Nhập tên hàng hóa...'
+                                            : 'Gõ tên, SKU hoặc mã vạch...'
+                                        }
+                                        onFocus={(e) => {
+                                          if (!item.isNewProduct && !rowConflict) {
+                                            openInlineRowDropdown(idx, e.currentTarget);
+                                          }
+                                        }}
+                                        onChange={(e) =>
+                                          handleRowSearchInputChange(
+                                            idx,
+                                            e.target.value,
+                                          )
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (item.isNewProduct || rowConflict) return;
+                                          if (e.key === 'Escape') {
+                                            setActiveSearchRowIdx(null);
+                                            return;
+                                          }
+                                          if (e.key === 'ArrowDown') {
+                                            e.preventDefault();
+                                            if (activeSearchRowIdx !== idx) {
+                                              openInlineRowDropdown(
+                                                idx,
+                                                e.currentTarget,
+                                              );
+                                            } else if (
+                                              activeRowSearchResults.length > 0
+                                            ) {
+                                              setHighlightedOptionIdx((prev) =>
+                                                (prev + 1) %
+                                                activeRowSearchResults.length,
+                                              );
+                                            }
+                                            return;
+                                          }
+                                          if (e.key === 'ArrowUp') {
+                                            e.preventDefault();
+                                            if (activeRowSearchResults.length > 0) {
+                                              setHighlightedOptionIdx((prev) =>
+                                                (prev -
+                                                  1 +
+                                                  activeRowSearchResults.length) %
+                                                activeRowSearchResults.length,
+                                              );
+                                            }
+                                            return;
+                                          }
+                                          if (e.key === 'Enter') {
+                                            const q = rowSearchValue
+                                              .trim()
+                                              .toLowerCase();
+                                            const exactMatch = q
+                                              ? products.find(
+                                                  (p) =>
+                                                    p.sku
+                                                      .trim()
+                                                      .toLowerCase() === q ||
+                                                    (p.barcode ?? '')
+                                                      .trim()
+                                                      .toLowerCase() === q,
+                                                )
+                                              : undefined;
+                                            if (exactMatch) {
+                                              e.preventDefault();
+                                              handleSelectProductForRow(
+                                                idx,
+                                                exactMatch,
+                                              );
+                                              return;
+                                            }
+                                            if (
+                                              activeSearchRowIdx === idx &&
+                                              activeRowSearchResults.length > 0
+                                            ) {
+                                              e.preventDefault();
+                                              const picked =
+                                                activeRowSearchResults[
+                                                  highlightedOptionIdx
+                                                ] ?? activeRowSearchResults[0];
+                                              if (picked) {
+                                                handleSelectProductForRow(
+                                                  idx,
+                                                  picked,
+                                                );
+                                              }
+                                            }
+                                          }
+                                        }}
+                                        className={`w-full min-h-[34px] pl-8 pr-7 py-1 text-xs rounded-lg border transition-colors focus:outline-2 focus:outline-blue-700 ${
+                                          rowConflict
+                                            ? 'bg-white border-amber-400 font-medium text-amber-950'
+                                            : item.productId || item.isNewProduct
+                                              ? 'bg-white border-slate-300 font-medium text-slate-900'
+                                              : 'bg-blue-50/40 border-blue-300 text-slate-900 placeholder:text-slate-400'
+                                        }`}
+                                      />
+                                      {(rowSearchValue ||
+                                        item.productId ||
+                                        item.isNewProduct ||
+                                        item.sku ||
+                                        rowBarcodeValue) && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleClearRowProductSelection(idx)
+                                          }
+                                          aria-label={`Xóa mặt hàng dòng ${idx + 1}`}
+                                          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {rowConflict ? (
+                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded">
+                                          <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                          Cần xác nhận / sửa
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setIsConflictModalOpen(true)}
+                                          className="font-semibold text-blue-700 hover:underline cursor-pointer"
+                                        >
+                                          Xử lý ngay
+                                        </button>
+                                      </div>
+                                    ) : item.isNewProduct ? (
+                                      <div className="flex flex-wrap items-center gap-1.5">
                                         <span className="px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded">
                                           Hàng mới
                                         </span>
@@ -2635,255 +3600,277 @@ export function PurchasesAdminPanel({
                                             </span>
                                           )}
                                       </div>
-                                      <p className="font-mono text-xs text-slate-500">
-                                        {item.sku}
+                                    ) : matchedProd ? (
+                                      <p className="font-mono text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2">
+                                        <span>
+                                          Tồn:{' '}
+                                          {formatVnNumber(matchedProd.stock, {
+                                            maximumFractionDigits: 2,
+                                          })}{' '}
+                                          {baseUnitName}
+                                        </span>
+                                        {oldImportCost > 0 && (
+                                          <span>
+                                            · Nhập cũ: {formatVnd(oldImportCost)}
+                                          </span>
+                                        )}
+                                        {item.identityConfirmed && (
+                                          <span className="px-1.5 py-0.5 font-sans text-[10px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded">
+                                            Đã xác nhận
+                                          </span>
+                                        )}
                                       </p>
+                                    ) : (
+                                      <p className="text-[11px] text-slate-400">
+                                        Chọn SP từ danh sách hoặc nhập Mã hàng/Mã vạch mới
+                                      </p>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-2.5 min-w-[165px] text-xs text-slate-600">
+                                  {!isCustomUomMode && matchedProd && rowPackOptions.length > 0 ? (
+                                    <div className="space-y-1">
+                                      <select
+                                        aria-label={`Đơn vị nhập dòng ${idx + 1}`}
+                                        value={String(Math.max(0, exactPackIndex))}
+                                        onChange={(e) => {
+                                          if (e.target.value === '__custom__') {
+                                            handleEnableCustomUom(idx);
+                                          } else {
+                                            handleChangeRowPack(
+                                              idx,
+                                              Number(e.target.value),
+                                            );
+                                          }
+                                        }}
+                                        className="w-full min-h-[32px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-800"
+                                      >
+                                        {rowPackOptions.map((opt, pIdx) => (
+                                          <option
+                                            key={`${opt.label}-${opt.factor}`}
+                                            value={String(pIdx)}
+                                          >
+                                            {opt.label} (x{formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})
+                                          </option>
+                                        ))}
+                                        <option value="__custom__">
+                                          + Nhập ĐVT &amp; quy đổi mới...
+                                        </option>
+                                      </select>
                                     </div>
                                   ) : (
-                                    <div className="space-y-1">
-                                      <div className="relative">
-                                        <Search
-                                          className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                                          aria-hidden="true"
-                                        />
+                                    <div className="space-y-1.5">
+                                      <input
+                                        type="text"
+                                        value={item.unitLabel}
+                                        aria-label={`Tên ĐVT dòng ${idx + 1}`}
+                                        placeholder="ĐVT (VD: Thùng)"
+                                        onChange={(e) =>
+                                          handleUpdateCustomUom(idx, {
+                                            unitLabel: e.target.value,
+                                          })
+                                        }
+                                        className="w-full min-h-[30px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-900"
+                                      />
+                                      <div className="flex items-center gap-1">
+                                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                                          x
+                                        </span>
                                         <input
-                                          ref={(el) => {
-                                            rowInputRefs.current[idx] = el;
-                                          }}
-                                          type="text"
-                                          value={rowSearchValue}
-                                          aria-label={`Tìm hoặc chọn mặt hàng dòng ${idx + 1}`}
-                                          placeholder="Gõ tên, SKU hoặc mã vạch..."
-                                          onFocus={(e) => {
-                                            openInlineRowDropdown(idx, e.currentTarget);
-                                          }}
-                                          onChange={(e) =>
-                                            handleRowSearchInputChange(
-                                              idx,
-                                              e.target.value,
-                                            )
+                                          type="number"
+                                          min="0.01"
+                                          step="any"
+                                          aria-label={`Quy đổi ĐVT dòng ${idx + 1}`}
+                                          value={
+                                            conversionInputMap[idx] ??
+                                            String(item.conversionFactor)
                                           }
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Escape') {
-                                              setActiveSearchRowIdx(null);
-                                              return;
-                                            }
-                                            if (e.key === 'ArrowDown') {
-                                              e.preventDefault();
-                                              if (activeSearchRowIdx !== idx) {
-                                                openInlineRowDropdown(
-                                                  idx,
-                                                  e.currentTarget,
-                                                );
-                                              } else if (
-                                                activeRowSearchResults.length > 0
-                                              ) {
-                                                setHighlightedOptionIdx((prev) =>
-                                                  (prev + 1) %
-                                                  activeRowSearchResults.length,
-                                                );
-                                              }
-                                              return;
-                                            }
-                                            if (e.key === 'ArrowUp') {
-                                              e.preventDefault();
-                                              if (activeRowSearchResults.length > 0) {
-                                                setHighlightedOptionIdx((prev) =>
-                                                  (prev -
-                                                    1 +
-                                                    activeRowSearchResults.length) %
-                                                  activeRowSearchResults.length,
-                                                );
-                                              }
-                                              return;
-                                            }
-                                            if (e.key === 'Enter') {
-                                              const q = rowSearchValue
-                                                .trim()
-                                                .toLowerCase();
-                                              const exactMatch = q
-                                                ? products.find(
-                                                    (p) =>
-                                                      p.sku
-                                                        .trim()
-                                                        .toLowerCase() === q ||
-                                                      (p.barcode ?? '')
-                                                        .trim()
-                                                        .toLowerCase() === q,
-                                                  )
-                                                : undefined;
-                                              if (exactMatch) {
-                                                e.preventDefault();
-                                                handleSelectProductForRow(
-                                                  idx,
-                                                  exactMatch,
-                                                );
-                                                return;
-                                              }
-                                              if (
-                                                activeSearchRowIdx === idx &&
-                                                activeRowSearchResults.length > 0
-                                              ) {
-                                                e.preventDefault();
-                                                const picked =
-                                                  activeRowSearchResults[
-                                                    highlightedOptionIdx
-                                                  ] ?? activeRowSearchResults[0];
-                                                if (picked) {
-                                                  handleSelectProductForRow(
-                                                    idx,
-                                                    picked,
-                                                  );
-                                                }
-                                              }
+                                          onChange={(e) => {
+                                            const rawVal = e.target.value;
+                                            setConversionInputMap((prev) => ({
+                                              ...prev,
+                                              [idx]: rawVal,
+                                            }));
+                                            const parsed = Number(rawVal);
+                                            if (Number.isFinite(parsed) && parsed > 0) {
+                                              handleUpdateCustomUom(idx, {
+                                                conversionFactor: parsed,
+                                              });
                                             }
                                           }}
-                                          className={`w-full min-h-[34px] pl-8 pr-7 py-1 text-xs rounded-lg border transition-colors focus:outline-2 focus:outline-blue-700 ${
-                                            item.productId
-                                              ? 'bg-white border-slate-300 font-medium text-slate-900'
-                                              : 'bg-blue-50/40 border-blue-300 text-slate-900 placeholder:text-slate-400'
-                                          }`}
-                                        />
-                                        {(rowSearchValue || item.productId) && (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handleClearRowProductSelection(idx)
+                                          onBlur={() => {
+                                            const rawVal = conversionInputMap[idx];
+                                            const parsed = Number(rawVal);
+                                            if (
+                                              rawVal !== undefined &&
+                                              (!Number.isFinite(parsed) || parsed <= 0)
+                                            ) {
+                                              handleUpdateCustomUom(idx, {
+                                                conversionFactor: 1,
+                                              });
                                             }
-                                            aria-label={`Xóa mặt hàng dòng ${idx + 1}`}
-                                            className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                                          >
-                                            <X className="w-3.5 h-3.5" />
-                                          </button>
-                                        )}
+                                            setConversionInputMap((prev) => {
+                                              if (prev[idx] === undefined) return prev;
+                                              const next = { ...prev };
+                                              delete next[idx];
+                                              return next;
+                                            });
+                                          }}
+                                          className={`w-16 min-h-[28px] px-1.5 py-0.5 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 ${NO_SPINNER_CLASS}`}
+                                        />
+                                        <span className="text-[11px] text-slate-500 truncate max-w-[64px]">
+                                          {matchedProd
+                                            ? baseUnitName
+                                            : item.newProductBaseUnit || 'ĐV CB'}
+                                        </span>
                                       </div>
-
-                                      {matchedProd ? (
-                                        <p className="font-mono text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2">
-                                          <span>{matchedProd.sku}</span>
-                                          <span>· Tồn: {matchedProd.stock} {baseUnitName}</span>
-                                          {oldImportCost > 0 && (
-                                            <span>
-                                              · Nhập cũ: {formatVnd(oldImportCost)}
-                                            </span>
-                                          )}
-                                        </p>
-                                      ) : (
-                                        <p className="text-[11px] text-slate-400">
-                                          Chọn mặt hàng từ danh sách gợi ý
-                                        </p>
+                                      {matchedProd && rowPackOptions.length > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleChangeRowPack(idx, 0)}
+                                          className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+                                        >
+                                          Chọn ĐVT có sẵn
+                                        </button>
                                       )}
                                     </div>
                                   )}
                                 </td>
-                                <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">
-                                  {matchedProd && rowPackOptions.length > 1 ? (
-                                    <select
-                                      aria-label={`Đơn vị nhập dòng ${idx + 1}`}
-                                      value={String(selectedPackIndex)}
-                                      onChange={(e) =>
-                                        handleChangeRowPack(
-                                          idx,
-                                          Number(e.target.value),
-                                        )
-                                      }
-                                      className="min-h-[34px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-800"
-                                    >
-                                      {rowPackOptions.map((opt, pIdx) => (
-                                        <option
-                                          key={`${opt.label}-${opt.factor}`}
-                                          value={String(pIdx)}
-                                        >
-                                          {opt.label} (x{opt.factor})
-                                        </option>
-                                      ))}
-                                    </select>
-                                  ) : (
-                                    <span className="inline-block pt-1.5">
-                                      {item.unitLabel} (x{item.conversionFactor})
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="py-2.5 px-3 text-right">
+                                <td className="py-2.5 px-2 text-right">
                                   <input
-                                    type="number"
-                                    min="0.01"
-                                    step="1"
+                                    type="text"
+                                    inputMode="numeric"
                                     aria-label={`Số lượng dòng ${idx + 1}`}
-                                    value={item.quantity}
-                                    onChange={(e) =>
-                                      handleUpdateDraftRow(idx, {
-                                        quantity: Number(e.target.value),
-                                      })
-                                    }
+                                    value={qtyInputMap[idx] ?? String(item.quantity)}
+                                    onChange={(e) => {
+                                      const digits = e.target.value.replace(/[^\d]/g, '');
+                                      setQtyInputMap((prev) => ({
+                                        ...prev,
+                                        [idx]: digits,
+                                      }));
+                                      if (digits !== '') {
+                                        const parsed = parseInt(digits, 10);
+                                        if (parsed >= 1) {
+                                          handleUpdateDraftRow(idx, {
+                                            quantity: parsed,
+                                          });
+                                        }
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      const rawQtyStr = qtyInputMap[idx];
+                                      if (rawQtyStr === '' || rawQtyStr === '0') {
+                                        handleUpdateDraftRow(idx, { quantity: 1 });
+                                      }
+                                      setQtyInputMap((prev) => {
+                                        if (prev[idx] === undefined) return prev;
+                                        const next = { ...prev };
+                                        delete next[idx];
+                                        return next;
+                                      });
+                                    }}
                                     className="w-16 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg"
                                   />
                                 </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="100"
-                                    aria-label={`Đơn giá nhập dòng ${idx + 1}`}
-                                    value={item.unitCost}
-                                    onChange={(e) =>
-                                      handleUpdateDraftRow(idx, {
-                                        unitCost: Number(e.target.value),
-                                      })
-                                    }
-                                    className={`w-24 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                                  />
+                                <td className="py-2.5 px-2.5 text-right w-40">
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="text-[10px] font-medium text-slate-500 w-7 text-left shrink-0">
+                                        Nhập
+                                      </span>
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        placeholder="0"
+                                        aria-label={`Đơn giá nhập dòng ${idx + 1}`}
+                                        value={item.unitCost === 0 ? '' : String(item.unitCost)}
+                                        onChange={(e) =>
+                                          handleUpdateDraftRow(idx, {
+                                            unitCost: parsePurchaseIntegerInput(
+                                              e.target.value,
+                                            ),
+                                          })
+                                        }
+                                        className={`w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                      />
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="text-[10px] font-medium text-blue-700 w-7 text-left shrink-0">
+                                        Bán
+                                      </span>
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        placeholder="0"
+                                        aria-label={`Giá bán dòng ${idx + 1}`}
+                                        value={
+                                          (item.sellingPrice ?? 0) === 0
+                                            ? ''
+                                            : String(item.sellingPrice ?? 0)
+                                        }
+                                        onChange={(e) =>
+                                          handleUpdateDraftRow(idx, {
+                                            sellingPrice: parsePurchaseIntegerInput(
+                                              e.target.value,
+                                            ),
+                                          })
+                                        }
+                                        className={`w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono font-semibold text-blue-700 border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                      />
+                                    </div>
+                                  </div>
                                 </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    max="100"
-                                    step="0.5"
-                                    aria-label={`Giảm giá % dòng ${idx + 1}`}
-                                    value={item.discountPercent}
-                                    onChange={(e) =>
-                                      handleUpdateDraftRow(idx, {
-                                        discountPercent: Number(e.target.value),
-                                      })
-                                    }
-                                    className={`w-16 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                                  />
+                                <td className="py-2.5 px-2.5 text-right w-36">
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        max="100"
+                                        step="any"
+                                        aria-label={`Giảm giá % dòng ${idx + 1}`}
+                                        value={item.discountPercent}
+                                        onChange={(e) =>
+                                          handleUpdateDraftRow(idx, {
+                                            discountPercent: Number(e.target.value),
+                                          })
+                                        }
+                                        className={`w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                      />
+                                      <span className="text-[11px] text-slate-500 w-3 text-left shrink-0">
+                                        %
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        placeholder="0"
+                                        aria-label={`Giảm giá (đ) dòng ${idx + 1}`}
+                                        value={
+                                          item.discountAmount === 0
+                                            ? ''
+                                            : String(item.discountAmount)
+                                        }
+                                        onChange={(e) =>
+                                          handleUpdateDraftRow(idx, {
+                                            discountAmount: parsePurchaseIntegerInput(
+                                              e.target.value,
+                                            ),
+                                          })
+                                        }
+                                        className={`w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                      />
+                                      <span className="text-[11px] text-slate-500 w-3 text-left shrink-0">
+                                        đ
+                                      </span>
+                                    </div>
+                                  </div>
                                 </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="100"
-                                    aria-label={`Giảm giá (đ) dòng ${idx + 1}`}
-                                    value={item.discountAmount}
-                                    onChange={(e) =>
-                                      handleUpdateDraftRow(idx, {
-                                        discountAmount: Number(e.target.value),
-                                      })
-                                    }
-                                    className={`w-24 min-h-[34px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                                  />
-                                </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="100"
-                                    aria-label={`Giá bán dòng ${idx + 1}`}
-                                    value={item.sellingPrice ?? 0}
-                                    onChange={(e) =>
-                                      handleUpdateDraftRow(idx, {
-                                        sellingPrice: Number(e.target.value),
-                                      })
-                                    }
-                                    className={`w-24 min-h-[34px] px-2 py-1 text-right text-xs font-mono font-semibold text-blue-700 border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
-                                  />
-                                </td>
-                                <td className="py-2.5 px-3 text-right font-semibold tabular-nums text-slate-900 whitespace-nowrap pt-3.5">
+                                <td className="py-2.5 px-2.5 text-right font-semibold tabular-nums text-slate-900 whitespace-nowrap pt-4">
                                   {formatVnd(item.lineTotal)}
                                 </td>
-                                <td className="py-2.5 px-3 text-right pt-2.5">
+                                <td className="py-2.5 px-2 text-right pt-3">
                                   <button
                                     type="button"
                                     onClick={() => handleRemoveDraftItem(idx)}
@@ -2978,9 +3965,8 @@ export function PurchasesAdminPanel({
                               {fee.label}
                             </span>
                             <input
-                              type="number"
-                              min="0"
-                              step="1000"
+                              type="text"
+                              inputMode="numeric"
                               aria-label={`Phụ phí nhập ${fee.label}`}
                               value={fee.amount || ''}
                               placeholder="0"
@@ -3013,11 +3999,12 @@ export function PurchasesAdminPanel({
                         className="col-span-6 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg"
                       />
                       <input
-                        type="number"
-                        min="0"
-                        step="1000"
+                        type="text"
+                        inputMode="numeric"
                         value={customFeeAmount}
-                        onChange={(e) => setCustomFeeAmount(e.target.value)}
+                        onChange={(e) =>
+                          setCustomFeeAmount(e.target.value.replace(/[^\d]/g, ''))
+                        }
                         placeholder="Số tiền"
                         aria-label="Số tiền phụ phí đơn nhập khác"
                         className={`col-span-4 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
@@ -3072,14 +4059,19 @@ export function PurchasesAdminPanel({
                         </label>
                         <input
                           id="po-paid-amount"
-                          type="number"
-                          min="0"
-                          max={draftSummary.totalAmount}
-                          step="1000"
+                          type="text"
+                          inputMode="numeric"
                           value={paidAmountInput}
                           onChange={(e) => {
                             setIsPaidManual(true);
-                            setPaidAmountInput(e.target.value);
+                            setPaidAmountInput(e.target.value.replace(/[^\d]/g, ''));
+                          }}
+                          onBlur={() => {
+                            const clamped = Math.min(
+                              draftSummary.totalAmount,
+                              parsePurchaseIntegerInput(paidAmountInput),
+                            );
+                            setPaidAmountInput(String(clamped));
                           }}
                           className={`w-full min-h-[38px] px-3 py-1.5 text-sm font-mono font-semibold bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
                         />
@@ -3094,7 +4086,7 @@ export function PurchasesAdminPanel({
                               draftSummary.totalAmount -
                                 Math.min(
                                   draftSummary.totalAmount,
-                                  Math.max(0, Math.round(Number(paidAmountInput) || 0)),
+                                  parsePurchaseIntegerInput(paidAmountInput),
                                 ),
                             ) > 0
                               ? 'text-amber-700'
@@ -3107,7 +4099,7 @@ export function PurchasesAdminPanel({
                               draftSummary.totalAmount -
                                 Math.min(
                                   draftSummary.totalAmount,
-                                  Math.max(0, Math.round(Number(paidAmountInput) || 0)),
+                                  parsePurchaseIntegerInput(paidAmountInput),
                                 ),
                             ),
                           )}
@@ -3184,16 +4176,27 @@ export function PurchasesAdminPanel({
                   </div>
                 )}
 
-                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
+                <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
                   <button
                     type="button"
                     onClick={() => {
                       setPendingCompletionSummary(null);
+                      setIsConflictModalOpen(false);
                       setIsCreateOpen(false);
                     }}
                     className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
                   >
                     Hủy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSavePurchaseDraft}
+                    disabled={isSubmitting}
+                    data-testid="save-purchase-draft-btn"
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    <Save className="w-4 h-4" aria-hidden="true" />
+                    <span>Lưu tạm</span>
                   </button>
                   <button
                     type="submit"
@@ -3254,7 +4257,7 @@ export function PurchasesAdminPanel({
                           <p className="text-[11px] font-mono text-slate-500">
                             {prod.sku}
                             {prod.barcode ? ` · ${prod.barcode}` : ''}
-                            {` · Tồn: ${prod.stock}`}
+                            {` · Tồn: ${formatVnNumber(prod.stock, { maximumFractionDigits: 2 })}`}
                           </p>
                         </div>
                         <div className="text-right shrink-0 text-[11px] tabular-nums">
@@ -3269,6 +4272,233 @@ export function PurchasesAdminPanel({
                     );
                   })
                 )}
+              </div>
+            </div>
+          )}
+
+          {isCreateOpen && isConflictModalOpen && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="purchase-conflict-modal-title"
+              className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+            >
+              <div className="bg-white border border-amber-300 rounded-2xl shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+                <div className="px-5 py-4 border-b border-amber-200 bg-amber-50 flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className="w-5 h-5 text-amber-700 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <h3
+                        id="purchase-conflict-modal-title"
+                        className="font-display text-lg font-bold text-amber-950"
+                      >
+                        Xác nhận / Sửa các dòng trùng Mã hàng hoặc Mã vạch
+                      </h3>
+                      <p className="text-xs text-amber-900 mt-0.5">
+                        Chỉ tính là hàng mới khi Mã hàng và Mã vạch đều mới. Vui lòng xác nhận lại, đổi tên hàng hoặc sửa Mã hàng / Mã vạch cho từng dòng bên dưới.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsConflictModalOpen(false)}
+                    aria-label="Đóng hộp thoại kiểm tra mã hàng"
+                    className="p-1.5 text-amber-700 hover:text-amber-950 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-5 overflow-y-auto space-y-4">
+                  {draftConflicts.length === 0 ? (
+                    <div className="p-6 text-center rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 space-y-2">
+                      <Check className="w-8 h-8 text-emerald-700 mx-auto" aria-hidden="true" />
+                      <p className="font-semibold text-sm">
+                        Tất cả các dòng đã được xử lý hợp lệ!
+                      </p>
+                      <p className="text-xs text-emerald-800">
+                        Bạn có thể bấm &quot;Tiếp tục Hoàn tất nhập hàng&quot; để chuyển sang bước xác nhận cuối phiếu.
+                      </p>
+                    </div>
+                  ) : (
+                    draftConflicts.map((conflict) => {
+                      const rowIdx = conflict.rowIndex;
+                      const currentRow = draftItems[rowIdx] ?? conflict.item;
+                      const matchedProd = conflict.matchedProduct;
+                      const peerRow = conflict.peerItem;
+                      const peerRowIdx = conflict.peerRowIndex;
+
+                      return (
+                        <div
+                          key={`conflict-card-${rowIdx}`}
+                          data-testid={`purchase-conflict-card-${rowIdx}`}
+                          className="p-4 rounded-xl border border-amber-300 bg-amber-50/40 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-2">
+                                <span className="px-2 py-0.5 text-xs font-bold text-amber-950 bg-amber-200 rounded">
+                                  Dòng #{rowIdx + 1}
+                                </span>
+                                <span className="text-xs font-semibold text-rose-800">
+                                  {conflict.message}
+                                </span>
+                              </div>
+                              {matchedProd && (
+                                <p className="text-xs text-slate-700">
+                                  Trong kho: <strong className="text-slate-900">{matchedProd.name}</strong>
+                                  {' · '}Mã hàng: <strong className="font-mono">{matchedProd.sku}</strong>
+                                  {matchedProd.barcode ? (
+                                    <>
+                                      {' · '}Mã vạch: <strong className="font-mono">{matchedProd.barcode}</strong>
+                                    </>
+                                  ) : null}
+                                </p>
+                              )}
+                              {conflict.secondaryMatchedProduct && (
+                                <p className="text-xs text-rose-800">
+                                  SP khớp theo mã vạch: <strong>{conflict.secondaryMatchedProduct.name}</strong>
+                                  {' · '}Mã hàng: <strong className="font-mono">{conflict.secondaryMatchedProduct.sku}</strong>
+                                </p>
+                              )}
+                              {peerRow && peerRowIdx !== null && (
+                                <p className="text-xs text-slate-700">
+                                  So với dòng #{peerRowIdx + 1}: <strong>{peerRow.productName}</strong>
+                                  {' · '}Mã hàng: <strong className="font-mono">{peerRow.sku || '—'}</strong>
+                                  {peerRow.barcode ? (
+                                    <>
+                                      {' · '}Mã vạch: <strong className="font-mono">{peerRow.barcode}</strong>
+                                    </>
+                                  ) : null}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-white p-3 rounded-lg border border-slate-200">
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Sửa Mã hàng (SKU)
+                              </label>
+                              <input
+                                type="text"
+                                value={currentRow.sku}
+                                aria-label={`Sửa mã hàng xung đột dòng ${rowIdx + 1}`}
+                                onChange={(e) =>
+                                  handleUpdateDraftRowIdentity(rowIdx, {
+                                    sku: e.target.value,
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2.5 py-1 text-xs font-mono uppercase bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Sửa Mã vạch
+                              </label>
+                              <input
+                                type="text"
+                                value={currentRow.barcode ?? currentRow.newProductBarcode ?? ''}
+                                aria-label={`Sửa mã vạch xung đột dòng ${rowIdx + 1}`}
+                                onChange={(e) =>
+                                  handleUpdateDraftRowIdentity(rowIdx, {
+                                    barcode: e.target.value,
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                Đổi Tên hàng
+                              </label>
+                              <input
+                                type="text"
+                                value={currentRow.productName}
+                                aria-label={`Đổi tên hàng xung đột dòng ${rowIdx + 1}`}
+                                onChange={(e) =>
+                                  handleUpdateDraftRowIdentity(rowIdx, {
+                                    productName: e.target.value,
+                                  })
+                                }
+                                className="w-full min-h-[36px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            {conflict.canConfirmExistingProduct && matchedProd && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleConfirmRowCatalogIdentity(
+                                      rowIdx,
+                                      'use-catalog-name',
+                                    )
+                                  }
+                                  className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                                >
+                                  Xác nhận SP kho (dùng tên: &quot;{matchedProd.name}&quot;)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleConfirmRowCatalogIdentity(
+                                      rowIdx,
+                                      'keep-entered-name',
+                                    )
+                                  }
+                                  className="px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                                >
+                                  Xác nhận đúng SP kho, giữ tên này
+                                </button>
+                              </>
+                            )}
+                            {peerRow && peerRowIdx !== null && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateDraftRowIdentity(rowIdx, {
+                                    sku: peerRow.sku,
+                                    barcode:
+                                      peerRow.barcode ?? peerRow.newProductBarcode ?? '',
+                                    productName: peerRow.productName,
+                                  })
+                                }
+                                className="px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer"
+                              >
+                                Đồng bộ giống dòng #{peerRowIdx + 1} (&quot;{peerRow.productName}&quot;)
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsConflictModalOpen(false)}
+                    className="min-h-[40px] px-4 py-2 text-sm font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer"
+                  >
+                    Đóng &amp; quay lại phiếu
+                  </button>
+                  <button
+                    type="button"
+                    disabled={draftConflicts.length > 0}
+                    onClick={proceedToCompletionSummary}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Tiếp tục Hoàn tất nhập hàng</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -3306,6 +4536,90 @@ export function PurchasesAdminPanel({
                 </div>
 
                 <div className="p-5 overflow-y-auto space-y-4">
+                  {pendingCompletionSummary.summary.mergedDuplicateGroupsCount > 0 && (
+                    <div
+                      role="alert"
+                      data-testid="purchase-duplicate-merge-notice"
+                      className="p-4 rounded-xl border border-blue-300 bg-blue-50 text-blue-950 space-y-2.5"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle
+                          className="w-5 h-5 text-blue-700 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="text-sm font-bold text-blue-950">
+                            Xác nhận gộp các dòng trùng mặt hàng trong đơn
+                          </p>
+                          <p className="text-xs text-blue-900 leading-relaxed">
+                            Phát hiện{' '}
+                            <strong>
+                              {pendingCompletionSummary.summary.mergedDuplicateGroupsCount}
+                            </strong>{' '}
+                            mặt hàng được nhập ở nhiều dòng (tổng{' '}
+                            <strong>{pendingCompletionSummary.summary.rawRowCount}</strong>{' '}
+                            dòng sẽ gộp thành{' '}
+                            <strong>
+                              {pendingCompletionSummary.summary.consolidatedItems.length}
+                            </strong>{' '}
+                            dòng). Khi xác nhận, mỗi mặt hàng trùng sẽ gộp thành 1 dòng với:{' '}
+                            <strong>Số lượng = tổng nhập</strong>,{' '}
+                            <strong>Đơn giá nhập = đơn giá nhập trung bình</strong>,{' '}
+                            <strong>Giảm giá = giảm giá trung bình</strong>. Bấm{' '}
+                            <strong>Xác nhận gộp &amp; hoàn tất</strong> để lưu hoặc{' '}
+                            <strong>Quay lại sửa</strong> để tự điều chỉnh.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="bg-white/85 border border-blue-200 rounded-lg divide-y divide-blue-100 text-xs">
+                        {pendingCompletionSummary.summary.itemsAnalysis
+                          .filter((r) => r.mergedRowCount > 1)
+                          .map((r, mIdx) => (
+                            <div
+                              key={`${r.item.sku}-merge-${mIdx}`}
+                              className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold text-slate-900">
+                                  {r.item.productName}
+                                </span>{' '}
+                                <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold text-blue-800 bg-blue-100 rounded">
+                                  Gộp {r.mergedRowCount} dòng
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums text-slate-700">
+                                <span>
+                                  Tổng SL:{' '}
+                                  <strong className="text-slate-900">
+                                    {formatVnNumber(r.item.quantity, {
+                                      maximumFractionDigits: 2,
+                                    })}{' '}
+                                    {r.item.unitLabel}
+                                  </strong>
+                                </span>
+                                <span>
+                                  ĐG nhập TB:{' '}
+                                  <strong className="text-slate-900">
+                                    {formatVnd(r.item.unitCost)}
+                                  </strong>
+                                </span>
+                                <span>
+                                  Giảm giá TB:{' '}
+                                  <strong className="text-emerald-700">
+                                    {formatVnd(r.item.discountAmount)}
+                                    {r.item.discountPercent > 0
+                                      ? ` (${formatVnNumber(r.item.discountPercent, { maximumFractionDigits: 2 })}%)`
+                                      : ''}
+                                  </strong>
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div
                     className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                       pendingCompletionSummary.summary.alertItemCount > 0
@@ -3371,20 +4685,6 @@ export function PurchasesAdminPanel({
                     </p>
                   </div>
 
-                  {pendingCompletionSummary.summary.mergedDuplicateGroupsCount > 0 && (
-                    <div className="px-3.5 py-2.5 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg">
-                      Đã tự động gộp{' '}
-                      <strong>
-                        {pendingCompletionSummary.summary.rawRowCount}
-                      </strong>{' '}
-                      dòng hàng trùng sản phẩm thành{' '}
-                      <strong>
-                        {pendingCompletionSummary.summary.consolidatedItems.length}
-                      </strong>{' '}
-                      mặt hàng và tính lại đơn giá nhập, giảm giá trung bình.
-                    </div>
-                  )}
-
                   <div className="border border-slate-200 rounded-xl overflow-hidden">
                     <div className="overflow-x-auto">
                       <table className="w-full min-w-[780px] text-left border-collapse text-xs">
@@ -3415,13 +4715,20 @@ export function PurchasesAdminPanel({
                                       {row.item.productName}
                                     </p>
                                     <p className="font-mono text-[11px] text-slate-500">
-                                      {row.item.sku} · SL: {row.item.quantity}{' '}
+                                      {row.item.sku}
+                                      {(row.item.barcode || row.item.newProductBarcode || prod?.barcode)
+                                        ? ` · Mã vạch: ${row.item.barcode || row.item.newProductBarcode || prod?.barcode}`
+                                        : ''}
+                                      {' · '}SL:{' '}
+                                      {formatVnNumber(row.item.quantity, {
+                                        maximumFractionDigits: 2,
+                                      })}{' '}
                                       {row.item.unitLabel}
                                       {row.item.conversionFactor !== 1
-                                        ? ` (${row.totalBaseQuantity} ${baseUnit})`
+                                        ? ` (${formatVnNumber(row.totalBaseQuantity, { maximumFractionDigits: 2 })} ${baseUnit})`
                                         : ''}
                                       {row.mergedRowCount > 1
-                                        ? ` · Đã gộp ${row.mergedRowCount} dòng`
+                                        ? ` · Đã gộp ${formatVnNumber(row.mergedRowCount, { maximumFractionDigits: 0 })} dòng`
                                         : ''}
                                     </p>
                                   </td>
@@ -3429,6 +4736,13 @@ export function PurchasesAdminPanel({
                                     <p className="font-semibold text-slate-900">
                                       {formatVnd(row.effectiveBaseImportCost)} /{' '}
                                       {baseUnit}
+                                    </p>
+                                    <p className="text-[11px] text-slate-600">
+                                      {row.mergedRowCount > 1 ? 'ĐG nhập TB: ' : 'ĐG nhập: '}
+                                      {formatVnd(row.item.unitCost)}
+                                      {row.item.discountAmount > 0
+                                        ? ` · ${row.mergedRowCount > 1 ? 'Giảm TB: ' : 'Giảm: '}${formatVnd(row.item.discountAmount)}`
+                                        : ''}
                                     </p>
                                     <p className="text-[11px] text-slate-500">
                                       {formatVnd(row.totalGrossCost)} -{' '}
@@ -3453,7 +4767,10 @@ export function PurchasesAdminPanel({
                                             }`}
                                           >
                                             {row.costIncreasePercent > 0 ? '+' : ''}
-                                            {row.costIncreasePercent.toFixed(1)}%
+                                            {formatVnNumber(row.costIncreasePercent, {
+                                              minimumFractionDigits: 1,
+                                              maximumFractionDigits: 1,
+                                            })}%
                                           </p>
                                         )}
                                       </>
@@ -3472,7 +4789,11 @@ export function PurchasesAdminPanel({
                                           : 'text-emerald-700'
                                       }`}
                                     >
-                                      LN: {row.profitMarginPercent.toFixed(1)}%
+                                      LN:{' '}
+                                      {formatVnNumber(row.profitMarginPercent, {
+                                        minimumFractionDigits: 1,
+                                        maximumFractionDigits: 1,
+                                      })}%
                                     </p>
                                   </td>
                                   <td className="py-2.5 px-3">
@@ -3486,7 +4807,10 @@ export function PurchasesAdminPanel({
                                             />
                                             <span>
                                               Giá nhập tăng{' '}
-                                              {row.costIncreasePercent?.toFixed(1)}% (&gt;5%)
+                                              {formatVnNumber(row.costIncreasePercent ?? 0, {
+                                                minimumFractionDigits: 1,
+                                                maximumFractionDigits: 1,
+                                              })}% (&gt;5%)
                                             </span>
                                           </div>
                                         )}
@@ -3497,7 +4821,11 @@ export function PurchasesAdminPanel({
                                               aria-hidden="true"
                                             />
                                             <span>
-                                              Biên LN {row.profitMarginPercent.toFixed(1)}% (&lt;10%)
+                                              Biên LN{' '}
+                                              {formatVnNumber(row.profitMarginPercent, {
+                                                minimumFractionDigits: 1,
+                                                maximumFractionDigits: 1,
+                                              })}% (&lt;10%)
                                             </span>
                                           </div>
                                         )}
@@ -3564,7 +4892,7 @@ export function PurchasesAdminPanel({
                     onClick={() => setPendingCompletionSummary(null)}
                     className="min-h-[40px] px-4 py-2 text-sm font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
                   >
-                    Quay lại chỉnh sửa
+                    Quay lại sửa
                   </button>
                   <button
                     type="button"
@@ -3574,7 +4902,11 @@ export function PurchasesAdminPanel({
                   >
                     <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>
-                      {isSubmitting ? 'Đang lưu phiếu...' : 'Xác nhận hoàn tất'}
+                      {isSubmitting
+                        ? 'Đang lưu phiếu...'
+                        : pendingCompletionSummary.summary.mergedDuplicateGroupsCount > 0
+                          ? 'Xác nhận gộp & hoàn tất'
+                          : 'Xác nhận hoàn tất'}
                     </span>
                   </button>
                 </div>
@@ -3841,7 +5173,7 @@ export function PurchasesAdminPanel({
                               {po.note || '—'}
                             </td>
                             <td className="py-3.5 px-4 text-center tabular-nums">
-                              {po.itemCount}
+                              {formatVnNumber(po.itemCount, { maximumFractionDigits: 0 })}
                             </td>
                             <td className="py-3.5 px-4 text-right tabular-nums whitespace-nowrap">
                               <p className="font-bold text-blue-700">
@@ -3932,6 +5264,7 @@ export function PurchasesAdminPanel({
                                       <thead>
                                         <tr className="bg-slate-100 text-slate-600 border-b border-slate-200">
                                           <th className="py-2 px-3">Mã hàng</th>
+                                          <th className="py-2 px-3">Mã vạch</th>
                                           <th className="py-2 px-3">Tên hàng hóa</th>
                                           <th className="py-2 px-3">ĐVT</th>
                                           <th className="py-2 px-3 text-right">SL</th>
@@ -3942,38 +5275,57 @@ export function PurchasesAdminPanel({
                                         </tr>
                                       </thead>
                                       <tbody className="divide-y divide-slate-100">
-                                        {po.items.map((item, idx) => (
-                                          <tr key={`${rowKey}-item-${idx}`}>
-                                            <td className="py-2 px-3 font-mono text-slate-600">
-                                              {item.sku}
-                                            </td>
-                                            <td className="py-2 px-3 font-medium text-slate-900">
-                                              {item.productName}
-                                            </td>
-                                            <td className="py-2 px-3 text-slate-600">
-                                              {item.unitLabel} (x{item.conversionFactor})
-                                            </td>
-                                            <td className="py-2 px-3 text-right tabular-nums">
-                                              {item.quantity}
-                                            </td>
-                                            <td className="py-2 px-3 text-right tabular-nums">
-                                              {formatVnd(item.unitCost)}
-                                            </td>
-                                            <td className="py-2 px-3 text-right tabular-nums text-emerald-700">
-                                              {item.discountAmount > 0
-                                                ? `${item.discountPercent}% (${formatVnd(item.discountAmount)})`
-                                                : '—'}
-                                            </td>
-                                            <td className="py-2 px-3 text-right tabular-nums text-blue-700">
-                                              {item.sellingPrice !== undefined
-                                                ? formatVnd(item.sellingPrice)
-                                                : '—'}
-                                            </td>
-                                            <td className="py-2 px-3 text-right font-semibold tabular-nums text-slate-900">
-                                              {formatVnd(item.lineTotal)}
-                                            </td>
-                                          </tr>
-                                        ))}
+                                        {po.items.map((item, idx) => {
+                                          const matchedProd =
+                                            (item.productId
+                                              ? productByIdMap.get(item.productId)
+                                              : undefined) ??
+                                            (item.sku
+                                              ? productBySkuMap.get(
+                                                  item.sku.trim().toUpperCase(),
+                                                )
+                                              : undefined);
+                                          const displayBarcode =
+                                            item.barcode ||
+                                            item.newProductBarcode ||
+                                            matchedProd?.barcode ||
+                                            '—';
+                                          return (
+                                            <tr key={`${rowKey}-item-${idx}`}>
+                                              <td className="py-2 px-3 font-mono text-slate-600">
+                                                {item.sku}
+                                              </td>
+                                              <td className="py-2 px-3 font-mono text-slate-500">
+                                                {displayBarcode}
+                                              </td>
+                                              <td className="py-2 px-3 font-medium text-slate-900">
+                                                {item.productName}
+                                              </td>
+                                              <td className="py-2 px-3 text-slate-600">
+                                                {item.unitLabel} (x{formatVnNumber(item.conversionFactor, { maximumFractionDigits: 2 })})
+                                              </td>
+                                              <td className="py-2 px-3 text-right tabular-nums">
+                                                {formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}
+                                              </td>
+                                              <td className="py-2 px-3 text-right tabular-nums">
+                                                {formatVnd(item.unitCost)}
+                                              </td>
+                                              <td className="py-2 px-3 text-right tabular-nums text-emerald-700">
+                                                {item.discountAmount > 0
+                                                  ? `${formatVnNumber(item.discountPercent, { maximumFractionDigits: 2 })}% (${formatVnd(item.discountAmount)})`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-2 px-3 text-right tabular-nums text-blue-700">
+                                                {item.sellingPrice !== undefined
+                                                  ? formatVnd(item.sellingPrice)
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-2 px-3 text-right font-semibold tabular-nums text-slate-900">
+                                                {formatVnd(item.lineTotal)}
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
                                       </tbody>
                                     </table>
                                   </div>
@@ -4284,9 +5636,19 @@ export function PurchasesAdminPanel({
                             </span>
                           </td>
                           <td className="py-3 px-3 text-right text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                            <span>Tồn: {cand.product.stock}</span>
+                            <span>
+                              Tồn:{' '}
+                              {formatVnNumber(cand.product.stock, {
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
                             {' · '}
-                            <span>Đặt: {cand.product.orderedQuantity ?? 0}</span>
+                            <span>
+                              Đặt:{' '}
+                              {formatVnNumber(cand.product.orderedQuantity ?? 0, {
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
                           </td>
                           <td className="py-3 px-3 text-right whitespace-nowrap">
                             <input

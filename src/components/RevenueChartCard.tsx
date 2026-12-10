@@ -21,7 +21,7 @@ import {
   getVisibleRevenueModesForRole,
   REVENUE_PERIOD_LABELS,
 } from '../utils/adminLogic';
-import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import { formatVnNumber, formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
 
 interface RevenueChartCardProps {
   orders: OrderRecord[];
@@ -557,9 +557,9 @@ export function RevenueChartCard({
             data-testid="revenue-period-count"
             className="mt-0.5 font-display text-lg sm:text-xl font-bold text-slate-900 tabular-nums"
           >
-            {chartData.totalOrders} đơn
+            {formatVnNumber(chartData.totalOrders, { maximumFractionDigits: 0 })} đơn
             {hasAnalyticsFilter && (chartData.matchedQuantity ?? 0) > 0
-              ? ` (${chartData.matchedQuantity} SP)`
+              ? ` (${formatVnNumber(chartData.matchedQuantity, { maximumFractionDigits: 2 })} SP)`
               : ''}
           </p>
         </div>
@@ -591,7 +591,7 @@ export function RevenueChartCard({
                 <strong className="text-slate-900">{activeBucket.fullLabel}</strong>
               </span>
               <span className="font-semibold text-blue-800 tabular-nums">
-                {formatVnd(activeBucket.revenue)} ({activeBucket.orderCount} đơn)
+                {formatVnd(activeBucket.revenue)} ({formatVnNumber(activeBucket.orderCount, { maximumFractionDigits: 0 })} đơn)
               </span>
             </div>
           )}
@@ -617,8 +617,8 @@ export function RevenueChartCard({
                     type="button"
                     onClick={() => setSelectedBucketKey(bucket.key)}
                     onMouseEnter={() => setSelectedBucketKey(bucket.key)}
-                    title={`${bucket.fullLabel}: ${formatVnd(bucket.revenue)} (${bucket.orderCount} đơn)`}
-                    aria-label={`${bucket.fullLabel}: ${formatVnd(bucket.revenue)}, ${bucket.orderCount} đơn`}
+                    title={`${bucket.fullLabel}: ${formatVnd(bucket.revenue)} (${formatVnNumber(bucket.orderCount, { maximumFractionDigits: 0 })} đơn)`}
+                    aria-label={`${bucket.fullLabel}: ${formatVnd(bucket.revenue)}, ${formatVnNumber(bucket.orderCount, { maximumFractionDigits: 0 })} đơn`}
                     className="group flex-1 min-w-0 h-full flex flex-col justify-end items-center focus:outline-none cursor-pointer"
                   >
                     <div

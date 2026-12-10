@@ -5,6 +5,7 @@ import {
   formatVndInWords,
   resolveOrderPrintTitle,
 } from './shopSettings';
+import { formatCleanStockCount } from './shopLogic';
 import { buildVietQrPayload } from './vietqr';
 
 export const K80_RECEIPT_CANVAS_WIDTH = 576;
@@ -83,7 +84,7 @@ export function buildK80ReceiptLayoutModel(
     return {
       title: `${item.name}${variantLabel}${unitLabel}`,
       unitPriceText: formatPrintNumber(unitPrice),
-      quantityText: String(qty),
+      quantityText: formatCleanStockCount(qty),
       lineTotalText: formatPrintNumber(lineTotal),
     };
   });

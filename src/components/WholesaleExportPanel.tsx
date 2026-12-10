@@ -48,6 +48,7 @@ import {
   getOrderRemainingDebt,
 } from '../utils/adminLogic';
 import {
+  formatVnNumber,
   formatVnd,
   getProductActivityTimestamp,
   normalizeVietnameseText,
@@ -1322,7 +1323,7 @@ export function WholesaleExportPanel({
                       <option key={tier.id} value={tier.id}>
                         {tier.name}
                         {tier.discountPercent > 0
-                          ? ` (-${tier.discountPercent}%)`
+                          ? ` (-${formatVnNumber(tier.discountPercent, { maximumFractionDigits: 2 })}%)`
                           : ''}
                       </option>
                     ))}
@@ -1523,7 +1524,7 @@ export function WholesaleExportPanel({
                               p.stock <= 0 ? 'text-rose-700' : 'text-slate-700'
                             }
                           >
-                            {p.stock}
+                            {formatVnNumber(p.stock, { maximumFractionDigits: 2 })}
                           </strong>
                         </p>
                       </div>
@@ -1535,7 +1536,7 @@ export function WholesaleExportPanel({
                           {resolved.source === 'custom'
                             ? 'Giá riêng bảng giá'
                             : resolved.source === 'discount'
-                              ? `Giảm ${activeTier?.discountPercent ?? 0}% (lẻ ${formatVnd(p.price)})`
+                              ? `Giảm ${formatVnNumber(activeTier?.discountPercent ?? 0, { maximumFractionDigits: 2 })}% (lẻ ${formatVnd(p.price)})`
                               : 'Giá bán lẻ'}
                         </p>
                       </div>
@@ -1643,7 +1644,9 @@ export function WholesaleExportPanel({
                               {packOptions.map((opt) => (
                                 <option key={opt.label} value={opt.label}>
                                   {opt.label}
-                                  {opt.factor > 1 ? ` (x${opt.factor})` : ''}
+                                  {opt.factor > 1
+                                    ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                                    : ''}
                                 </option>
                               ))}
                             </select>
@@ -1657,10 +1660,16 @@ export function WholesaleExportPanel({
                                     exceedsStock ? 'text-rose-700' : 'text-slate-700'
                                   }`}
                                 >
-                                  {stockAvailable}
+                                  {formatVnNumber(stockAvailable, {
+                                    maximumFractionDigits: 2,
+                                  })}
                                 </span>
                                 <p className="text-[10px] text-slate-500">
-                                  Xuất: {baseQtyRequired} {product.baseUnit || product.unit}
+                                  Xuất:{' '}
+                                  {formatVnNumber(baseQtyRequired, {
+                                    maximumFractionDigits: 2,
+                                  })}{' '}
+                                  {product.baseUnit || product.unit}
                                 </p>
                                 {exceedsStock && (
                                   <span className="inline-block mt-0.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 rounded">
@@ -2466,7 +2475,7 @@ export function WholesaleExportPanel({
                                 >
                                   <span className="truncate">{it.name}</span>
                                   <span className="font-mono text-slate-500 shrink-0">
-                                    x{it.quantity} {it.unit}
+                                    x{formatVnNumber(it.quantity, { maximumFractionDigits: 2 })} {it.unit}
                                   </span>
                                 </li>
                               ))}
@@ -2656,7 +2665,7 @@ export function WholesaleExportPanel({
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-700 tabular-nums">
                           {tier.discountPercent > 0
-                            ? `-${tier.discountPercent}%`
+                            ? `-${formatVnNumber(tier.discountPercent, { maximumFractionDigits: 2 })}%`
                             : '0%'}
                         </td>
                         <td className="py-2.5 px-3 text-center">
@@ -2883,7 +2892,7 @@ export function WholesaleExportPanel({
                 >
                   {effectiveTiers.map((t) => (
                     <option key={t.id} value={t.id}>
-                      {t.name} (-{t.discountPercent}%)
+                      {t.name} (-{formatVnNumber(t.discountPercent, { maximumFractionDigits: 2 })}%)
                     </option>
                   ))}
                 </select>
@@ -2913,7 +2922,7 @@ export function WholesaleExportPanel({
                     <span>
                       {isSavingMatrix
                         ? 'Đang lưu...'
-                        : `Lưu ${dirtyEntriesForMatrixTier.length} giá thay đổi`}
+                        : `Lưu ${formatVnNumber(dirtyEntriesForMatrixTier.length, { maximumFractionDigits: 0 })} giá thay đổi`}
                     </span>
                   </button>
                 )}
@@ -2960,7 +2969,7 @@ export function WholesaleExportPanel({
                     />
                     <SortableTableHeader
                       columnKey="discountedPrice"
-                      label={`Giá theo % (-${selectedMatrixTier?.discountPercent ?? 0}%)`}
+                      label={`Giá theo % (-${formatVnNumber(selectedMatrixTier?.discountPercent ?? 0, { maximumFractionDigits: 2 })}%)`}
                       align="right"
                       sortRules={matrixSortRules}
                       onToggleSort={(key) =>

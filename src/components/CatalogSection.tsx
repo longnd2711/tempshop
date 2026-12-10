@@ -19,6 +19,7 @@ import {
   buildCategorySidebarTree,
   FEATURED_CATEGORY_FILTER,
   filterAndSortProducts,
+  formatVnNumber,
   normalizeCategoryKey,
 } from '../utils/shopLogic';
 import { ProductCard } from './ProductCard';
@@ -192,7 +193,7 @@ export function CatalogSection({
         >
           <span className="truncate">Tất cả sản phẩm</span>
           <span className="text-xs text-slate-400 tabular-nums shrink-0">
-            {baseProductsForCounts.length}
+            {formatVnNumber(baseProductsForCounts.length, { maximumFractionDigits: 0 })}
           </span>
         </button>
       </div>
@@ -244,7 +245,7 @@ export function CatalogSection({
               >
                 <span className="truncate">{group.name}</span>
                 <span className="text-xs text-slate-400 tabular-nums shrink-0">
-                  {group.count}
+                  {formatVnNumber(group.count, { maximumFractionDigits: 0 })}
                 </span>
               </button>
             </div>
@@ -269,7 +270,7 @@ export function CatalogSection({
                       >
                         <span className="truncate">{child.name}</span>
                         <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                          {child.count}
+                          {formatVnNumber(child.count, { maximumFractionDigits: 0 })}
                         </span>
                       </button>
                     </li>
@@ -296,15 +297,21 @@ export function CatalogSection({
             <p className="mt-1 text-sm text-slate-600">
               Hiển thị{' '}
               <span className="font-medium text-slate-900 tabular-nums">
-                {visibleProducts.length}
+                {formatVnNumber(visibleProducts.length, { maximumFractionDigits: 0 })}
               </span>{' '}
               {products.length !== visibleProducts.length && (
                 <>
-                  / <span className="tabular-nums">{products.length}</span>{' '}
+                  /{' '}
+                  <span className="tabular-nums">
+                    {formatVnNumber(products.length, { maximumFractionDigits: 0 })}
+                  </span>{' '}
                 </>
               )}
               mặt hàng phù hợp trong tổng số{' '}
-              <span className="tabular-nums">{allProductsCount}</span> sản phẩm.
+              <span className="tabular-nums">
+                {formatVnNumber(allProductsCount, { maximumFractionDigits: 0 })}
+              </span>{' '}
+              sản phẩm.
             </p>
           </div>
 
@@ -553,7 +560,7 @@ export function CatalogSection({
                       className="inline-flex items-center justify-center gap-2 min-h-[44px] px-6 py-2.5 text-sm font-semibold text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded-lg transition-colors cursor-pointer"
                     >
                       <span>
-                        Xem thêm {Math.min(PAGE_SIZE, remainingCount)} sản phẩm (còn {remainingCount})
+                        Xem thêm {formatVnNumber(Math.min(PAGE_SIZE, remainingCount), { maximumFractionDigits: 0 })} sản phẩm (còn {formatVnNumber(remainingCount, { maximumFractionDigits: 0 })})
                       </span>
                       <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
                     </button>
@@ -623,7 +630,7 @@ export function CatalogSection({
                 onClick={() => setIsMobileFilterOpen(false)}
                 className="flex-1 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
               >
-                Xem {products.length} sản phẩm
+                Xem {formatVnNumber(products.length, { maximumFractionDigits: 0 })} sản phẩm
               </button>
             </div>
           </div>

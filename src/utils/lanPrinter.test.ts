@@ -132,9 +132,9 @@ test('ESC/POS text stripping, wrapping, and left/right formatting respect paper 
   assert.ok(wrapped.length >= 2);
   assert.ok(wrapped.every((line) => line.length <= 24));
 
-  const row = formatLeftRightLine('  5,000 x 10', '50,000', 32);
+  const row = formatLeftRightLine('  5.000 x 10', '50.000', 32);
   assert.equal(row.length, 32);
-  assert.ok(row.endsWith('50,000'));
+  assert.ok(row.endsWith('50.000'));
 });
 
 test('buildEscPosReceiptBytes emits valid ESC/POS init, items, VietQR GS ( k, auto-cut, beep, and drawer kick', () => {
@@ -169,7 +169,7 @@ test('buildEscPosReceiptBytes emits valid ESC/POS init, items, VietQR GS ( k, au
   assert.ok(asciiDump.includes('VPP HUONG LONG'));
   assert.ok(asciiDump.includes('HOA DON BAN HANG'));
   assert.ok(asciiDump.includes('But bi Thien Long'));
-  assert.ok(asciiDump.includes('95,000d'));
+  assert.ok(asciiDump.includes('95.000d'));
   assert.ok(asciiDump.includes('D6B18AB - chi_Lan_CT2'));
 
   // RawBT deep link roundtrip

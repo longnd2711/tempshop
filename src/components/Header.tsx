@@ -15,7 +15,7 @@ import type {
   ShopSettings,
 } from '../types/shop';
 import { getAdminNavGroups, getQuickAdminNavItems } from '../utils/adminLogic';
-import { formatVnd } from '../utils/shopLogic';
+import { formatVnNumber, formatVnd } from '../utils/shopLogic';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 
 interface HeaderProps {
@@ -232,13 +232,13 @@ export function Header({
             <button
               type="button"
               onClick={onOpenCart}
-              aria-label={`Mở giỏ hàng, hiện có ${cartCount} sản phẩm`}
+              aria-label={`Mở giỏ hàng, hiện có ${formatVnNumber(cartCount, { maximumFractionDigits: 0 })} sản phẩm`}
               className="hidden md:inline-flex items-center gap-2.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 active:scale-[0.99] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 cursor-pointer"
             >
               <ShoppingBag className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="tabular-nums">
                 {cartCount > 0
-                  ? `Giỏ hàng (${cartCount}) · ${formatVnd(cartSubtotal)}`
+                  ? `Giỏ hàng (${formatVnNumber(cartCount, { maximumFractionDigits: 0 })}) · ${formatVnd(cartSubtotal)}`
                   : 'Giỏ hàng (0)'}
               </span>
             </button>
@@ -398,7 +398,7 @@ export function Header({
                   }}
                   className="w-full flex items-center justify-between min-h-[44px] py-2.5 text-sm font-semibold text-blue-700 hover:text-blue-800 rounded-md transition-colors cursor-pointer"
                 >
-                  <span>Giỏ hàng ({cartCount})</span>
+                  <span>Giỏ hàng ({formatVnNumber(cartCount, { maximumFractionDigits: 0 })})</span>
                   <span className="text-xs font-mono tabular-nums text-blue-600">
                     {formatVnd(cartSubtotal)}
                   </span>

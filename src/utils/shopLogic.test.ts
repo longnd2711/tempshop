@@ -18,6 +18,7 @@ import {
   extractTopCategories,
   FEATURED_CATEGORY_FILTER,
   filterAndSortProducts,
+  formatCleanStockCount,
   formatDateTime24hWithWeekday,
   formatDateWithWeekday,
   formatDisplayDateTime,
@@ -26,6 +27,7 @@ import {
   formatStockAndOrderedDisplay,
   formatStockDisplay,
   formatStockQuantity,
+  formatVnNumber,
   formatVnd,
   generateOrderCode,
   generateUniqueOrderCode,
@@ -106,6 +108,7 @@ import {
   canManageShopSettings,
   canManageUsers,
   canManageWholesale,
+  canPermanentlyDeleteDeletedOrdersForRole,
   canRestoreDeletedOrdersForRole,
   canRoleRunBulkOrderAction,
   canStaffModifyOrder,
@@ -120,6 +123,7 @@ import {
   computeRefundAdjustedPayment,
   consolidatePurchaseOrderItems,
   doesOrderBelongToCustomer,
+  evaluatePurchaseDraftConflicts,
   filterCashVouchersForRole,
   filterCustomersForBulk,
   filterOrdersForBulk,
@@ -146,6 +150,7 @@ import {
   getVisibleRevenueModesForRole,
   getYesterdayEveningPreset,
   isOrderCompleted as isAdminOrderCompleted,
+  loadStoredPurchaseDrafts,
   matchesProductStockFilter,
   normalizeExtraFees,
   normalizeOrderVoucherPaymentMethod,
@@ -156,9 +161,15 @@ import {
   parseNullableStockBound,
   parseNullableVatPercent,
   parseOrderTimestamp,
+  parsePurchaseIntegerInput,
   parseVariantsInput,
+  PURCHASE_DRAFTS_STORAGE_KEY,
+  removePurchaseOrderDraft,
   resolveAllowedAdminTab,
+  resolvePosTabUnpaidMergeInfo,
   resolveProductVatPercent,
+  resolvePurchaseItemIdentity,
+  resolvePurchaseRowOnProductSelect,
   REVENUE_PERIOD_LABELS,
   scrubOrderCostPricesForRole,
   scrubProductCostPricesForRole,
@@ -166,6 +177,7 @@ import {
   sumExtraFees,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
+  upsertPurchaseOrderDraft,
 } from './adminLogic';
 import {
   applyRealtimeOrderRowPatch,
@@ -272,6 +284,7 @@ import {
   DEFAULT_SHOP_SETTINGS,
   formatFacebookHref,
   formatOrderDayMonth,
+  formatPrintNumber,
   formatVndInWords,
   formatZaloHref,
   normalizeShopSettings,
@@ -2639,10 +2652,13 @@ test('buildNeedImportExportRows and parsePurchaseImportWorkbook export exact col
   assert.equal(csvResult.items.length, 2);
   assert.equal(csvResult.matchedCount, 1);
   assert.equal(csvResult.newProductCount, 1);
+  assert.equal(csvResult.conflictCount, 1);
   assert.equal(csvResult.items[0].productId, 'p1');
+  assert.equal(csvResult.items[0].productName, 'Bút bi gel');
   assert.equal(csvResult.items[0].lineTotal, 50000);
   assert.equal(csvResult.items[1].isNewProduct, true);
   assert.equal(csvResult.items[1].sku, 'NEW-999');
+  assert.equal(csvResult.items[1].barcode, '8939999');
 
   // Test actual .xlsx binary buffer parsing
   const ws = XLSX.utils.json_to_sheet(rows);
@@ -2656,7 +2672,9 @@ test('buildNeedImportExportRows and parsePurchaseImportWorkbook export exact col
   );
   assert.equal(xlsxResult.errorMessage, undefined);
   assert.equal(xlsxResult.items.length, 1);
+  assert.equal(xlsxResult.conflictCount, 0);
   assert.equal(xlsxResult.items[0].sku, 'BUT-01');
+  assert.equal(xlsxResult.items[0].barcode, '8930001');
   assert.equal(xlsxResult.items[0].quantity, 18);
   assert.equal(xlsxResult.items[0].unitCost, 2700);
 });
@@ -7111,9 +7129,863 @@ test('buildOrderCustomerMergeLookup identifies customers with more than 1 unpaid
   assert.equal(lookup.has('o-anon-2'), false);
 });
 
+test('consolidatePurchaseOrderItems computes weighted average unitCost, weighted average discountAmount, and total quantity', () => {
+  const catalog: Product[] = [
+    {
+      ...sampleProducts[0],
+      id: 'prod-avg',
+      sku: 'AVG-01',
+      name: 'Bút dạ quang',
+      unit: 'Cây',
+      baseUnit: 'Cây',
+      conversionRate: 1,
+      costPrice: 5000,
+      price: 10000,
+    },
+  ];
 
+  // Row 1: 2 Cây @ 10,000đ - 1,000đ/cây (10%) => gross 20,000, discount 2,000, net 18,000
+  // Row 2: 3 Cây @ 15,000đ - 2,000đ/cây => gross 45,000, discount 6,000, net 39,000
+  // Merged: qty = 5, avgUnitCost = 65,000/5 = 13,000, avgDiscountAmount = 8,000/5 = 1,600, netUnitCost = 11,400, lineTotal = 57,000
+  const result = consolidatePurchaseOrderItems(
+    [
+      {
+        productId: 'prod-avg',
+        sku: 'AVG-01',
+        productName: 'Bút dạ quang',
+        unitLabel: 'Cây',
+        conversionFactor: 1,
+        quantity: 2,
+        unitCost: 10000,
+        discountPercent: 10,
+        discountAmount: 0,
+        netUnitCost: 9000,
+        sellingPrice: 10000,
+        lineTotal: 18000,
+        isNewProduct: false,
+      },
+      {
+        productId: 'prod-avg',
+        sku: 'AVG-01',
+        productName: 'Bút dạ quang',
+        unitLabel: 'Cây',
+        conversionFactor: 1,
+        quantity: 3,
+        unitCost: 15000,
+        discountPercent: 13.33,
+        discountAmount: 2000,
+        netUnitCost: 13000,
+        sellingPrice: 10000,
+        lineTotal: 39000,
+        isNewProduct: false,
+      },
+    ],
+    catalog,
+  );
 
+  assert.equal(result.rawRowCount, 2);
+  assert.equal(result.mergedDuplicateGroupsCount, 1);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].quantity, 5);
+  assert.equal(result.items[0].unitCost, 13000);
+  assert.equal(result.items[0].discountAmount, 1600);
+  assert.equal(result.items[0].netUnitCost, 11400);
+  assert.equal(result.items[0].lineTotal, 57000);
+});
 
+test('canPermanentlyDeleteDeletedOrdersForRole allows admin only', () => {
+  assert.equal(canPermanentlyDeleteDeletedOrdersForRole('admin'), true);
+  assert.equal(canPermanentlyDeleteDeletedOrdersForRole('manager'), false);
+  assert.equal(canPermanentlyDeleteDeletedOrdersForRole('staff'), false);
+  assert.equal(canPermanentlyDeleteDeletedOrdersForRole(undefined), false);
+  assert.equal(canPermanentlyDeleteDeletedOrdersForRole(null), false);
+});
+
+test('resolvePosTabUnpaidMergeInfo handles active POS tab plus existing unpaid orders cleanly', () => {
+  const customerLan: CustomerRecord = {
+    id: 'cust-lan',
+    phone: '0912345678',
+    fullName: 'Chị Lan',
+    defaultAddress: 'CT2 Green Star',
+    notes: '',
+    totalOrders: 2,
+    totalSpent: 0,
+    lastOrderAt: '',
+  };
+
+  const existingOrders: OrderRecord[] = [
+    {
+      id: 'ord-lan-1',
+      orderCode: 'DH-1208-0900-LAN',
+      customerId: 'cust-lan',
+      createdAt: '09:00 08/12/2026',
+      createdAtIso: '2026-12-08T02:00:00.000Z',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      deliveryMethod: 'delivery',
+      address: 'CT2 Green Star',
+      note: '',
+      paymentMethod: 'transfer',
+      items: [],
+      subtotal: 50000,
+      discountAmount: 0,
+      shippingFee: 0,
+      paidAmount: 10000,
+      total: 50000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+    {
+      id: 'ord-lan-2',
+      orderCode: 'DH-1208-0930-LAN',
+      customerId: 'cust-lan',
+      createdAt: '09:30 08/12/2026',
+      createdAtIso: '2026-12-08T02:30:00.000Z',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      deliveryMethod: 'delivery',
+      address: 'CT2 Green Star',
+      note: '',
+      paymentMethod: 'transfer',
+      items: [],
+      subtotal: 30000,
+      discountAmount: 0,
+      shippingFee: 0,
+      paidAmount: 0,
+      total: 30000,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: false,
+      isPaid: false,
+    },
+  ];
+
+  // 1) New draft tab with items + only 1 existing unpaid order => merge active + existing
+  const newDraftWithOneExisting = resolvePosTabUnpaidMergeInfo({
+    activeTab: {
+      ...createNewPosTab(1),
+      customerId: 'cust-lan',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      items: [
+        {
+          productId: 'p1',
+          sku: 'SKU-1',
+          name: 'Vở ô ly',
+          categoryLabel: 'Vở',
+          unit: 'Quyển',
+          variant: 'Tiêu chuẩn',
+          unitPrice: 12000,
+          quantity: 2,
+          image: '',
+        },
+      ],
+    },
+    selectedCustomer: customerLan,
+    orders: [existingOrders[0]],
+    customers: [customerLan],
+    activeTabTotal: 24000,
+  });
+  assert.ok(newDraftWithOneExisting);
+  assert.equal(newDraftWithOneExisting.includeActiveTab, true);
+  assert.equal(newDraftWithOneExisting.totalOrderCount, 2);
+  assert.equal(newDraftWithOneExisting.existingUnpaidOrders.length, 1);
+  assert.equal(newDraftWithOneExisting.totalCombinedAmount, 74000);
+  assert.equal(newDraftWithOneExisting.totalRemainingDebt, 64000);
+
+  // 2) Active tab is editing ord-lan-1 while ord-lan-2 also exists => no duplicate self
+  const editingExisting = resolvePosTabUnpaidMergeInfo({
+    activeTab: {
+      ...createNewPosTab(1),
+      sourceOrderId: 'ord-lan-1',
+      sourceOrderCode: 'DH-1208-0900-LAN',
+      orderCode: 'DH-1208-0900-LAN',
+      customerId: 'cust-lan',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      items: [
+        {
+          productId: 'p1',
+          sku: 'SKU-1',
+          name: 'Vở ô ly',
+          categoryLabel: 'Vở',
+          unit: 'Quyển',
+          variant: 'Tiêu chuẩn',
+          unitPrice: 55000,
+          quantity: 1,
+          image: '',
+        },
+      ],
+    },
+    selectedCustomer: customerLan,
+    activeSourceOrder: existingOrders[0],
+    orders: existingOrders,
+    customers: [customerLan],
+    activeTabTotal: 55000,
+  });
+  assert.ok(editingExisting);
+  assert.equal(editingExisting.includeActiveTab, true);
+  assert.deepEqual(
+    editingExisting.existingUnpaidOrders.map((o) => o.orderCode),
+    ['DH-1208-0930-LAN'],
+  );
+  assert.equal(editingExisting.totalOrderCount, 2);
+  assert.equal(editingExisting.totalCombinedAmount, 85000);
+  // Active tab has 10,000 paid from activeSourceOrder => 45k + 30k = 75k
+  assert.equal(editingExisting.totalRemainingDebt, 75000);
+
+  // 3) Blank tab + 2 existing unpaid orders => merge existing only (includeActiveTab: false)
+  const blankTabTwoExisting = resolvePosTabUnpaidMergeInfo({
+    activeTab: {
+      ...createNewPosTab(1),
+      customerId: 'cust-lan',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      items: [],
+    },
+    selectedCustomer: customerLan,
+    orders: existingOrders,
+    customers: [customerLan],
+    activeTabTotal: 0,
+  });
+  assert.ok(blankTabTwoExisting);
+  assert.equal(blankTabTwoExisting.includeActiveTab, false);
+  assert.equal(blankTabTwoExisting.totalOrderCount, 2);
+  assert.equal(blankTabTwoExisting.totalCombinedAmount, 80000);
+  assert.equal(blankTabTwoExisting.totalRemainingDebt, 70000);
+
+  // 4) Blank tab + only 1 existing unpaid order => null (cannot merge 1 order)
+  const onlyOneUnpaid = resolvePosTabUnpaidMergeInfo({
+    activeTab: {
+      ...createNewPosTab(1),
+      customerId: 'cust-lan',
+      customerName: 'Chị Lan',
+      phone: '0912345678',
+      items: [],
+    },
+    selectedCustomer: customerLan,
+    orders: [existingOrders[0]],
+    customers: [customerLan],
+    activeTabTotal: 0,
+  });
+  assert.equal(onlyOneUnpaid, null);
+
+  // 5) Anonymous walk-in draft => null
+  const anonymousTab = resolvePosTabUnpaidMergeInfo({
+    activeTab: {
+      ...createNewPosTab(1),
+      customerName: 'Khách lẻ',
+      phone: '',
+      items: [
+        {
+          productId: 'p1',
+          sku: 'SKU-1',
+          name: 'Vở ô ly',
+          categoryLabel: 'Vở',
+          unit: 'Quyển',
+          variant: 'Tiêu chuẩn',
+          unitPrice: 12000,
+          quantity: 1,
+          image: '',
+        },
+      ],
+    },
+    orders: existingOrders,
+    customers: [customerLan],
+    activeTabTotal: 12000,
+  });
+  assert.equal(anonymousTab, null);
+});
+
+test('Vietnamese number formatting helpers use dots for thousands/millions/billions and commas for decimals', () => {
+  assert.equal(formatVnNumber(0), '0');
+  assert.equal(formatVnNumber(-0), '0');
+  assert.equal(formatVnNumber(1234567), '1.234.567');
+  assert.equal(formatVnNumber(1234567890), '1.234.567.890');
+  assert.equal(formatVnNumber(1234.56), '1.234,56');
+  assert.equal(formatVnNumber(-9876543.21), '-9.876.543,21');
+  assert.equal(
+    formatVnNumber(12.5, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    '12,50',
+  );
+  assert.equal(formatVnNumber('invalid'), '0');
+
+  assert.equal(formatVnd(1250000), '1.250.000₫');
+  assert.equal(formatPrintNumber(95000), '95.000');
+  assert.equal(formatPrintNumber(1234567), '1.234.567');
+
+  assert.equal(formatStockQuantity(5), '005');
+  assert.equal(formatStockQuantity(1.5), '001,5');
+  assert.equal(formatStockQuantity(1250.5), '1.250,5');
+  assert.equal(formatStockQuantity(-1250.25), '-1.250,25');
+
+  assert.equal(formatCleanStockCount(1250), '1.250');
+  assert.equal(formatCleanStockCount(1250.75), '1.250,75');
+});
+
+test('purchase item identity classifies new products strictly by SKU/barcode and flags catalog conflicts', () => {
+  const catalogWithBarcodes: Product[] = [
+    {
+      ...sampleProducts[0],
+      barcode: '8931111111111',
+    },
+    {
+      ...sampleProducts[1],
+      barcode: '8932222222222',
+    },
+  ];
+
+  // 1) New SKU & new barcode with SAME name as existing product => strictly NEW product (no name-only match)
+  const newDespiteSameName = resolvePurchaseItemIdentity(
+    {
+      sku: 'NEW-001',
+      barcode: '8939999999999',
+      productName: 'Vở ô ly 96 trang giấy dày',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(newDespiteSameName.isNewProduct, true);
+  assert.equal(newDespiteSameName.matchedProduct, null);
+  assert.equal(newDespiteSameName.hasCatalogConflict, false);
+  assert.equal(newDespiteSameName.conflictReason, null);
+
+  // 2) Exact SKU match + whitespace/case equivalent name => existing product, no conflict
+  const exactMatch = resolvePurchaseItemIdentity(
+    {
+      sku: 'vpp-001',
+      barcode: '8931111111111',
+      productName: '  vở ô ly   96 trang giấy dày ',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(exactMatch.isNewProduct, false);
+  assert.equal(exactMatch.matchedProduct?.id, 'p1');
+  assert.equal(exactMatch.hasCatalogConflict, false);
+
+  // 3) Matching SKU + differing name => name_mismatch conflict until confirmed
+  const skuNameConflict = resolvePurchaseItemIdentity(
+    {
+      sku: 'VPP-001',
+      barcode: '',
+      productName: 'Vở ô ly loại mới',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(skuNameConflict.isNewProduct, false);
+  assert.equal(skuNameConflict.matchedProduct?.id, 'p1');
+  assert.equal(skuNameConflict.hasCatalogConflict, true);
+  assert.equal(skuNameConflict.conflictReason, 'name_mismatch');
+  assert.equal(skuNameConflict.canConfirmExistingProduct, true);
+
+  const confirmedNameOverride = resolvePurchaseItemIdentity(
+    {
+      sku: 'VPP-001',
+      barcode: '',
+      productName: 'Vở ô ly loại mới',
+      identityConfirmed: true,
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(confirmedNameOverride.hasCatalogConflict, false);
+  assert.equal(confirmedNameOverride.matchedProduct?.id, 'p1');
+
+  // 4) Matching barcode + differing name => name_mismatch
+  const barcodeNameConflict = resolvePurchaseItemIdentity(
+    {
+      sku: '',
+      barcode: '8932222222222',
+      productName: 'Bút bi nước Thiên Long mới',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(barcodeNameConflict.isNewProduct, false);
+  assert.equal(barcodeNameConflict.matchedProduct?.id, 'p2');
+  assert.equal(barcodeNameConflict.hasCatalogConflict, true);
+  assert.equal(barcodeNameConflict.conflictReason, 'name_mismatch');
+
+  // 5) Matching SKU + differing barcode => barcode_mismatch_for_existing_sku
+  const wrongBarcodeForSku = resolvePurchaseItemIdentity(
+    {
+      sku: 'VPP-001',
+      barcode: '8930000000000',
+      productName: 'Vở ô ly 96 trang giấy dày',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(wrongBarcodeForSku.hasCatalogConflict, true);
+  assert.equal(
+    wrongBarcodeForSku.conflictReason,
+    'barcode_mismatch_for_existing_sku',
+  );
+  assert.equal(wrongBarcodeForSku.canConfirmExistingProduct, true);
+
+  // 6) Matching barcode + differing SKU => sku_mismatch_for_existing_barcode
+  const wrongSkuForBarcode = resolvePurchaseItemIdentity(
+    {
+      sku: 'CUSTOM-SKU-999',
+      barcode: '8931111111111',
+      productName: 'Vở ô ly 96 trang giấy dày',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(wrongSkuForBarcode.hasCatalogConflict, true);
+  assert.equal(
+    wrongSkuForBarcode.conflictReason,
+    'sku_mismatch_for_existing_barcode',
+  );
+
+  // 7) SKU matches product A while barcode matches product B => split conflict (cannot confirm as single product)
+  const splitConflict = resolvePurchaseItemIdentity(
+    {
+      sku: 'VPP-001',
+      barcode: '8932222222222',
+      productName: 'Vở ô ly 96 trang giấy dày',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(splitConflict.hasCatalogConflict, true);
+  assert.equal(splitConflict.conflictReason, 'sku_barcode_split_conflict');
+  assert.equal(splitConflict.matchedProduct?.id, 'p1');
+  assert.equal(splitConflict.secondaryMatchedProduct?.id, 'p2');
+  assert.equal(splitConflict.canConfirmExistingProduct, false);
+
+  // 8) New barcode entered without SKU => missing_sku_for_new_product
+  const newBarcodeMissingSku = resolvePurchaseItemIdentity(
+    {
+      sku: '',
+      barcode: '8937777777777',
+      productName: 'Sáp màu 12 cây',
+    },
+    catalogWithBarcodes,
+  );
+  assert.equal(newBarcodeMissingSku.isNewProduct, true);
+  assert.equal(newBarcodeMissingSku.hasCatalogConflict, true);
+  assert.equal(
+    newBarcodeMissingSku.conflictReason,
+    'missing_sku_for_new_product',
+  );
+});
+
+test('evaluatePurchaseDraftConflicts detects intra-PO duplicate SKU/barcode conflicts with differing names or codes', () => {
+  const baseRow = {
+    unitLabel: 'Cái',
+    conversionFactor: 1,
+    quantity: 5,
+    unitCost: 10000,
+    discountPercent: 0,
+    discountAmount: 0,
+    netUnitCost: 10000,
+    sellingPrice: 15000,
+    lineTotal: 50000,
+    isNewProduct: true,
+  };
+
+  // Same new SKU on 2 rows with DIFFERENT product names => flagged!
+  const dupSkuDiffName = evaluatePurchaseDraftConflicts(
+    [
+      {
+        ...baseRow,
+        productId: '',
+        sku: 'NEW-100',
+        barcode: '893100',
+        productName: 'Bút dạ quang vàng',
+      },
+      {
+        ...baseRow,
+        productId: '',
+        sku: 'NEW-100',
+        barcode: '893100',
+        productName: 'Bút dạ quang xanh',
+      },
+    ],
+    sampleProducts,
+  );
+  assert.equal(dupSkuDiffName.length, 1);
+  assert.equal(dupSkuDiffName[0].rowIndex, 1);
+  assert.equal(
+    dupSkuDiffName[0].reason,
+    'po_duplicate_code_different_name',
+  );
+  assert.equal(dupSkuDiffName[0].peerRowIndex, 0);
+
+  // Same new SKU on 2 rows with SAME name but different barcode => mismatched pair!
+  const dupSkuDiffBarcode = evaluatePurchaseDraftConflicts(
+    [
+      {
+        ...baseRow,
+        productId: '',
+        sku: 'NEW-100',
+        barcode: '893100',
+        productName: 'Bút dạ quang vàng',
+      },
+      {
+        ...baseRow,
+        productId: '',
+        sku: 'NEW-100',
+        barcode: '893200',
+        productName: 'Bút dạ quang vàng',
+      },
+    ],
+    sampleProducts,
+  );
+  assert.equal(dupSkuDiffBarcode.length, 1);
+  assert.equal(
+    dupSkuDiffBarcode[0].reason,
+    'po_duplicate_code_mismatch',
+  );
+
+  // Same new SKU, same barcode, same name => valid duplicate rows (eligible for merge on completion)
+  const validSameRows = evaluatePurchaseDraftConflicts(
+    [
+      {
+        ...baseRow,
+        productId: '',
+        sku: 'NEW-100',
+        barcode: '893100',
+        productName: 'Bút dạ quang vàng',
+      },
+      {
+        ...baseRow,
+        productId: '',
+        sku: 'NEW-100',
+        barcode: '893100',
+        productName: 'Bút dạ quang vàng',
+      },
+    ],
+    sampleProducts,
+  );
+  assert.equal(validSameRows.length, 0);
+});
+
+test('parsePurchaseImportWorkbook skips name-only matching and preserves barcode + conflicts', () => {
+  const csvContent =
+    '\uFEFFSố thứ tự,Mã hàng,Mã vạch,Tên hàng,Số lượng cần nhập,Giá nhập lần trước,Thành tiền\n' +
+    '1,NEW-SAME-NAME,8938888888,Vở ô ly 96 trang giấy dày,10,9000,90000\n' +
+    '2,VPP-002,,Bút gel tím 0.5mm,5,4500,22500\n';
+
+  const result = parsePurchaseImportWorkbook(
+    csvContent,
+    'kiem-tra-ma.csv',
+    sampleProducts,
+  );
+
+  assert.equal(result.errorMessage, undefined);
+  assert.equal(result.items.length, 2);
+  // Row 1 has new SKU + new barcode even though name matches sampleProducts[0] -> strictly NEW product
+  assert.equal(result.items[0].isNewProduct, true);
+  assert.equal(result.items[0].productId, '');
+  assert.equal(result.items[0].sku, 'NEW-SAME-NAME');
+  assert.equal(result.items[0].barcode, '8938888888');
+  assert.equal(result.items[0].newProductBarcode, '8938888888');
+  // Row 2 matched VPP-002 by SKU, preserves imported differing name & flags 1 conflict
+  assert.equal(result.items[1].isNewProduct, false);
+  assert.equal(result.items[1].productId, 'p2');
+  assert.equal(result.items[1].productName, 'Bút gel tím 0.5mm');
+  assert.equal(result.matchedCount, 1);
+  assert.equal(result.newProductCount, 1);
+  assert.equal(result.conflictCount, 1);
+});
+
+test('consolidatePurchaseOrderItems preserves barcode and respects confirmed custom name', () => {
+  const merged = consolidatePurchaseOrderItems(
+    [
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        barcode: '8931111111111',
+        productName: 'Vở ô ly (tên hóa đơn)',
+        identityConfirmed: true,
+        unitLabel: 'Quyển',
+        conversionFactor: 1,
+        quantity: 4,
+        unitCost: 8000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 8000,
+        sellingPrice: 12000,
+        lineTotal: 32000,
+        isNewProduct: false,
+      },
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        barcode: '8931111111111',
+        productName: 'Vở ô ly 96 trang giấy dày',
+        identityConfirmed: true,
+        unitLabel: 'Quyển',
+        conversionFactor: 1,
+        quantity: 6,
+        unitCost: 9000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 9000,
+        sellingPrice: 12000,
+        lineTotal: 54000,
+        isNewProduct: false,
+      },
+    ],
+    sampleProducts,
+  );
+
+  assert.equal(merged.items.length, 1);
+  assert.equal(merged.mergedDuplicateGroupsCount, 1);
+  assert.equal(merged.items[0].barcode, '8931111111111');
+  assert.equal(merged.items[0].productName, 'Vở ô ly (tên hóa đơn)');
+  assert.equal(merged.items[0].quantity, 10);
+});
+
+test('parsePurchaseImportWorkbook handles SKU-only, barcode-only, SKU header variants, and numeric barcodes cleanly', () => {
+  const catalogWithBarcodes: Product[] = [
+    {
+      ...sampleProducts[0],
+      barcode: '8935001800001',
+    },
+    {
+      ...sampleProducts[1],
+      barcode: '8935001800002',
+    },
+  ];
+
+  // 1) File with "Mã hàng (SKU)" header & title banner row, missing barcode -> auto-fills barcode from catalog
+  const sheetMatrix = [
+    ['PHIẾU NHẬP HÀNG', '', '', ''],
+    ['Ngày: 10/12/2026', '', '', ''],
+    ['Mã hàng (SKU)', 'Tên hàng hóa', 'SL', 'Đơn giá nhập'],
+    ['vpp-001', 'Vở ô ly 96 trang giấy dày', 10, 7500],
+    ['NEW-SKU-01', 'Sản phẩm mới hoàn toàn', 4, 15000],
+  ];
+  const ws1 = XLSX.utils.aoa_to_sheet(sheetMatrix);
+  const wb1 = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb1, ws1, 'Nhap');
+  const buf1 = XLSX.write(wb1, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+  const skuOnlyRes = parsePurchaseImportWorkbook(
+    buf1,
+    'nhap-chi-co-ma-hang.xlsx',
+    catalogWithBarcodes,
+  );
+  assert.equal(skuOnlyRes.errorMessage, undefined);
+  assert.equal(skuOnlyRes.items.length, 2);
+  assert.equal(skuOnlyRes.conflictCount, 0);
+  // Row 0 matched by SKU -> canonical SKU + auto-filled barcode from catalog
+  assert.equal(skuOnlyRes.items[0].productId, 'p1');
+  assert.equal(skuOnlyRes.items[0].sku, 'VPP-001');
+  assert.equal(skuOnlyRes.items[0].barcode, '8935001800001');
+  // Row 1 is new -> keeps exact SKU from Mã hàng (SKU) column (NOT IMP-...)
+  assert.equal(skuOnlyRes.items[1].isNewProduct, true);
+  assert.equal(skuOnlyRes.items[1].sku, 'NEW-SKU-01');
+  assert.equal(skuOnlyRes.items[1].barcode, undefined);
+
+  // 2) File with ONLY "Mã vạch (Barcode)" (numeric & string) -> auto-fills SKU for matched items, leaves SKU blank + flags conflict for new item
+  const barcodeSheetMatrix = [
+    ['Mã vạch (Barcode)', 'Tên hàng', 'Số lượng', 'Đơn giá'],
+    [8935001800002, 'Bút gel mực xanh 0.5mm', 20, 4200],
+    ['8939999888777', 'Kéo văn phòng mới', 6, 12000],
+  ];
+  const ws2 = XLSX.utils.aoa_to_sheet(barcodeSheetMatrix);
+  const wb2 = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb2, ws2, 'BarcodeOnly');
+  const buf2 = XLSX.write(wb2, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+  const barcodeOnlyRes = parsePurchaseImportWorkbook(
+    buf2,
+    'nhap-chi-co-ma-vach.xlsx',
+    catalogWithBarcodes,
+  );
+  assert.equal(barcodeOnlyRes.errorMessage, undefined);
+  assert.equal(barcodeOnlyRes.items.length, 2);
+  // Matched by numeric barcode -> auto-fills SKU VPP-002
+  assert.equal(barcodeOnlyRes.items[0].productId, 'p2');
+  assert.equal(barcodeOnlyRes.items[0].sku, 'VPP-002');
+  assert.equal(barcodeOnlyRes.items[0].barcode, '8935001800002');
+  // Unknown barcode -> SKU stays empty (NOT barcode or IMP-...) and flags missing_sku_for_new_product
+  assert.equal(barcodeOnlyRes.items[1].isNewProduct, true);
+  assert.equal(barcodeOnlyRes.items[1].sku, '');
+  assert.equal(barcodeOnlyRes.items[1].barcode, '8939999888777');
+  assert.equal(barcodeOnlyRes.conflictCount, 1);
+
+  // 3) Bulk purchase orders import auto-fills SKU <-> barcode as well
+  const bulkMatrix = [
+    ['Mã phiếu nhập', 'Mã hàng (SKU)', 'Mã vạch', 'Tên hàng', 'Số lượng', 'Đơn giá nhập'],
+    ['NH-TEST-1', 'VPP-001', '', '', 5, 7000],
+    ['NH-TEST-1', '', '8935001800002', '', 8, 4000],
+  ];
+  const ws3 = XLSX.utils.aoa_to_sheet(bulkMatrix);
+  const wb3 = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb3, ws3, 'BulkPO');
+  const buf3 = XLSX.write(wb3, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const bulkRes = parsePurchaseOrdersImportWorkbook(
+    buf3,
+    'bulk-po.xlsx',
+    catalogWithBarcodes,
+    [],
+    [],
+  );
+  assert.equal(bulkRes.errorMessage, undefined);
+  assert.equal(bulkRes.rows.length, 1);
+  assert.equal(bulkRes.rows[0].items.length, 2);
+  assert.equal(bulkRes.rows[0].items[0].sku, 'VPP-001');
+  assert.equal(bulkRes.rows[0].items[0].barcode, '8935001800001');
+  assert.equal(bulkRes.rows[0].items[1].sku, 'VPP-002');
+  assert.equal(bulkRes.rows[0].items[1].barcode, '8935001800002');
+});
+
+test('parsePurchaseIntegerInput & syncDiscountFromAmount enforce integer-only currency/qty values', () => {
+  assert.equal(parsePurchaseIntegerInput('12500'), 12500);
+  assert.equal(parsePurchaseIntegerInput('12.500 đ'), 12500);
+  assert.equal(parsePurchaseIntegerInput('abc'), 0);
+  assert.equal(parsePurchaseIntegerInput(19.6), 20);
+  assert.equal(parsePurchaseIntegerInput(-50), 0);
+
+  const synced = syncDiscountFromAmount(50000, 1250.7);
+  assert.equal(synced.discountAmount, 1251);
+  assert.equal(synced.netUnitCost, 48749);
+});
+
+test('resolvePurchaseRowOnProductSelect preserves quantity and manually entered unitCost', () => {
+  const costMap = new Map<string, number>([
+    ['p1', 7000],
+    ['p2', 4500],
+  ]);
+
+  // Case 1: User already typed quantity = 7 and manual unitCost = 9200 -> switch to p2 keeps 7 and 9200
+  const rowWithManualCost = resolvePurchaseRowOnProductSelect({
+    currentRow: {
+      productId: 'p1',
+      sku: 'VPP-001',
+      productName: 'Vở ô ly',
+      unitLabel: 'Quyển',
+      conversionFactor: 1,
+      quantity: 7,
+      unitCost: 9200,
+      manualUnitCost: true,
+      discountPercent: 10,
+      discountAmount: 920,
+      netUnitCost: 8280,
+      sellingPrice: 12000,
+      lineTotal: 57960,
+    },
+    product: sampleProducts[1],
+    latestCostMap: costMap,
+  });
+
+  assert.equal(rowWithManualCost.productId, 'p2');
+  assert.equal(rowWithManualCost.sku, 'VPP-002');
+  assert.equal(rowWithManualCost.quantity, 7);
+  assert.equal(rowWithManualCost.unitCost, 9200);
+  assert.equal(rowWithManualCost.manualUnitCost, true);
+  assert.equal(rowWithManualCost.sellingPrice, sampleProducts[1].price);
+
+  // Case 2: User did NOT manually enter unitCost -> switch to p2 preserves quantity = 12 and fills p2 import cost
+  const rowAutoCost = resolvePurchaseRowOnProductSelect({
+    currentRow: {
+      productId: 'p1',
+      sku: 'VPP-001',
+      productName: 'Vở ô ly',
+      unitLabel: 'Quyển',
+      conversionFactor: 1,
+      quantity: 12,
+      unitCost: 7000,
+      manualUnitCost: false,
+      discountPercent: 0,
+      discountAmount: 0,
+      netUnitCost: 7000,
+      sellingPrice: 12000,
+      lineTotal: 84000,
+    },
+    product: sampleProducts[1],
+    latestCostMap: costMap,
+  });
+
+  assert.equal(rowAutoCost.productId, 'p2');
+  assert.equal(rowAutoCost.quantity, 12);
+  assert.equal(rowAutoCost.unitCost, 4500);
+  assert.equal(rowAutoCost.manualUnitCost, false);
+});
+
+test('PurchaseOrderDraft localStorage save, update, load, and delete lifecycle', () => {
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+  };
+
+  assert.deepEqual(loadStoredPurchaseDrafts(mockStorage), []);
+
+  const first = upsertPurchaseOrderDraft(
+    {
+      poCode: 'NH-TAM-01',
+      supplierMode: 'existing',
+      selectedSupplierId: 'sup-1',
+      newSupplier: {
+        name: '',
+        shortName: '',
+        taxCode: '',
+        phone: '',
+        address: '',
+        area: '',
+        paymentTerms: '',
+        bankAccount: '',
+        bankName: '',
+        email: '',
+        supplyCategory: '',
+        notes: '',
+      },
+      note: 'Đang kiểm đếm thùng 1',
+      updateCostPrice: true,
+      items: [
+        {
+          productId: 'p1',
+          sku: 'VPP-001',
+          productName: 'Vở ô ly 96 trang',
+          unitLabel: 'Lốc',
+          conversionFactor: 10,
+          quantity: 3,
+          unitCost: 75000,
+          manualUnitCost: true,
+          discountPercent: 0,
+          discountAmount: 0,
+          netUnitCost: 75000,
+          sellingPrice: 12000,
+          lineTotal: 225000,
+        },
+      ],
+      extraFees: [{ label: 'Giao hàng', amount: 15000 }],
+      paidAmountInput: '100000',
+      isPaidManual: true,
+      autoCreatePaymentVoucher: true,
+      purchasePaymentMethod: 'cash',
+      customUomRows: [0],
+      savedAtIso: '2026-12-10T08:00:00.000Z',
+    },
+    mockStorage,
+  );
+
+  assert.equal(first.drafts.length, 1);
+  assert.ok(store.has(PURCHASE_DRAFTS_STORAGE_KEY));
+
+  // Update same draft id
+  const updated = upsertPurchaseOrderDraft(
+    {
+      ...first.savedDraft,
+      note: 'Đã kiểm đếm xong thùng 2',
+      savedAtIso: '2026-12-10T09:00:00.000Z',
+    },
+    mockStorage,
+  );
+  assert.equal(updated.drafts.length, 1);
+  assert.equal(updated.drafts[0].note, 'Đã kiểm đếm xong thùng 2');
+  assert.deepEqual(updated.drafts[0].customUomRows, [0]);
+  assert.equal(updated.drafts[0].items[0].manualUnitCost, true);
+
+  const afterRemove = removePurchaseOrderDraft(first.savedDraft.id, mockStorage);
+  assert.equal(afterRemove.length, 0);
+  assert.deepEqual(loadStoredPurchaseDrafts(mockStorage), []);
+});
 
 
 

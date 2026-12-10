@@ -1201,6 +1201,7 @@ export const PURCHASE_EXCEL_HEADERS = [
   'Nhà cung cấp',
   'Ngày nhập',
   'Mã hàng (SKU)',
+  'Mã vạch',
   'Tên hàng',
   'ĐVT nhập',
   'Hệ số quy đổi',
@@ -1221,6 +1222,7 @@ export function buildPurchaseOrdersSampleRows(): Record<string, unknown>[] {
       'Nhà cung cấp': 'VPP Hồng Hà',
       'Ngày nhập': '01/12/2026 09:00',
       'Mã hàng (SKU)': 'BUT-TL-027',
+      'Mã vạch': '8935001800271',
       'Tên hàng': 'Bút bi Thiên Long TL-027 ngòi 0.5mm',
       'ĐVT nhập': 'Hộp 20 cây',
       'Hệ số quy đổi': 20,
@@ -1238,6 +1240,7 @@ export function buildPurchaseOrdersSampleRows(): Record<string, unknown>[] {
       'Nhà cung cấp': 'Tổng kho Văn phòng phẩm Ba Đình',
       'Ngày nhập': '01/12/2026 14:30',
       'Mã hàng (SKU)': 'VO-HH-48T',
+      'Mã vạch': '8934814012048',
       'Tên hàng': 'Vở ô ly Hồng Hà 48 trang giấy dày',
       'ĐVT nhập': 'Quyển',
       'Hệ số quy đổi': 1,
@@ -1266,6 +1269,7 @@ export function buildPurchaseOrdersExportRows(
         'Nhà cung cấp': po.supplierName || '',
         'Ngày nhập': po.importedAt || '',
         'Mã hàng (SKU)': item.sku || '',
+        'Mã vạch': item.barcode ?? item.newProductBarcode ?? '',
         'Tên hàng': item.productName,
         'ĐVT nhập': item.unitLabel || 'Cái',
         'Hệ số quy đổi': item.conversionFactor || 1,
@@ -1290,7 +1294,7 @@ export function exportPurchaseOrdersToExcel(
   writeWorkbookFile(
     buildPurchaseOrdersExportRows(purchaseOrders),
     PURCHASE_EXCEL_HEADERS,
-    [18, 26, 18, 16, 32, 14, 12, 10, 14, 12, 14, 14, 22, 16, 26],
+    [18, 26, 18, 16, 18, 32, 14, 12, 10, 14, 12, 14, 14, 22, 16, 26],
     'PhieuNhapHang',
     fileName || `phieu-nhap-hang-${getDateTag()}.xlsx`,
   );
@@ -1300,7 +1304,7 @@ export function downloadPurchaseOrdersTemplateExcel(): void {
   writeWorkbookFile(
     buildPurchaseOrdersSampleRows(),
     PURCHASE_EXCEL_HEADERS,
-    [18, 26, 18, 16, 32, 14, 12, 10, 14, 12, 14, 14, 22, 16, 26],
+    [18, 26, 18, 16, 18, 32, 14, 12, 10, 14, 12, 14, 14, 22, 16, 26],
     'MauNhapHang',
     'mau-nhap-phieu-nhap-hang.xlsx',
   );
@@ -1311,6 +1315,7 @@ type PurchaseDocColKey =
   | 'supplierName'
   | 'importedAt'
   | 'sku'
+  | 'barcode'
   | 'productName'
   | 'unitLabel'
   | 'conversionFactor'
@@ -1327,8 +1332,9 @@ function matchPurchaseDocHeader(norm: string): PurchaseDocColKey | null {
   if (['ma phieu nhap', 'ma phieu', 'ma nhap', 'po code'].includes(norm)) return 'poCode';
   if (['nha cung cap', 'ncc', 'supplier'].includes(norm)) return 'supplierName';
   if (['ngay nhap', 'thoi gian', 'imported at'].includes(norm)) return 'importedAt';
-  if (['ma hang sku', 'ma hang', 'sku'].includes(norm)) return 'sku';
-  if (['ten hang', 'san pham', 'ten san pham', 'product name'].includes(norm)) return 'productName';
+  if (['ma hang sku', 'ma hang', 'ma hang hoa', 'ma sp', 'ma san pham', 'ma sku', 'sku', 'product code'].includes(norm)) return 'sku';
+  if (['ma vach', 'ma vach barcode', 'so ma vach', 'barcode', 'ean', 'upc'].includes(norm)) return 'barcode';
+  if (['ten hang', 'ten hang hoa', 'san pham', 'ten san pham', 'product name'].includes(norm)) return 'productName';
   if (['dvt nhap', 'dvt', 'don vi', 'unit'].includes(norm)) return 'unitLabel';
   if (['he so quy doi', 'quy doi', 'conversion factor'].includes(norm)) return 'conversionFactor';
   if (['so luong', 'sl', 'quantity', 'qty'].includes(norm)) return 'quantity';
@@ -1356,6 +1362,7 @@ export function parsePurchaseOrdersImportWorkbook(
 
   const located = locateHeaderRow<PurchaseDocColKey>(matrix, matchPurchaseDocHeader, [
     'sku',
+    'barcode',
     'productName',
     'poCode',
   ]);
@@ -1372,10 +1379,10 @@ export function parsePurchaseOrdersImportWorkbook(
 
   const { headerRowIdx, colMap } = located;
   const prodBySku = new Map<string, Product>();
-  const prodByName = new Map<string, Product>();
+  const prodByBarcode = new Map<string, Product>();
   for (const p of products) {
-    if (p.sku) prodBySku.set(p.sku.trim().toUpperCase(), p);
-    if (p.name) prodByName.set(normalizeVietnameseText(p.name), p);
+    if (p.sku?.trim()) prodBySku.set(p.sku.trim().toUpperCase(), p);
+    if (p.barcode?.trim()) prodByBarcode.set(p.barcode.trim().toLowerCase(), p);
   }
   const supplierByName = new Map<string, SupplierRecord>();
   for (const s of suppliers) {
@@ -1393,12 +1400,13 @@ export function parsePurchaseOrdersImportWorkbook(
     const rawPoCode = cellStr(row, colMap, 'poCode');
     const supplierName = cellStr(row, colMap, 'supplierName');
     const sku = cellStr(row, colMap, 'sku').toUpperCase();
+    const barcode = cellStr(row, colMap, 'barcode');
     const productName = cellStr(row, colMap, 'productName');
-    if (!rawPoCode && !supplierName && !sku && !productName) continue;
+    if (!rawPoCode && !supplierName && !sku && !barcode && !productName) continue;
 
-    if (!sku && !productName) {
+    if (!sku && !barcode && !productName) {
       skippedCount += 1;
-      errors.push(`Dòng ${r + 1}: Thiếu Mã hàng (SKU) hoặc Tên hàng.`);
+      errors.push(`Dòng ${r + 1}: Thiếu Mã hàng (SKU), Mã vạch hoặc Tên hàng.`);
       continue;
     }
 
@@ -1406,9 +1414,15 @@ export function parsePurchaseOrdersImportWorkbook(
       ? rawPoCode.toUpperCase()
       : `AUTO-PO-${supplierName || 'NCC'}`;
 
-    const matchedProd =
-      (sku ? prodBySku.get(sku) : undefined) ??
-      (productName ? prodByName.get(normalizeVietnameseText(productName)) : undefined);
+    const skuMatch = sku ? prodBySku.get(sku) : undefined;
+    const barcodeMatch = barcode ? prodByBarcode.get(barcode.toLowerCase()) : undefined;
+    const matchedProd = skuMatch ?? barcodeMatch;
+
+    if (!matchedProd && !sku) {
+      skippedCount += 1;
+      errors.push(`Dòng ${r + 1}: Hàng mới "${productName || barcode}" chưa có Mã hàng (SKU).`);
+      continue;
+    }
 
     const quantity = Math.max(1, parseExcelNumber(cellRaw(row, colMap, 'quantity')) || 1);
     const unitCost = Math.max(0, Math.round(parseExcelNumber(cellRaw(row, colMap, 'unitCost'))));
@@ -1447,10 +1461,14 @@ export function parsePurchaseOrdersImportWorkbook(
       ? Math.max(0, Math.round(parseExcelNumber(sellingColVal)))
       : matchedProd?.price;
 
+    const resolvedSku = matchedProd?.sku?.trim().toUpperCase() || sku;
+    const resolvedBarcode = barcode || matchedProd?.barcode?.trim() || undefined;
+
     const poItem: PurchaseOrderItem = {
       productId: matchedProd?.id ?? '',
-      sku: matchedProd?.sku || sku || `IMP-${r + 1}`,
-      productName: productName || matchedProd?.name || sku,
+      sku: resolvedSku,
+      barcode: resolvedBarcode,
+      productName: productName || matchedProd?.name || resolvedSku,
       unitLabel,
       conversionFactor,
       quantity,
@@ -1461,6 +1479,7 @@ export function parsePurchaseOrdersImportWorkbook(
       sellingPrice,
       lineTotal,
       isNewProduct: !matchedProd,
+      newProductBarcode: !matchedProd ? resolvedBarcode : undefined,
       newProductBaseUnit: matchedProd ? undefined : unitLabel,
       newProductUnit: matchedProd ? undefined : unitLabel,
       newProductConversionRate: matchedProd ? undefined : conversionFactor,

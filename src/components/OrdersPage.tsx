@@ -45,6 +45,7 @@ import {
 import {
   buildOrderCustomerMergeLookup,
   canDeleteOrdersForRole,
+  canPermanentlyDeleteDeletedOrdersForRole,
   canRestoreDeletedOrdersForRole,
   canRoleRunBulkOrderAction,
   canViewOrderRevenueMetrics,
@@ -68,7 +69,7 @@ import {
   isStorefrontSelfOrder,
   resolveOrderDocumentMode,
 } from '../utils/posLogic';
-import { formatDisplayDateTime, formatVnd } from '../utils/shopLogic';
+import { formatDisplayDateTime, formatVnNumber, formatVnd } from '../utils/shopLogic';
 import { executeSmartOrderPrint } from '../utils/lanPrinter';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import {
@@ -144,6 +145,10 @@ interface OrdersPageProps {
     restoredOrder?: OrderRecord;
     errorMessage?: string;
   }>;
+  onPermanentDeleteDeletedOrder?: (deletedOrder: DeletedOrderRecord) => Promise<{
+    ok: boolean;
+    errorMessage?: string;
+  }>;
 }
 
 export function OrdersPage({
@@ -174,10 +179,15 @@ export function OrdersPage({
   deletedOrders = [],
   isLoadingDeletedOrders = false,
   onRestoreDeletedOrder,
+  onPermanentDeleteDeletedOrder,
 }: OrdersPageProps) {
   const [query, setQuery] = useState('');
   const [orderViewMode, setOrderViewMode] = useState<'active' | 'deleted'>('active');
   const [restoringDeletedOrderId, setRestoringDeletedOrderId] = useState<string | null>(null);
+  const [permanentlyDeletingOrderId, setPermanentlyDeletingOrderId] = useState<string | null>(null);
+  const [pendingPermanentDeleteEntry, setPendingPermanentDeleteEntry] =
+    useState<DeletedOrderRecord | null>(null);
+  const [permanentDeleteError, setPermanentDeleteError] = useState<string | null>(null);
   const [selectedOrderKeys, setSelectedOrderKeys] = useState<string[]>([]);
   const [isBulkMetaOpen, setIsBulkMetaOpen] = useState(false);
   const [bulkNoteInput, setBulkNoteInput] = useState('');
@@ -393,6 +403,9 @@ export function OrdersPage({
   const showRevenueKpi = canViewOrderRevenueMetrics(userRole);
   const canDeleteOrders = canDeleteOrdersForRole(userRole);
   const canRestoreDeletedOrders = canRestoreDeletedOrdersForRole(userRole);
+  const canPermanentlyDeleteDeleted =
+    canPermanentlyDeleteDeletedOrdersForRole(userRole) &&
+    Boolean(onPermanentDeleteDeletedOrder);
   const canMergeUnpaidOrders =
     canDeleteOrders && Boolean(onMergeCustomerUnpaidOrders);
 
@@ -412,6 +425,18 @@ export function OrdersPage({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [pendingMergeContext, isMergingUnpaid]);
+
+  useEffect(() => {
+    if (!pendingPermanentDeleteEntry || permanentlyDeletingOrderId) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPendingPermanentDeleteEntry(null);
+        setPermanentDeleteError(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pendingPermanentDeleteEntry, permanentlyDeletingOrderId]);
 
   useEffect(() => {
     if (!canRestoreDeletedOrders && orderViewMode === 'deleted') {
@@ -560,7 +585,7 @@ export function OrdersPage({
   };
 
   const handleRestoreDeletedOrder = async (entry: DeletedOrderRecord) => {
-    if (!onRestoreDeletedOrder || restoringDeletedOrderId) return;
+    if (!onRestoreDeletedOrder || restoringDeletedOrderId || permanentlyDeletingOrderId) return;
     setRestoringDeletedOrderId(entry.id);
     setBulkFeedback(null);
     try {
@@ -576,6 +601,38 @@ export function OrdersPage({
       );
     } finally {
       setRestoringDeletedOrderId(null);
+    }
+  };
+
+  const handleConfirmPermanentDeleteDeletedOrder = async () => {
+    if (
+      !onPermanentDeleteDeletedOrder ||
+      !canPermanentlyDeleteDeleted ||
+      !pendingPermanentDeleteEntry ||
+      permanentlyDeletingOrderId ||
+      restoringDeletedOrderId
+    ) {
+      return;
+    }
+    const target = pendingPermanentDeleteEntry;
+    setPermanentDeleteError(null);
+    setPermanentlyDeletingOrderId(target.id);
+    try {
+      const res = await onPermanentDeleteDeletedOrder(target);
+      if (!res.ok) {
+        setPermanentDeleteError(
+          res.errorMessage ??
+            `Không thể xóa vĩnh viễn đơn ${target.orderCode}.`,
+        );
+        return;
+      }
+      setPendingPermanentDeleteEntry(null);
+      setBulkFeedback(
+        `Đã xóa vĩnh viễn bản lưu đơn đã xóa ${target.orderCode}.`,
+      );
+      onRefresh();
+    } finally {
+      setPermanentlyDeletingOrderId(null);
     }
   };
 
@@ -672,19 +729,19 @@ export function OrdersPage({
             <div className="p-4 bg-white border border-slate-200 rounded-xl">
               <p className="text-xs font-medium text-slate-500">Tổng số đơn</p>
               <p className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-                {stats.totalOrders}
+                {formatVnNumber(stats.totalOrders, { maximumFractionDigits: 0 })}
               </p>
             </div>
             <div className="p-4 bg-white border border-slate-200 rounded-xl">
               <p className="text-xs font-medium text-slate-500">Chưa xác nhận</p>
               <p className="mt-1 font-display text-2xl font-bold text-amber-700 tabular-nums">
-                {stats.unconfirmedCount}
+                {formatVnNumber(stats.unconfirmedCount, { maximumFractionDigits: 0 })}
               </p>
             </div>
             <div className="p-4 bg-white border border-slate-200 rounded-xl">
               <p className="text-xs font-medium text-slate-500">Chưa thanh toán</p>
               <p className="mt-1 font-display text-2xl font-bold text-rose-700 tabular-nums">
-                {stats.unpaidCount}
+                {formatVnNumber(stats.unpaidCount, { maximumFractionDigits: 0 })}
               </p>
             </div>
             {showRevenueKpi && (
@@ -790,7 +847,7 @@ export function OrdersPage({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Đơn đang hoạt động ({orders.length})
+                Đơn đang hoạt động ({formatVnNumber(orders.length, { maximumFractionDigits: 0 })})
               </button>
               {canRestoreDeletedOrders && (
                 <button
@@ -809,7 +866,7 @@ export function OrdersPage({
                   }`}
                 >
                   <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>Đơn đã xóa ({deletedOrders.length})</span>
+                  <span>Đơn đã xóa ({formatVnNumber(deletedOrders.length, { maximumFractionDigits: 0 })})</span>
                 </button>
               )}
             </div>
@@ -1267,6 +1324,10 @@ export function OrdersPage({
                         const visibleItems = entry.items.slice(0, 3);
                         const hiddenItemCount = Math.max(0, entry.items.length - 3);
                         const isRestoring = restoringDeletedOrderId === entry.id;
+                        const isPermanentlyDeleting = permanentlyDeletingOrderId === entry.id;
+                        const isRowActionBusy =
+                          Boolean(restoringDeletedOrderId) ||
+                          Boolean(permanentlyDeletingOrderId);
                         const createdDisplay =
                           formatDisplayDateTime(
                             entry.originalCreatedAtIso,
@@ -1356,7 +1417,7 @@ export function OrdersPage({
                                             : ''}
                                         </span>
                                         <span className="font-mono text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
-                                          x{item.quantity}
+                                          x{formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}
                                         </span>
                                       </li>
                                     ))}
@@ -1396,27 +1457,51 @@ export function OrdersPage({
                             </td>
 
                             <td className="py-4 px-4 whitespace-nowrap text-right">
-                              {onRestoreDeletedOrder && (
-                                <button
-                                  type="button"
-                                  disabled={Boolean(restoringDeletedOrderId)}
-                                  onClick={() =>
-                                    void handleRestoreDeletedOrder(entry)
-                                  }
-                                  data-testid={`restore-deleted-order-${entry.orderCode}`}
-                                  className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                                >
-                                  <RotateCcw
-                                    className={`w-3.5 h-3.5 shrink-0 ${
-                                      isRestoring ? 'animate-spin' : ''
-                                    }`}
-                                    aria-hidden="true"
-                                  />
-                                  <span>
-                                    {isRestoring ? 'Đang khôi phục...' : 'Khôi phục'}
-                                  </span>
-                                </button>
-                              )}
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                {onRestoreDeletedOrder && (
+                                  <button
+                                    type="button"
+                                    disabled={isRowActionBusy}
+                                    onClick={() =>
+                                      void handleRestoreDeletedOrder(entry)
+                                    }
+                                    data-testid={`restore-deleted-order-${entry.orderCode}`}
+                                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RotateCcw
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        isRestoring ? 'animate-spin' : ''
+                                      }`}
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {isRestoring ? 'Đang khôi phục...' : 'Khôi phục'}
+                                    </span>
+                                  </button>
+                                )}
+                                {canPermanentlyDeleteDeleted && (
+                                  <button
+                                    type="button"
+                                    disabled={isRowActionBusy}
+                                    onClick={() => {
+                                      setPermanentDeleteError(null);
+                                      setPendingPermanentDeleteEntry(entry);
+                                    }}
+                                    data-testid={`permanent-delete-deleted-order-${entry.orderCode}`}
+                                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-300 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2
+                                      className="w-3.5 h-3.5 shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {isPermanentlyDeleting
+                                        ? 'Đang xóa...'
+                                        : 'Xóa vĩnh viễn'}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1685,7 +1770,7 @@ export function OrdersPage({
                                           : ''}
                                       </span>
                                       <span className="font-mono text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
-                                        x{item.quantity}
+                                          x{formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}
                                       </span>
                                     </li>
                                   ))}
@@ -2094,6 +2179,98 @@ export function OrdersPage({
                   <GitMerge className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>
                     {isMergingUnpaid ? 'Đang gộp đơn...' : 'Xác nhận gộp đơn'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {pendingPermanentDeleteEntry && (
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="orders-permanent-delete-title"
+            data-testid="orders-permanent-delete-dialog"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          >
+            <div className="w-full max-w-md bg-white rounded-2xl border border-rose-200 shadow-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Trash2 className="w-5 h-5 text-rose-700 shrink-0" aria-hidden="true" />
+                  <h3
+                    id="orders-permanent-delete-title"
+                    className="font-display text-base sm:text-lg font-bold text-slate-900"
+                  >
+                    Xóa vĩnh viễn đơn đã xóa
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(permanentlyDeletingOrderId)}
+                  onClick={() => {
+                    setPendingPermanentDeleteEntry(null);
+                    setPermanentDeleteError(null);
+                  }}
+                  aria-label="Đóng hộp thoại xóa vĩnh viễn"
+                  className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3 text-xs sm:text-sm text-slate-700">
+                <p>
+                  Bạn có chắc chắn muốn xóa vĩnh viễn bản sao lưu đơn{' '}
+                  <strong className="font-mono text-slate-900">
+                    {pendingPermanentDeleteEntry.orderCode}
+                  </strong>{' '}
+                  của khách{' '}
+                  <strong className="text-slate-900">
+                    {pendingPermanentDeleteEntry.customerName || 'Khách lẻ'}
+                  </strong>{' '}
+                  (<strong className="tabular-nums">{formatVnd(pendingPermanentDeleteEntry.total)}</strong>)?
+                </p>
+
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 leading-relaxed">
+                  Hành động này sẽ xóa hoàn toàn bản lưu trong mục Đơn đã xóa và{' '}
+                  <strong>không thể khôi phục lại</strong>. Tồn kho và phiếu thu/chi đã xử lý lúc xóa đơn trước đó không bị thay đổi.
+                </div>
+
+                {permanentDeleteError && (
+                  <div
+                    role="alert"
+                    className="px-3 py-2 text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-lg"
+                  >
+                    {permanentDeleteError}
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={Boolean(permanentlyDeletingOrderId)}
+                  onClick={() => {
+                    setPendingPermanentDeleteEntry(null);
+                    setPermanentDeleteError(null);
+                  }}
+                  className="px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-orders-permanent-delete-button"
+                  disabled={Boolean(permanentlyDeletingOrderId)}
+                  onClick={() => void handleConfirmPermanentDeleteDeletedOrder()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {permanentlyDeletingOrderId
+                      ? 'Đang xóa vĩnh viễn...'
+                      : 'Xác nhận xóa vĩnh viễn'}
                   </span>
                 </button>
               </div>

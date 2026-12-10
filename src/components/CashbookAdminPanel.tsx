@@ -54,7 +54,7 @@ import {
   getPurchaseOrderPaidAmount,
   getPurchaseOrderRemainingDebt,
 } from '../utils/adminLogic';
-import { formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import { formatVnNumber, formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
 import {
   sortRowsByMultiColumns,
   toggleMultiSort,
@@ -681,7 +681,7 @@ export function CashbookAdminPanel({
           }`}
         >
           <Wallet className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Sổ Thu Chi ({roleScopedVouchers.length})</span>
+          <span>Sổ Thu Chi ({formatVnNumber(roleScopedVouchers.length, { maximumFractionDigits: 0 })})</span>
         </button>
 
         <button
@@ -694,7 +694,7 @@ export function CashbookAdminPanel({
           }`}
         >
           <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Công nợ Khách hàng ({customerDebtRows.length})</span>
+          <span>Công nợ Khách hàng ({formatVnNumber(customerDebtRows.length, { maximumFractionDigits: 0 })})</span>
         </button>
 
         {isManagerOrAdmin && (
@@ -708,7 +708,7 @@ export function CashbookAdminPanel({
             }`}
           >
             <Building2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Công nợ NCC ({supplierDebtRows.length})</span>
+            <span>Công nợ NCC ({formatVnNumber(supplierDebtRows.length, { maximumFractionDigits: 0 })})</span>
           </button>
         )}
       </div>
@@ -1217,7 +1217,7 @@ export function CashbookAdminPanel({
                         {customer.area || '—'}
                       </td>
                       <td className="py-3.5 px-4 text-center tabular-nums font-semibold text-amber-700">
-                        {debt.unpaidOrderCount} đơn
+                        {formatVnNumber(debt.unpaidOrderCount, { maximumFractionDigits: 0 })} đơn
                       </td>
                       <td className="py-3.5 px-4 text-right tabular-nums text-slate-700">
                         {formatVnd(debt.totalOrderAmount)}
@@ -1341,7 +1341,7 @@ export function CashbookAdminPanel({
                         )}
                       </td>
                       <td className="py-3.5 px-4 text-center tabular-nums font-semibold text-amber-700">
-                        {debt.unpaidPoCount} phiếu
+                        {formatVnNumber(debt.unpaidPoCount, { maximumFractionDigits: 0 })} phiếu
                       </td>
                       <td className="py-3.5 px-4 text-right tabular-nums text-slate-700">
                         {formatVnd(debt.totalPurchaseAmount)}

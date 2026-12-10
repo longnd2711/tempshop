@@ -14,6 +14,7 @@ import {
   ChevronUp,
   CornerDownLeft,
   Filter,
+  GitMerge,
   History,
   ImageDown,
   Minus,
@@ -45,11 +46,15 @@ import type {
 import { upsertPosCustomerInSupabase } from '../lib/supabaseAdmin';
 import {
   EXTRA_FEE_PRESETS,
+  buildOrderCustomerMergeLookup,
+  canDeleteOrdersForRole,
   canRestoreDeletedOrdersForRole,
   getOrderPaidAmount,
   getOrderPermissionLockReason,
   getOrderRemainingDebt,
   normalizeExtraFees,
+  resolvePosTabUnpaidMergeInfo,
+  type PosTabUnpaidMergeContext,
 } from '../utils/adminLogic';
 import {
   addPosItemToDraft,
@@ -92,6 +97,7 @@ import {
 import {
   customerPhoneMatchesQuery,
   formatDisplayDateTime,
+  formatVnNumber,
   formatVnd,
   generateUniqueOrderCode,
   normalizeCategoryKey,
@@ -136,6 +142,15 @@ interface StaffPosPanelProps {
     restoredOrder?: OrderRecord;
     errorMessage?: string;
   }>;
+  onMergeCustomerUnpaidOrders?: (
+    customer: CustomerRecord,
+    sourceOrders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    mergedOrder?: OrderRecord;
+    deletedCount?: number;
+    errorMessage?: string;
+  }>;
   onRefreshOrders?: () => void;
   isRefreshingOrders?: boolean;
   onRefreshCustomers?: () => Promise<void> | void;
@@ -156,6 +171,7 @@ export function StaffPosPanel({
   onCreateOrder,
   onUpdateOrder,
   onRestoreDeletedOrder,
+  onMergeCustomerUnpaidOrders,
   onRefreshOrders,
   isRefreshingOrders = false,
   onRefreshCustomers,
@@ -218,6 +234,10 @@ export function StaffPosPanel({
     type: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
+  const [pendingPosMerge, setPendingPosMerge] =
+    useState<PosTabUnpaidMergeContext | null>(null);
+  const [isMergingPosOrders, setIsMergingPosOrders] = useState(false);
+  const [posMergeError, setPosMergeError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRef = useRef<HTMLInputElement>(null);
@@ -463,6 +483,48 @@ export function StaffPosPanel({
       ),
     [activeTab.items, activeTab.discountAmount, activeTab.extraFees],
   );
+
+  const canMergeUnpaidOrders =
+    canDeleteOrdersForRole(userRole) && Boolean(onMergeCustomerUnpaidOrders);
+
+  const unpaidMergeLookup = useMemo(
+    () => buildOrderCustomerMergeLookup(orders, customers),
+    [orders, customers],
+  );
+
+  const activeTabMergeContext = useMemo(() => {
+    if (!canMergeUnpaidOrders) return null;
+    return resolvePosTabUnpaidMergeInfo({
+      activeTab,
+      selectedCustomer: selectedCustomerRecord,
+      activeSourceOrder,
+      orders,
+      customers,
+      isActiveTabLocked: isPosOrderLocked,
+      activeTabTotal: totals.total,
+    });
+  }, [
+    canMergeUnpaidOrders,
+    activeTab,
+    selectedCustomerRecord,
+    activeSourceOrder,
+    orders,
+    customers,
+    isPosOrderLocked,
+    totals.total,
+  ]);
+
+  useEffect(() => {
+    if (!pendingPosMerge || isMergingPosOrders) return;
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPendingPosMerge(null);
+        setPosMergeError(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pendingPosMerge, isMergingPosOrders]);
 
   const updateActiveTab = (updater: (prev: PosDraftTab) => PosDraftTab) => {
     setTabs((prevTabs) =>
@@ -1449,6 +1511,185 @@ export function StaffPosPanel({
     }
   };
 
+  const handleConfirmPosMergeUnpaidOrders = async () => {
+    if (
+      !onMergeCustomerUnpaidOrders ||
+      !canMergeUnpaidOrders ||
+      !pendingPosMerge ||
+      isMergingPosOrders ||
+      isSubmitting ||
+      isExportingImage
+    ) {
+      return;
+    }
+
+    setPosMergeError(null);
+    setIsMergingPosOrders(true);
+    try {
+      let targetCustomer = pendingPosMerge.customer;
+      let sourceOrders = [...pendingPosMerge.existingUnpaidOrders];
+
+      if (pendingPosMerge.includeActiveTab) {
+        if (activeTab.items.length === 0) {
+          setPosMergeError('Đơn đang soạn không còn sản phẩm nào để gộp.');
+          return;
+        }
+
+        const resolvedName =
+          activeTab.customerName.trim() ||
+          targetCustomer.fullName.trim() ||
+          activeTab.phone.trim();
+        const tabToSave: PosDraftTab = {
+          ...activeTab,
+          customerName: resolvedName,
+        };
+
+        const validationErrors = validateCheckoutForm(
+          {
+            customerName: tabToSave.customerName,
+            phone: tabToSave.phone,
+            address: tabToSave.address,
+            note: tabToSave.note,
+            deliveryMethod: 'delivery',
+            paymentMethod: tabToSave.paymentMethod,
+          },
+          { allowEmptyPhone: true, minAddressLength: 0 },
+        );
+
+        if (Object.keys(validationErrors).length > 0) {
+          setErrors(validationErrors);
+          setPosMergeError(
+            validationErrors.customerName ||
+              validationErrors.phone ||
+              validationErrors.address ||
+              'Thông tin khách hàng ở đơn đang soạn chưa hợp lệ.',
+          );
+          return;
+        }
+
+        const { tabWithCustomer, customerError } =
+          await persistPosCustomerForTab(tabToSave);
+        if (tabWithCustomer.customerId) {
+          targetCustomer = {
+            ...targetCustomer,
+            id: tabWithCustomer.customerId,
+          };
+        }
+
+        const draftOrder = buildOrderRecordFromPosTab(tabWithCustomer, {
+          markConfirmedAndPaid: false,
+        });
+        const orderToSave: OrderRecord = {
+          ...draftOrder,
+          paidAmount: draftOrder.isPaid
+            ? draftOrder.total
+            : activeSourceOrder
+              ? Math.min(draftOrder.total, getOrderPaidAmount(activeSourceOrder))
+              : 0,
+        };
+
+        const isEditingExistingOrder = Boolean(
+          tabWithCustomer.sourceOrderCode && onUpdateOrder,
+        );
+        const saveRes = isEditingExistingOrder
+          ? await onUpdateOrder!(orderToSave)
+          : await onCreateOrder(orderToSave);
+
+        if (!saveRes.synced) {
+          setPosMergeError(
+            saveRes.errorMessage ||
+              customerError ||
+              'Chưa thể lưu đơn đang soạn lên Supabase để gộp đơn. Vui lòng thử lại.',
+          );
+          return;
+        }
+
+        const savedOrder = saveRes.order ?? orderToSave;
+        sourceOrders = [...sourceOrders, savedOrder];
+      }
+
+      if (sourceOrders.length < 2) {
+        setPosMergeError('Cần ít nhất 2 đơn chưa thanh toán để thực hiện gộp đơn.');
+        return;
+      }
+
+      const mergeRes = await onMergeCustomerUnpaidOrders(
+        targetCustomer,
+        sourceOrders,
+      );
+      if (!mergeRes.ok) {
+        setPosMergeError(
+          mergeRes.errorMessage ?? 'Không thể gộp các đơn chưa thanh toán.',
+        );
+        return;
+      }
+
+      const mergedOrderIds = new Set(
+        sourceOrders.map((o) => o.id).filter((id): id is string => Boolean(id)),
+      );
+      const mergedOrderCodes = new Set(
+        sourceOrders.map((o) => o.orderCode).filter(Boolean),
+      );
+
+      const remainingTabs = tabs.filter((tab) => {
+        if (pendingPosMerge.includeActiveTab && tab.id === activeTab.id) {
+          return false;
+        }
+        if (tab.sourceOrderId && mergedOrderIds.has(tab.sourceOrderId)) {
+          return false;
+        }
+        if (tab.sourceOrderCode && mergedOrderCodes.has(tab.sourceOrderCode)) {
+          return false;
+        }
+        if (mergedOrderCodes.has(tab.orderCode)) {
+          return false;
+        }
+        return true;
+      });
+
+      const now = new Date();
+      const existingCodes = [
+        ...orders.map((o) => o.orderCode),
+        ...tabs.map((t) => t.orderCode),
+        ...(mergeRes.mergedOrder?.orderCode
+          ? [mergeRes.mergedOrder.orderCode]
+          : []),
+      ];
+
+      if (remainingTabs.length === 0) {
+        const fresh = createNewPosTab(1, now, 1, existingCodes);
+        setTabs([fresh]);
+        setActiveTabId(fresh.id);
+      } else {
+        setTabs(remainingTabs);
+        if (!remainingTabs.some((t) => t.id === activeTab.id)) {
+          setActiveTabId(remainingTabs[0].id);
+        }
+      }
+
+      if (pendingPosMerge.includeActiveTab) {
+        setPendingProduct(null);
+        setPendingQtyInput('');
+        setProductQuery('');
+        setCategoryFilter('all');
+        setIsMobileFilterOpen(false);
+        setIsMobileQrOpen(false);
+        focusSearchInput();
+      }
+
+      const mergedCount = mergeRes.deletedCount ?? sourceOrders.length;
+      const customerLabel =
+        targetCustomer.fullName || targetCustomer.phone || 'khách hàng';
+      setPendingPosMerge(null);
+      setSubmitMessage({
+        type: 'success',
+        text: `Đã gộp ${mergedCount} đơn chưa thanh toán của ${customerLabel} thành đơn ${mergeRes.mergedOrder?.orderCode ?? ''} (Ghi chú: Đơn gộp).`,
+      });
+    } finally {
+      setIsMergingPosOrders(false);
+    }
+  };
+
   const shortcutActionsRef = useRef<{
     focusSearch: () => void;
     focusCustomer: () => void;
@@ -1472,7 +1713,7 @@ export function StaffPosPanel({
 
   useEffect(() => {
     const handleGlobalKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (isCameraScannerOpen) return;
+      if (isCameraScannerOpen || pendingPosMerge) return;
       if (event.key === 'F2') {
         event.preventDefault();
         shortcutActionsRef.current.focusSearch();
@@ -1486,7 +1727,7 @@ export function StaffPosPanel({
     };
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [isCameraScannerOpen]);
+  }, [isCameraScannerOpen, pendingPosMerge]);
 
   return (
     <div id="staff-pos-workspace" className="space-y-4">
@@ -1520,20 +1761,20 @@ export function StaffPosPanel({
                   aria-selected={isActive}
                   aria-label={`${tabTitle} (${tabTotals.itemCount} món · ${formatVnd(tabTotals.total)})`}
                   onClick={() => setActiveTabId(tab.id)}
-                  className="inline-flex items-center gap-2 min-w-0 min-h-[40px] pl-2.5 md:pl-3 pr-1.5 md:pr-2 py-1.5 text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer"
+                  className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 min-h-[40px] pl-2.5 md:pl-3 pr-1.5 md:pr-2 py-1.5 text-xs sm:text-sm font-semibold text-left cursor-pointer"
                 >
                   <span
                     data-testid="pos-draft-tab-title"
-                    className="hidden md:inline max-w-[130px] sm:max-w-[160px] truncate"
+                    className="break-words"
                   >
                     {tabTitle}
                   </span>
                   <span
-                    className={`font-mono text-[11px] tabular-nums ${
+                    className={`font-mono text-[11px] tabular-nums whitespace-nowrap ${
                       isActive ? 'text-blue-100' : 'text-slate-600'
                     }`}
                   >
-                    {tabTotals.itemCount} món · {formatVnd(tabTotals.total)}
+                    {formatVnNumber(tabTotals.itemCount, { maximumFractionDigits: 2 })} món · {formatVnd(tabTotals.total)}
                   </span>
                 </button>
                 <button
@@ -1945,7 +2186,7 @@ export function StaffPosPanel({
                 >
                   <CornerDownLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>
-                    Thêm ({resolvePosQtyInputCommit(pendingQtyInput).quantity})
+                    Thêm ({formatVnNumber(resolvePosQtyInputCommit(pendingQtyInput).quantity, { maximumFractionDigits: 2 })})
                   </span>
                 </button>
               </div>
@@ -2015,7 +2256,7 @@ export function StaffPosPanel({
                               {product.name}
                             </p>
                             <p className="text-[11px] font-mono tabular-nums text-slate-500">
-                              Tồn: {product.stock} {product.unit}
+                              Tồn: {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {product.unit}
                             </p>
                           </div>
                           <div className="hidden md:block">
@@ -2026,7 +2267,7 @@ export function StaffPosPanel({
                               <span className="font-mono">{product.sku}</span>
                               {product.barcode ? ` · ${product.barcode}` : ''}
                               {' · '}
-                              Tồn: {product.stock} {product.unit}
+                              Tồn: {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {product.unit}
                             </p>
                           </div>
                         </div>
@@ -2241,7 +2482,7 @@ export function StaffPosPanel({
             return (
               <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5 text-sm">
                 <div className="flex items-center justify-between gap-2 text-slate-600">
-                  <span>Tạm tính ({totals.itemCount} món)</span>
+                  <span>Tạm tính ({formatVnNumber(totals.itemCount, { maximumFractionDigits: 2 })} món)</span>
                   <div className="flex items-center gap-2.5">
                     <button
                       type="button"
@@ -2435,7 +2676,7 @@ export function StaffPosPanel({
 
                 {totals.discountAmount > 0 && (
                   <div className="flex items-center justify-between text-xs text-emerald-700 pt-0.5">
-                    <span>Giảm giá ({activeTab.discountPercent}%)</span>
+                    <span>Giảm giá ({formatVnNumber(activeTab.discountPercent, { maximumFractionDigits: 2 })}%)</span>
                     <span className="font-semibold tabular-nums">
                       -{formatVnd(totals.discountAmount)}
                     </span>
@@ -2467,6 +2708,7 @@ export function StaffPosPanel({
           {/* Merged Customer Name Combobox + Phone + Delivery Address + Payment */}
           <div className="space-y-3">
             {(selectedCustomerRecord ||
+              activeTabMergeContext ||
               (onViewCustomerOrderHistory &&
                 (activeTab.customerId ||
                   activeTab.phone.trim() ||
@@ -2496,39 +2738,59 @@ export function StaffPosPanel({
                     )}
                   </div>
                 </div>
-                {onViewCustomerOrderHistory && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onViewCustomerOrderHistory({
-                        orderCode: activeTab.orderCode,
-                        customerId:
-                          selectedCustomerRecord?.id ?? activeTab.customerId ?? null,
-                        customerName:
-                          selectedCustomerRecord?.fullName ??
-                          activeTab.customerName,
-                        phone:
-                          selectedCustomerRecord?.phone ?? activeTab.phone,
-                        address: activeTab.address,
-                        note: activeTab.note,
-                        deliveryMethod: activeTab.deliveryMethod,
-                        paymentMethod: activeTab.paymentMethod,
-                        items: activeTab.items,
-                        subtotal: 0,
-                        shippingFee: 0,
-                        total: 0,
-                        createdAt: '',
-                        isConfirmed: false,
-                        isDelivered: false,
-                        isPaid: false,
-                      })
-                    }
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-white hover:bg-blue-50 border border-blue-200 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <History className="w-3 h-3" aria-hidden="true" />
-                    <span>Xem lịch sử mua hàng</span>
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {activeTabMergeContext && (
+                    <button
+                      type="button"
+                      data-testid="pos-active-tab-merge-unpaid-btn"
+                      disabled={isSubmitting || isExportingImage || isMergingPosOrders}
+                      onClick={() => {
+                        setPosMergeError(null);
+                        setPendingPosMerge(activeTabMergeContext);
+                      }}
+                      title={`Gộp ${activeTabMergeContext.totalOrderCount} đơn chưa thanh toán thành 1 đơn`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded-md whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <GitMerge className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>
+                        Gộp đơn ({activeTabMergeContext.totalOrderCount})
+                      </span>
+                    </button>
+                  )}
+                  {onViewCustomerOrderHistory && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onViewCustomerOrderHistory({
+                          orderCode: activeTab.orderCode,
+                          customerId:
+                            selectedCustomerRecord?.id ?? activeTab.customerId ?? null,
+                          customerName:
+                            selectedCustomerRecord?.fullName ??
+                            activeTab.customerName,
+                          phone:
+                            selectedCustomerRecord?.phone ?? activeTab.phone,
+                          address: activeTab.address,
+                          note: activeTab.note,
+                          deliveryMethod: activeTab.deliveryMethod,
+                          paymentMethod: activeTab.paymentMethod,
+                          items: activeTab.items,
+                          subtotal: 0,
+                          shippingFee: 0,
+                          total: 0,
+                          createdAt: '',
+                          isConfirmed: false,
+                          isDelivered: false,
+                          isPaid: false,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-white hover:bg-blue-50 border border-blue-200 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <History className="w-3 h-3" aria-hidden="true" />
+                      <span>Xem lịch sử mua hàng</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -3326,6 +3588,11 @@ export function StaffPosPanel({
                       `Đã chuyển sang xử lý đơn ${order.orderCode}.`,
                     );
                   const isBusyRow = completingOrderCode === order.orderCode;
+                  const rowKey = order.id ?? order.orderCode;
+                  const rowMergeInfo =
+                    canMergeUnpaidOrders && order.status !== 'cancelled'
+                      ? unpaidMergeLookup.get(rowKey)
+                      : undefined;
                   const displayTime = formatDisplayDateTime(
                     order.createdAtIso,
                     order.createdAt,
@@ -3333,7 +3600,7 @@ export function StaffPosPanel({
 
                   return (
                     <div
-                      key={order.id ?? order.orderCode}
+                      key={rowKey}
                       data-storefront-order={isStorefront ? 'true' : 'false'}
                       className={`px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2 transition-colors ${
                         isCurrentlyViewing
@@ -3348,35 +3615,37 @@ export function StaffPosPanel({
                       }`}
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center gap-1 min-w-0">
-                          {isStorefront && (
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded shrink-0 ${
-                                isUrgentStorefront
-                                  ? 'bg-orange-600 text-white'
-                                  : 'bg-orange-100 text-orange-900 border border-orange-300'
-                              }`}
-                            >
-                              <ShoppingBag className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                              <span>
-                                {isUrgentStorefront ? 'Khách tự đặt · Mới' : 'Khách tự đặt'}
-                              </span>
-                            </span>
-                          )}
+                        <div className="min-w-0">
                           <button
                             type="button"
                             onClick={openRow}
                             aria-label={`Mở xử lý đơn ${order.orderCode} - ${order.customerName || 'Khách lẻ'}`}
                             title="Chạm để mở xử lý đơn hàng"
-                            className="flex-1 min-w-0 flex items-center justify-between gap-1.5 text-left cursor-pointer"
+                            className="w-full min-w-0 flex items-start justify-between gap-2 text-left cursor-pointer"
                           >
-                            <span className="min-w-0 flex items-center gap-1 truncate">
-                              <span className="text-xs font-semibold text-slate-900 truncate shrink-0 max-w-[60%]">
+                            <span className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                              {isStorefront && (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded shrink-0 self-center ${
+                                    isUrgentStorefront
+                                      ? 'bg-orange-600 text-white'
+                                      : 'bg-orange-100 text-orange-900 border border-orange-300'
+                                  }`}
+                                >
+                                  <ShoppingBag className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                  <span>
+                                    {isUrgentStorefront ? 'Khách tự đặt · Mới' : 'Khách tự đặt'}
+                                  </span>
+                                </span>
+                              )}
+                              <span className="text-xs font-semibold text-slate-900 break-words">
                                 {order.customerName || 'Khách lẻ'}
                               </span>
-                              <span className="text-xs font-normal text-slate-600 truncate">
-                                {trimmedPhone ? `· ${trimmedPhone}` : ''}
-                              </span>
+                              {trimmedPhone && (
+                                <span className="text-xs font-normal text-slate-600 whitespace-nowrap">
+                                  · {trimmedPhone}
+                                </span>
+                              )}
                             </span>
                             <span className="font-mono text-xs font-bold text-slate-900 tabular-nums shrink-0">
                               {formatVnd(order.total)}
@@ -3413,6 +3682,36 @@ export function StaffPosPanel({
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {rowMergeInfo && (
+                          <button
+                            type="button"
+                            disabled={isBusyRow || isMergingPosOrders}
+                            data-testid={`pos-queue-merge-unpaid-${rowKey}`}
+                            aria-label={`Gộp ${rowMergeInfo.unpaidOrders.length} đơn chưa thanh toán của ${rowMergeInfo.customer.fullName || rowMergeInfo.customer.phone || 'khách hàng'}`}
+                            title={`Gộp ${rowMergeInfo.unpaidOrders.length} đơn chưa thanh toán`}
+                            onClick={() => {
+                              setPosMergeError(null);
+                              setPendingPosMerge({
+                                customer: rowMergeInfo.customer,
+                                existingUnpaidOrders: rowMergeInfo.unpaidOrders,
+                                includeActiveTab: false,
+                                activeTabTotal: 0,
+                                totalOrderCount: rowMergeInfo.unpaidOrders.length,
+                                totalCombinedAmount: rowMergeInfo.unpaidOrders.reduce(
+                                  (sum, item) =>
+                                    sum + Math.max(0, Math.round(Number(item.total) || 0)),
+                                  0,
+                                ),
+                                totalRemainingDebt: rowMergeInfo.totalRemainingDebt,
+                              });
+                            }}
+                            className="inline-flex items-center justify-center gap-1 h-[34px] px-2 text-[11px] font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <GitMerge className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Gộp đơn</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           disabled={isBusyRow}
@@ -3502,15 +3801,17 @@ export function StaffPosPanel({
                           onClick={openRow}
                           aria-label={`Mở lại đơn ${order.orderCode} - ${order.customerName || 'Khách lẻ'}`}
                           title="Chạm để mở lại đơn hàng"
-                          className="w-full min-w-0 flex items-center justify-between gap-1.5 text-left cursor-pointer"
+                          className="w-full min-w-0 flex items-start justify-between gap-2 text-left cursor-pointer"
                         >
-                          <span className="min-w-0 flex items-center gap-1 truncate">
-                            <span className="text-xs font-semibold text-slate-900 truncate shrink-0 max-w-[60%]">
+                          <span className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                            <span className="text-xs font-semibold text-slate-900 break-words">
                               {order.customerName || 'Khách lẻ'}
                             </span>
-                            <span className="text-xs font-normal text-slate-600 truncate">
-                              {trimmedPhone ? `· ${trimmedPhone}` : ''}
-                            </span>
+                            {trimmedPhone && (
+                              <span className="text-xs font-normal text-slate-600 whitespace-nowrap">
+                                · {trimmedPhone}
+                              </span>
+                            )}
                           </span>
                           <span className="font-mono text-xs font-bold text-emerald-700 tabular-nums shrink-0">
                             {formatVnd(order.total)}
@@ -3585,17 +3886,19 @@ export function StaffPosPanel({
                       className="px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2 bg-rose-50/30 hover:bg-rose-50/60 transition-colors"
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center justify-between gap-1.5 min-w-0">
-                          <div className="min-w-0 flex items-center gap-1 flex-1">
-                            <span className="px-1.5 py-0.5 text-[10px] font-semibold text-rose-800 bg-rose-100 border border-rose-200 rounded shrink-0">
+                        <div className="flex items-start justify-between gap-2 min-w-0">
+                          <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 flex-1">
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold text-rose-800 bg-rose-100 border border-rose-200 rounded shrink-0 self-center">
                               Đã xóa
                             </span>
-                            <span className="text-xs font-semibold text-slate-900 truncate max-w-[46%] shrink-0">
+                            <span className="text-xs font-semibold text-slate-900 break-words">
                               {entry.customerName || 'Khách lẻ'}
                             </span>
-                            <span className="text-xs font-normal text-slate-600 truncate">
-                              {trimmedPhone ? `· ${trimmedPhone}` : ''}
-                            </span>
+                            {trimmedPhone && (
+                              <span className="text-xs font-normal text-slate-600 whitespace-nowrap">
+                                · {trimmedPhone}
+                              </span>
+                            )}
                           </div>
                           <span className="font-mono text-xs font-bold text-slate-700 tabular-nums shrink-0">
                             {formatVnd(entry.total)}
@@ -3642,6 +3945,159 @@ export function StaffPosPanel({
         onClose={() => setIsCameraScannerOpen(false)}
         onDetectedCode={handleCameraDetectedCode}
       />
+
+      {pendingPosMerge && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="pos-merge-unpaid-title"
+          data-testid="pos-merge-unpaid-dialog"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+        >
+          <div className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <GitMerge className="w-5 h-5 text-amber-700 shrink-0" aria-hidden="true" />
+                <h3
+                  id="pos-merge-unpaid-title"
+                  className="font-display text-base sm:text-lg font-bold text-slate-900"
+                >
+                  Gộp đơn chưa thanh toán
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={isMergingPosOrders}
+                onClick={() => {
+                  setPendingPosMerge(null);
+                  setPosMergeError(null);
+                }}
+                aria-label="Đóng hộp thoại gộp đơn"
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs sm:text-sm text-slate-700">
+              <p>
+                Khách hàng{' '}
+                <strong className="text-slate-900">
+                  {pendingPosMerge.customer.fullName ||
+                    pendingPosMerge.customer.phone ||
+                    'Khách hàng'}
+                </strong>
+                {pendingPosMerge.customer.phone
+                  ? ` (${pendingPosMerge.customer.phone})`
+                  : ''}{' '}
+                hiện có{' '}
+                <strong className="text-amber-900">
+                  {pendingPosMerge.totalOrderCount} đơn chưa thanh toán
+                </strong>
+                . Xác nhận gộp thành 1 đơn tổng?
+              </p>
+
+              <div className="max-h-52 overflow-y-auto divide-y divide-slate-200 border border-slate-200 rounded-lg bg-slate-50/60 text-xs">
+                {pendingPosMerge.existingUnpaidOrders.map((item) => (
+                  <div
+                    key={item.id ?? item.orderCode}
+                    className="px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-semibold text-slate-900">
+                        {item.orderCode}
+                      </span>
+                      <span className="text-slate-500 ml-2">
+                        {item.createdAt}
+                      </span>
+                    </div>
+                    <div className="text-right tabular-nums shrink-0">
+                      <span className="font-semibold text-slate-900">
+                        {formatVnd(item.total)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+
+                {pendingPosMerge.includeActiveTab && (
+                  <div className="px-3 py-2 flex items-center justify-between gap-2 bg-amber-50/70">
+                    <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-semibold text-slate-900">
+                        {activeTab.sourceOrderCode || activeTab.orderCode}
+                      </span>
+                      <span className="px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded">
+                        Đơn đang soạn
+                      </span>
+                    </div>
+                    <div className="text-right tabular-nums shrink-0">
+                      <span className="font-semibold text-slate-900">
+                        {formatVnd(pendingPosMerge.activeTabTotal)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span>Tổng giá trị các đơn:</span>
+                  <strong className="tabular-nums">
+                    {formatVnd(pendingPosMerge.totalCombinedAmount)}
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>Công nợ đang tính:</span>
+                  <strong className="tabular-nums text-rose-800">
+                    {formatVnd(pendingPosMerge.totalRemainingDebt)}
+                  </strong>
+                </div>
+                <p className="pt-1 text-[11px] leading-relaxed text-amber-900">
+                  {pendingPosMerge.includeActiveTab
+                    ? 'Đơn đang soạn sẽ được lưu trước rồi gộp cùng các đơn chưa thanh toán. '
+                    : ''}
+                  Đơn tổng mới có ghi chú <strong>&quot;Đơn gộp&quot;</strong> và{' '}
+                  {pendingPosMerge.totalOrderCount} đơn thành phần sẽ được chuyển vào lịch sử đơn đã xóa.
+                </p>
+              </div>
+
+              {posMergeError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2 text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-lg"
+                >
+                  {posMergeError}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isMergingPosOrders}
+                onClick={() => {
+                  setPendingPosMerge(null);
+                  setPosMergeError(null);
+                }}
+                className="px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-60"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-pos-merge-unpaid-button"
+                disabled={isMergingPosOrders}
+                onClick={() => void handleConfirmPosMergeUnpaidOrders()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer disabled:opacity-60"
+              >
+                <GitMerge className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {isMergingPosOrders ? 'Đang gộp đơn...' : 'Xác nhận gộp đơn'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -124,6 +124,12 @@ interface AdminPortalProps {
     restoredOrder?: OrderRecord;
     errorMessage?: string;
   }>;
+  onPermanentDeleteDeletedOrder?: (
+    deletedOrder: DeletedOrderRecord,
+  ) => Promise<{
+    ok: boolean;
+    errorMessage?: string;
+  }>;
 
   customers: CustomerRecord[];
   isLoadingCustomers: boolean;
@@ -235,6 +241,7 @@ export function AdminPortal({
   onBulkUpdateOrders,
   onBulkDeleteOrders,
   onRestoreDeletedOrder,
+  onPermanentDeleteDeletedOrder,
   customers,
   isLoadingCustomers,
   customersNotice,
@@ -686,6 +693,7 @@ export function AdminPortal({
               onCreateOrder={onCreateOrder}
               onUpdateOrder={onUpdateOrder}
               onRestoreDeletedOrder={onRestoreDeletedOrder}
+              onMergeCustomerUnpaidOrders={onMergeCustomerUnpaidOrders}
               onRefreshOrders={onRefreshOrders}
               isRefreshingOrders={isLoadingOrders}
               onRefreshCustomers={onRefreshCustomers}
@@ -721,6 +729,7 @@ export function AdminPortal({
             onBulkDeleteOrders={onBulkDeleteOrders}
             onMergeCustomerUnpaidOrders={onMergeCustomerUnpaidOrders}
             onRestoreDeletedOrder={onRestoreDeletedOrder}
+            onPermanentDeleteDeletedOrder={onPermanentDeleteDeletedOrder}
             onOpenCashVoucher={handleOpenCashVoucher}
             onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
             onEditOrderCustomer={handleEditOrderCustomer}

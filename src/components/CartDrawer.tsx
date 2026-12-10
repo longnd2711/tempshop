@@ -24,6 +24,7 @@ import {
   clearSavedGuestCheckout,
   customerPhoneMatchesQuery,
   formatDateTime24hWithWeekday,
+  formatVnNumber,
   formatVnd,
   generateUniqueOrderCode,
   loadSavedGuestCheckout,
@@ -440,7 +441,7 @@ export function CartDrawer({
             <h2 className="font-display text-lg font-bold text-slate-900">
               {confirmedOrder
                 ? 'Xác nhận đơn hàng'
-                : `Giỏ hàng (${summary.itemCount})`}
+                : `Giỏ hàng (${formatVnNumber(summary.itemCount, { maximumFractionDigits: 0 })})`}
             </h2>
           </div>
 
@@ -537,7 +538,7 @@ export function CartDrawer({
                       <div>
                         <p className="font-medium text-slate-900">{item.name}</p>
                         <p className="text-xs text-slate-500">
-                          {item.variant} · SL: {item.quantity}
+                          {item.variant} · SL: {formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}
                         </p>
                       </div>
                       <span className="font-semibold text-slate-900 tabular-nums shrink-0">

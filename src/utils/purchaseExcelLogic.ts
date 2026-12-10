@@ -2,8 +2,10 @@ import * as XLSX from 'xlsx';
 import type { Product, PurchaseOrderItem } from '../types/shop';
 import {
   computePurchaseLineTotal,
+  evaluatePurchaseDraftConflicts,
   getEffectivePurchasePackOptions,
   getLatestProductImportCostMap,
+  resolvePurchaseItemIdentity,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
 } from './adminLogic';
@@ -124,38 +126,81 @@ type ImportColumnKey =
   | 'sellingPrice'
   | 'lineTotal';
 
+function cleanExcelCodeCell(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return '';
+    if (Math.abs(raw) >= 1e15) {
+      return BigInt(Math.round(raw)).toString();
+    }
+    return String(raw).trim();
+  }
+  return String(raw)
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/^'+/, '')
+    .trim();
+}
+
 function matchHeaderColumn(rawHeader: unknown): ImportColumnKey | null {
   const norm = normalizeVietnameseText(String(rawHeader ?? ''))
-    .replace(/[():]/g, ' ')
+    .replace(/[():*/\\[\]\-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!norm) return null;
 
   if (
     norm === 'ma hang' ||
+    norm === 'ma hang sku' ||
+    norm === 'ma hang hoa' ||
     norm === 'ma sp' ||
+    norm === 'ma sp sku' ||
     norm === 'ma san pham' ||
+    norm === 'ma san pham sku' ||
+    norm === 'ma sku' ||
+    norm === 'ma vat tu' ||
+    norm === 'ma so' ||
+    norm === 'ma' ||
     norm === 'sku' ||
+    norm === 'sku code' ||
+    norm === 'product code' ||
+    norm === 'item code' ||
     norm === 'code'
   ) {
     return 'sku';
   }
-  if (norm === 'ma vach' || norm === 'barcode') {
+  if (
+    norm === 'ma vach' ||
+    norm === 'ma vach barcode' ||
+    norm === 'so ma vach' ||
+    norm === 'barcode' ||
+    norm === 'barcode ean' ||
+    norm === 'ean' ||
+    norm === 'ean 13' ||
+    norm === 'ean13' ||
+    norm === 'upc' ||
+    norm === 'gtin'
+  ) {
     return 'barcode';
   }
   if (
     norm === 'ten hang' ||
     norm === 'ten hang hoa' ||
     norm === 'ten san pham' ||
+    norm === 'ten sp' ||
+    norm === 'ten mat hang' ||
     norm === 'san pham' ||
     norm === 'mat hang' ||
     norm === 'product name' ||
+    norm === 'item name' ||
+    norm === 'product' ||
     norm === 'name'
   ) {
     return 'productName';
   }
   if (
     norm === 'dvt' ||
+    norm === 'dvt nhap' ||
     norm === 'don vi' ||
     norm === 'don vi tinh' ||
     norm === 'don vi nhap' ||
@@ -165,6 +210,7 @@ function matchHeaderColumn(rawHeader: unknown): ImportColumnKey | null {
   }
   if (
     norm === 'sl' ||
+    norm === 'sl nhap' ||
     norm === 'so luong' ||
     norm === 'so luong nhap' ||
     norm === 'so luong can nhap' ||
@@ -196,6 +242,7 @@ function matchHeaderColumn(rawHeader: unknown): ImportColumnKey | null {
     norm === 'giam gia vnd' ||
     norm === 'giam gia' ||
     norm === 'chiet khau d' ||
+    norm === 'chiet khau vnd' ||
     norm === 'chiet khau' ||
     norm === 'discount'
   ) {
@@ -203,12 +250,18 @@ function matchHeaderColumn(rawHeader: unknown): ImportColumnKey | null {
   }
   if (
     norm === 'gia ban' ||
+    norm === 'gia ban moi' ||
     norm === 'gia ban d' ||
     norm === 'selling price'
   ) {
     return 'sellingPrice';
   }
-  if (norm === 'thanh tien' || norm === 'line total' || norm === 'total') {
+  if (
+    norm === 'thanh tien' ||
+    norm === 'tong tien hang' ||
+    norm === 'line total' ||
+    norm === 'total'
+  ) {
     return 'lineTotal';
   }
   return null;
@@ -218,6 +271,7 @@ export interface ParsePurchaseImportResult {
   items: PurchaseOrderItem[];
   matchedCount: number;
   newProductCount: number;
+  conflictCount: number;
   skippedRows: number;
   errorMessage?: string;
 }
@@ -258,6 +312,7 @@ export function parsePurchaseImportWorkbook(
         items: [],
         matchedCount: 0,
         newProductCount: 0,
+        conflictCount: 0,
         skippedRows: 0,
         errorMessage: 'File không có sheet dữ liệu nào.',
       };
@@ -274,16 +329,17 @@ export function parsePurchaseImportWorkbook(
         items: [],
         matchedCount: 0,
         newProductCount: 0,
+        conflictCount: 0,
         skippedRows: 0,
         errorMessage: 'File dữ liệu trống.',
       };
     }
 
-    // Locate header row within first 10 rows
+    // Locate the best header row within first 30 rows
     let headerRowIdx = -1;
     let columnIndexMap = new Map<ImportColumnKey, number>();
 
-    for (let r = 0; r < Math.min(10, matrix.length); r++) {
+    for (let r = 0; r < Math.min(30, matrix.length); r++) {
       const row = matrix[r] ?? [];
       const candidate = new Map<ImportColumnKey, number>();
       row.forEach((cell, colIdx) => {
@@ -297,9 +353,13 @@ export function parsePurchaseImportWorkbook(
         candidate.has('productName') ||
         candidate.has('barcode')
       ) {
-        headerRowIdx = r;
-        columnIndexMap = candidate;
-        break;
+        if (candidate.size > columnIndexMap.size) {
+          headerRowIdx = r;
+          columnIndexMap = candidate;
+        }
+        if (candidate.size >= 4) {
+          break;
+        }
       }
     }
 
@@ -308,6 +368,7 @@ export function parsePurchaseImportWorkbook(
         items: [],
         matchedCount: 0,
         newProductCount: 0,
+        conflictCount: 0,
         skippedRows: 0,
         errorMessage:
           'Không nhận diện được cột tiêu đề (cần tối thiểu cột Mã hàng/SKU, Mã vạch hoặc Tên hàng).',
@@ -316,14 +377,6 @@ export function parsePurchaseImportWorkbook(
 
     const costMap =
       latestCostMap ?? getLatestProductImportCostMap([], products);
-    const productBySku = new Map<string, Product>();
-    const productByBarcode = new Map<string, Product>();
-    const productByName = new Map<string, Product>();
-    for (const prod of products) {
-      if (prod.sku) productBySku.set(prod.sku.trim().toUpperCase(), prod);
-      if (prod.barcode) productByBarcode.set(prod.barcode.trim().toLowerCase(), prod);
-      if (prod.name) productByName.set(normalizeVietnameseText(prod.name), prod);
-    }
 
     const items: PurchaseOrderItem[] = [];
     let matchedCount = 0;
@@ -337,9 +390,11 @@ export function parsePurchaseImportWorkbook(
 
     for (let r = headerRowIdx + 1; r < matrix.length; r++) {
       const row = matrix[r] ?? [];
-      const rawSku = String(getCell(row, 'sku') ?? '').trim();
-      const rawBarcode = String(getCell(row, 'barcode') ?? '').trim();
-      const rawName = String(getCell(row, 'productName') ?? '').trim();
+      const rawSku = cleanExcelCodeCell(getCell(row, 'sku'));
+      const rawBarcode = cleanExcelCodeCell(getCell(row, 'barcode'));
+      const rawName = String(getCell(row, 'productName') ?? '')
+        .replace(/\u00A0/g, ' ')
+        .trim();
 
       if (!rawSku && !rawBarcode && !rawName) {
         continue;
@@ -357,24 +412,39 @@ export function parsePurchaseImportWorkbook(
       }
 
       const qtyVal = parseExcelNumber(getCell(row, 'quantity'));
-      const quantity = qtyVal > 0 ? qtyVal : 1;
+      const quantity = qtyVal > 0 ? Math.max(1, Math.round(qtyVal)) : 1;
       const rawUnitLabel = String(getCell(row, 'unitLabel') ?? '').trim();
 
-      const matchedProduct =
-        (rawSku ? productBySku.get(rawSku.toUpperCase()) : undefined) ??
-        (rawBarcode ? productByBarcode.get(rawBarcode.toLowerCase()) : undefined) ??
-        (normName ? productByName.get(normName) : undefined);
+      const identity = resolvePurchaseItemIdentity(
+        {
+          sku: rawSku,
+          barcode: rawBarcode,
+          productName: rawName,
+        },
+        products,
+      );
+      const matchedProduct = identity.matchedProduct;
 
-      let unitCost = Math.max(0, parseExcelNumber(getCell(row, 'unitCost')));
+      let unitCost = Math.max(
+        0,
+        Math.round(parseExcelNumber(getCell(row, 'unitCost'))),
+      );
       const rawLineTotal = Math.max(0, parseExcelNumber(getCell(row, 'lineTotal')));
       if (unitCost === 0 && rawLineTotal > 0 && quantity > 0) {
         unitCost = Math.round(rawLineTotal / quantity);
       }
+      const hasExplicitUnitCost = unitCost > 0;
 
       const rawDiscountPct = parseExcelNumber(getCell(row, 'discountPercent'));
-      const rawDiscountAmt = parseExcelNumber(getCell(row, 'discountAmount'));
+      const rawDiscountAmt = Math.max(
+        0,
+        Math.round(parseExcelNumber(getCell(row, 'discountAmount'))),
+      );
       const hasSellingCol = columnIndexMap.has('sellingPrice');
-      const rawSellingPrice = parseExcelNumber(getCell(row, 'sellingPrice'));
+      const rawSellingPrice = Math.max(
+        0,
+        Math.round(parseExcelNumber(getCell(row, 'sellingPrice'))),
+      );
 
       if (matchedProduct) {
         const packOptions = getEffectivePurchasePackOptions(matchedProduct);
@@ -410,35 +480,44 @@ export function parsePurchaseImportWorkbook(
           synced.discountAmount,
         );
 
+        const isSplitConflict =
+          identity.conflictReason === 'sku_barcode_split_conflict';
+        const resolvedSku = isSplitConflict
+          ? rawSku.toUpperCase()
+          : identity.conflictReason === 'sku_mismatch_for_existing_barcode'
+            ? rawSku.toUpperCase()
+            : rawSku
+              ? rawSku.toUpperCase()
+              : matchedProduct.sku.trim().toUpperCase();
+        const resolvedBarcode = isSplitConflict
+          ? rawBarcode
+          : rawBarcode || (matchedProduct.barcode ?? '').trim();
+
         items.push({
-          productId: matchedProduct.id,
-          sku: matchedProduct.sku,
-          productName: matchedProduct.name,
+          productId: isSplitConflict ? '' : matchedProduct.id,
+          sku: resolvedSku,
+          barcode: resolvedBarcode || undefined,
+          productName: rawName || matchedProduct.name,
           unitLabel: chosenPack.label,
           conversionFactor,
           quantity,
           unitCost,
+          manualUnitCost: hasExplicitUnitCost,
           discountPercent: synced.discountPercent,
           discountAmount: synced.discountAmount,
           netUnitCost,
           sellingPrice:
             hasSellingCol && rawSellingPrice > 0
               ? rawSellingPrice
-              : matchedProduct.price,
+              : Math.round(Number(matchedProduct.price) || 0),
           lineTotal,
           isNewProduct: false,
         });
         matchedCount += 1;
       } else {
-        const fallbackSku = (
-          rawSku ||
-          rawBarcode ||
-          `IMP-${r + 1}`
-        )
-          .trim()
-          .toUpperCase();
-        const fallbackName = rawName || fallbackSku;
-        if (!fallbackSku || !fallbackName) {
+        const resolvedSku = rawSku.toUpperCase();
+        const resolvedName = rawName || resolvedSku || rawBarcode;
+        if (!resolvedSku && !rawBarcode && !resolvedName) {
           skippedRows += 1;
           continue;
         }
@@ -455,12 +534,14 @@ export function parsePurchaseImportWorkbook(
 
         items.push({
           productId: '',
-          sku: fallbackSku,
-          productName: fallbackName,
+          sku: resolvedSku,
+          barcode: rawBarcode || undefined,
+          productName: resolvedName,
           unitLabel,
           conversionFactor: 1,
           quantity,
           unitCost,
+          manualUnitCost: hasExplicitUnitCost,
           discountPercent: synced.discountPercent,
           discountAmount: synced.discountAmount,
           netUnitCost,
@@ -482,15 +563,19 @@ export function parsePurchaseImportWorkbook(
         items: [],
         matchedCount: 0,
         newProductCount: 0,
+        conflictCount: 0,
         skippedRows,
         errorMessage: 'Không tìm thấy dòng hàng hóa hợp lệ nào trong file.',
       };
     }
 
+    const conflictCount = evaluatePurchaseDraftConflicts(items, products).length;
+
     return {
       items,
       matchedCount,
       newProductCount,
+      conflictCount,
       skippedRows,
     };
   } catch (err) {
@@ -498,6 +583,7 @@ export function parsePurchaseImportWorkbook(
       items: [],
       matchedCount: 0,
       newProductCount: 0,
+      conflictCount: 0,
       skippedRows: 0,
       errorMessage:
         err instanceof Error

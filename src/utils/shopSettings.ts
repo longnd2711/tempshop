@@ -12,7 +12,12 @@ import type {
   StoreInfoCardConfig,
 } from '../types/shop';
 import { buildVietQrPayload } from './vietqr';
-import { formatShortMonthDay, resolveValidDate } from './shopLogic';
+import {
+  formatCleanStockCount,
+  formatShortMonthDay,
+  formatVnNumber,
+  resolveValidDate,
+} from './shopLogic';
 
 export const SHOP_SETTINGS_STORAGE_KEY = 'vpp_huong_long_shop_settings_v1';
 export const K80_MIN_WIDTH_MM = 55;
@@ -391,7 +396,7 @@ function escapeHtml(raw: unknown): string {
 
 export function formatPrintNumber(amount: number): string {
   const clean = Math.round(Number(amount) || 0);
-  return clean.toLocaleString('en-US');
+  return formatVnNumber(clean, { maximumFractionDigits: 0 });
 }
 
 export function formatOrderDayMonth(
@@ -577,7 +582,7 @@ export function buildOrderPrintHtml(
         </tr>
         <tr class="item-detail-row">
           <td class="col-price">${escapeHtml(formatPrintNumber(unitPrice))}</td>
-          <td class="col-qty">${qty}</td>
+          <td class="col-qty">${escapeHtml(formatCleanStockCount(qty))}</td>
           <td class="col-total">${escapeHtml(formatPrintNumber(lineTotal))}</td>
         </tr>
       `;

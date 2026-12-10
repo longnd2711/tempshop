@@ -66,6 +66,7 @@ import {
   normalizeSkuMatchKey,
 } from '../utils/imageSyncLogic';
 import {
+  formatVnNumber,
   formatVnd,
   normalizeVietnameseText,
   searchAndRankProducts,
@@ -1672,7 +1673,7 @@ export function ProductsAdminPanel({
                                     : ''}
                                   {product.conversionRate &&
                                   product.conversionRate > 1
-                                    ? ` (1 ${product.unit} = ${product.conversionRate} ${baseUnitLabel})`
+                                    ? ` (1 ${product.unit} = ${formatVnNumber(product.conversionRate, { maximumFractionDigits: 2 })} ${baseUnitLabel})`
                                     : ''}
                                   {formatVariantsInput(product.variants)
                                     ? ` · Phân loại: ${formatVariantsInput(product.variants)}`
@@ -1702,7 +1703,7 @@ export function ProductsAdminPanel({
                             <p>{formatVnd(product.price)}</p>
                             {vatInfo.vatPercent !== null && (
                               <p className="mt-0.5 text-[11px] font-medium text-slate-500">
-                                VAT {vatInfo.vatPercent}%
+                                VAT {formatVnNumber(vatInfo.vatPercent, { maximumFractionDigits: 2 })}%
                                 {vatInfo.source === 'category' ? ' (nhóm)' : ''}
                               </p>
                             )}
@@ -1717,12 +1718,19 @@ export function ProductsAdminPanel({
                                     : 'bg-slate-100 text-slate-800'
                               }`}
                             >
-                              {product.stock} {baseUnitLabel}
+                              {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {baseUnitLabel}
                             </span>
                             {(product.minStock !== null && product.minStock !== undefined) ||
                             (product.maxStock !== null && product.maxStock !== undefined) ? (
                               <p className="mt-0.5 text-[11px] text-slate-400">
-                                Min: {product.minStock ?? '—'} · Max: {product.maxStock ?? '—'}
+                                Min:{' '}
+                                {product.minStock !== null && product.minStock !== undefined
+                                  ? formatVnNumber(product.minStock, { maximumFractionDigits: 2 })
+                                  : '—'}{' '}
+                                · Max:{' '}
+                                {product.maxStock !== null && product.maxStock !== undefined
+                                  ? formatVnNumber(product.maxStock, { maximumFractionDigits: 2 })
+                                  : '—'}
                               </p>
                             ) : null}
                           </td>
@@ -1734,7 +1742,7 @@ export function ProductsAdminPanel({
                                   : 'text-slate-500'
                               }`}
                             >
-                              {orderedQty} {baseUnitLabel}
+                              {formatVnNumber(orderedQty, { maximumFractionDigits: 2 })} {baseUnitLabel}
                             </span>
                           </td>
                         </tr>
@@ -2021,14 +2029,14 @@ export function ProductsAdminPanel({
                             {category.vatPercent !== null &&
                             category.vatPercent !== undefined ? (
                               <span className="inline-flex px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 border border-blue-200">
-                                {category.vatPercent}%
+                                {formatVnNumber(category.vatPercent, { maximumFractionDigits: 2 })}%
                               </span>
                             ) : (
                               <span className="text-slate-400 font-normal">—</span>
                             )}
                           </td>
                           <td className="py-3 px-4 text-center tabular-nums text-slate-700">
-                            {category.sortOrder}
+                            {formatVnNumber(category.sortOrder, { maximumFractionDigits: 0 })}
                           </td>
                           <td className="py-3 px-4">
                             <span
@@ -2270,7 +2278,7 @@ export function ProductsAdminPanel({
                     selectedCatVat !== null &&
                     selectedCatVat !== undefined
                   ) {
-                    return `Đang để trống — sẽ áp dụng VAT ${selectedCatVat}% theo nhóm hàng. Giá bán trên đã bao gồm thuế, hệ thống không cộng thêm.`;
+                    return `Đang để trống — sẽ áp dụng VAT ${formatVnNumber(selectedCatVat, { maximumFractionDigits: 2 })}% theo nhóm hàng. Giá bán trên đã bao gồm thuế, hệ thống không cộng thêm.`;
                   }
                   return 'Lưu ý: Giá bán ra đã bao gồm thuế VAT, phần trăm thuế chỉ để quản lý/theo dõi và không tự cộng thêm vào giá bán.';
                 })()}
@@ -2642,7 +2650,9 @@ export function ProductsAdminPanel({
                   </strong>{' '}
                   · Tồn hiện tại:{' '}
                   <strong className="text-blue-700 tabular-nums">
-                    {productForm.stockQuantity || '0'}{' '}
+                    {formatVnNumber(productForm.stockQuantity || 0, {
+                      maximumFractionDigits: 2,
+                    })}{' '}
                     {productForm.baseUnit.trim() || 'cái'}
                   </strong>
                 </p>
@@ -2680,7 +2690,7 @@ export function ProductsAdminPanel({
                     Tổng nhập trong kỳ
                   </p>
                   <p className="mt-0.5 font-display text-lg font-bold text-emerald-700 tabular-nums">
-                    +{stockCardSummary.totalIn}
+                    +{formatVnNumber(stockCardSummary.totalIn, { maximumFractionDigits: 2 })}
                   </p>
                 </div>
                 <div className="p-3 bg-rose-50/70 border border-rose-200 rounded-xl">
@@ -2688,7 +2698,7 @@ export function ProductsAdminPanel({
                     Tổng xuất trong kỳ
                   </p>
                   <p className="mt-0.5 font-display text-lg font-bold text-rose-700 tabular-nums">
-                    -{stockCardSummary.totalOut}
+                    -{formatVnNumber(stockCardSummary.totalOut, { maximumFractionDigits: 2 })}
                   </p>
                 </div>
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
@@ -2696,7 +2706,7 @@ export function ProductsAdminPanel({
                     Số lần biến động
                   </p>
                   <p className="mt-0.5 font-display text-lg font-bold text-slate-900 tabular-nums">
-                    {stockCardSummary.count}
+                    {formatVnNumber(stockCardSummary.count, { maximumFractionDigits: 0 })}
                   </p>
                 </div>
               </div>
@@ -2831,12 +2841,12 @@ export function ProductsAdminPanel({
                                 }`}
                               >
                                 {isPositive ? '+' : ''}
-                                {mov.quantityDelta}
+                                {formatVnNumber(mov.quantityDelta, { maximumFractionDigits: 2 })}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                                {mov.stockBefore} →{' '}
+                                {formatVnNumber(mov.stockBefore, { maximumFractionDigits: 2 })} →{' '}
                                 <strong className="text-slate-900">
-                                  {mov.stockAfter}
+                                  {formatVnNumber(mov.stockAfter, { maximumFractionDigits: 2 })}
                                 </strong>
                               </td>
                               <td

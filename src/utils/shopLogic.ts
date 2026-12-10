@@ -32,20 +32,78 @@ export function clampCartQuantity(
   return Math.min(max, Math.max(0, Math.round(num)));
 }
 
+export interface FormatVnNumberOptions {
+  minimumFractionDigits?: number;
+  maximumFractionDigits?: number;
+}
+
+export function formatVnNumber(
+  rawValue: unknown,
+  options: FormatVnNumberOptions = {},
+): string {
+  const num = Number(rawValue ?? 0);
+  if (!Number.isFinite(num)) return '0';
+
+  const maxDigits = Math.max(
+    0,
+    Math.min(10, Math.trunc(options.maximumFractionDigits ?? 2)),
+  );
+  const minDigits = Math.max(
+    0,
+    Math.min(maxDigits, Math.trunc(options.minimumFractionDigits ?? 0)),
+  );
+
+  const isNeg = num < 0;
+  const absRaw = Math.abs(num);
+  let roundedAbs: number;
+  if (maxDigits === 0) {
+    roundedAbs = Math.round(absRaw);
+  } else {
+    const factor = 10 ** maxDigits;
+    roundedAbs = Math.round(absRaw * factor * (1 + Number.EPSILON)) / factor;
+  }
+
+  const sign = isNeg && roundedAbs > 0 ? '-' : '';
+  const fixed = roundedAbs.toFixed(maxDigits);
+  const [rawIntPart, rawFracPart = ''] = fixed.split('.');
+  const groupedInt = rawIntPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+
+  if (maxDigits === 0) {
+    return `${sign}${groupedInt}`;
+  }
+
+  let trimmedFrac = rawFracPart;
+  while (trimmedFrac.length > minDigits && trimmedFrac.endsWith('0')) {
+    trimmedFrac = trimmedFrac.slice(0, -1);
+  }
+
+  if (!trimmedFrac) {
+    return `${sign}${groupedInt}`;
+  }
+
+  return `${sign}${groupedInt},${trimmedFrac}`;
+}
+
 export function formatStockQuantity(rawStock: unknown): string {
   const num = Number(rawStock ?? 0);
   if (!Number.isFinite(num)) return '000';
   const sign = num < 0 ? '-' : '';
   const abs = Math.abs(num);
   if (abs < 1000) {
-    if (Number.isInteger(abs)) {
-      return `${sign}${String(abs).padStart(3, '0')}`;
+    const rounded = Math.round(abs * 100 * (1 + Number.EPSILON)) / 100;
+    if (rounded >= 1000) {
+      return `${sign}${formatVnNumber(rounded, { maximumFractionDigits: 2 })}`;
     }
-    const intPart = Math.floor(abs);
-    const decPart = String(Number((abs - intPart).toFixed(2))).slice(1);
+    const intPart = Math.floor(rounded);
+    const fracFormatted = formatVnNumber(rounded - intPart, {
+      maximumFractionDigits: 2,
+    });
+    const decPart = fracFormatted.includes(',')
+      ? fracFormatted.slice(fracFormatted.indexOf(','))
+      : '';
     return `${sign}${String(intPart).padStart(3, '0')}${decPart}`;
   }
-  return `${sign}${abs.toLocaleString('vi-VN')}`;
+  return `${sign}${formatVnNumber(abs, { maximumFractionDigits: 2 })}`;
 }
 
 export function formatStockDisplay(rawStock: unknown, unit: string): string {
@@ -54,13 +112,7 @@ export function formatStockDisplay(rawStock: unknown, unit: string): string {
 }
 
 export function formatCleanStockCount(rawValue: unknown): string {
-  const num = Number(rawValue ?? 0);
-  if (!Number.isFinite(num)) return '0';
-  const rounded = Number(num.toFixed(2));
-  const normalized = Object.is(rounded, -0) ? 0 : rounded;
-  return normalized.toLocaleString('vi-VN', {
-    maximumFractionDigits: 2,
-  });
+  return formatVnNumber(rawValue, { maximumFractionDigits: 2 });
 }
 
 export function formatStockAndOrderedDisplay(
@@ -663,8 +715,8 @@ export function searchAndRankProducts<T extends Product>(
 }
 
 export function formatVnd(amount: number): string {
-  const rounded = Math.round(amount);
-  return `${rounded.toLocaleString('vi-VN')}₫`;
+  const rounded = Math.round(Number(amount) || 0);
+  return `${formatVnNumber(rounded, { maximumFractionDigits: 0 })}₫`;
 }
 
 export function extractCategories(products: Product[]): string[] {

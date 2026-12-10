@@ -36,6 +36,7 @@ import {
   fetchOrdersFromSupabase,
   loadStoredDeletedOrders,
   loadStoredOrders,
+  permanentlyDeleteDeletedOrderInSupabase,
   restoreDeletedOrderInSupabase,
   saveStoredDeletedOrders,
   saveStoredOrders,
@@ -82,6 +83,7 @@ import {
   canDeleteOrdersForRole,
   canManageInventory,
   canManageUsers,
+  canPermanentlyDeleteDeletedOrdersForRole,
   canRestoreDeletedOrdersForRole,
   canRoleRunBulkOrderAction,
   getCustomerMergeableUnpaidOrders,
@@ -104,6 +106,7 @@ import {
   clampOrderQuantity,
   extractTopCategories,
   filterAndSortProducts,
+  formatVnNumber,
   formatVnd,
   MAX_ORDER_QUANTITY,
   resolveMatchingCategory,
@@ -1433,6 +1436,34 @@ export default function App() {
     return { ok: true, restoredOrder: restored };
   };
 
+  const handlePermanentDeleteDeletedOrder = async (
+    deletedOrder: DeletedOrderRecord,
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!canPermanentlyDeleteDeletedOrdersForRole(adminUser?.role)) {
+      return {
+        ok: false,
+        errorMessage:
+          'Chỉ Quản trị viên (Admin) mới có quyền xóa vĩnh viễn đơn hàng đã xóa.',
+      };
+    }
+
+    const res = await permanentlyDeleteDeletedOrderInSupabase(deletedOrder);
+    if (!res.ok) {
+      return res;
+    }
+
+    setDeletedOrders((prev) => {
+      const next = prev.filter((entry) => entry.id !== deletedOrder.id);
+      saveStoredDeletedOrders(next);
+      return next;
+    });
+
+    if (adminUser) {
+      await syncDeletedOrders();
+    }
+    return { ok: true };
+  };
+
   const handleMergeCustomerUnpaidOrders = async (
     customer: CustomerRecord,
     sourceOrders: OrderRecord[],
@@ -1791,6 +1822,7 @@ export default function App() {
             onBulkUpdateOrders={handleBulkUpdateOrders}
             onBulkDeleteOrders={handleBulkDeleteOrders}
             onRestoreDeletedOrder={handleRestoreDeletedOrder}
+            onPermanentDeleteDeletedOrder={handlePermanentDeleteDeletedOrder}
             customers={customers}
             isLoadingCustomers={isLoadingCustomers}
             customersNotice={customersNotice}
@@ -1901,7 +1933,7 @@ export default function App() {
             <span className="inline-flex items-center gap-2">
               <ShoppingBag className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="tabular-nums">
-                Xem giỏ ({cartSummary.itemCount} món)
+                Xem giỏ ({formatVnNumber(cartSummary.itemCount, { maximumFractionDigits: 0 })} món)
               </span>
             </span>
             <span className="font-semibold tabular-nums">

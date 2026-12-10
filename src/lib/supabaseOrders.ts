@@ -1986,3 +1986,59 @@ export async function restoreDeletedOrderInSupabase(
   }
 }
 
+export async function permanentlyDeleteDeletedOrderInSupabase(
+  deletedOrder: DeletedOrderRecord,
+): Promise<{
+  ok: boolean;
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseOrderConfig();
+
+  if (!supabaseUrl || !supabaseAnonKey || !isValidUuid(deletedOrder.id)) {
+    const existingDeleted = loadStoredDeletedOrders();
+    saveStoredDeletedOrders(
+      existingDeleted.filter((entry) => entry.id !== deletedOrder.id),
+    );
+    return { ok: true };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) {
+      return {
+        ok: false,
+        errorMessage: 'Phiên đăng nhập quản trị đã hết hạn.',
+      };
+    }
+
+    const { error } = await supabase
+      .from('deleted_orders')
+      .delete()
+      .eq('id', deletedOrder.id);
+
+    if (error) {
+      return {
+        ok: false,
+        errorMessage: /deleted_orders|schema cache/i.test(error.message)
+          ? 'Bảng deleted_orders chưa được cấu hình hoặc schema Supabase chưa cập nhật.'
+          : error.message,
+      };
+    }
+
+    const existingDeleted = loadStoredDeletedOrders();
+    saveStoredDeletedOrders(
+      existingDeleted.filter((entry) => entry.id !== deletedOrder.id),
+    );
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : 'Lỗi xóa vĩnh viễn đơn hàng đã xóa',
+    };
+  }
+}
+

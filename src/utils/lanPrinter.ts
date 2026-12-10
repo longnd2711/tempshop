@@ -16,6 +16,7 @@ import {
   resolveEscPosCharsPerLine,
   resolveOrderPrintTitle,
 } from './shopSettings';
+import { formatCleanStockCount } from './shopLogic';
 import { buildVietQrPayload } from './vietqr';
 
 export {
@@ -277,7 +278,7 @@ export function buildEscPosReceiptBytes(
     for (const line of wrapReceiptText(fullName, width)) {
       b.textLine(line);
     }
-    const leftDetail = `  ${formatPrintNumber(unitPrice)} x ${qty}`;
+    const leftDetail = `  ${formatPrintNumber(unitPrice)} x ${formatCleanStockCount(qty)}`;
     const rightDetail = formatPrintNumber(lineTotal);
     b.textLine(formatLeftRightLine(leftDetail, rightDetail, width));
   }

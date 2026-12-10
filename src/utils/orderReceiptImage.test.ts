@@ -84,7 +84,7 @@ test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remainin
     model.items[0].title,
     'Bút nước Thiên Long GEL-012 Starlit - Xanh (Cây)',
   );
-  assert.equal(model.items[0].lineTotalText, '24,000');
+  assert.equal(model.items[0].lineTotalText, '24.000');
   assert.equal(model.items[1].title, 'Vở 4 ô ly 96 trang (Quyển)');
 
   assert.deepEqual(
@@ -96,13 +96,13 @@ test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remainin
       'Tổng thanh toán:',
     ],
   );
-  assert.equal(model.summaryLines.at(-1)?.valueText, '50,000');
+  assert.equal(model.summaryLines.at(-1)?.valueText, '50.000');
   assert.equal(model.amountInWords, '(Năm mươi nghìn đồng)');
   assert.equal(model.noteText, 'Ghi chú: Giao sau 19h30');
 
   assert.ok(model.qrBlock);
-  // Remaining debt is 50,000 - 20,000 = 30,000
-  assert.equal(model.qrBlock.amountText, '30,000 đ');
+  // Remaining debt is 50.000 - 20.000 = 30.000
+  assert.equal(model.qrBlock.amountText, '30.000 đ');
   assert.equal(model.qrBlock.contentText, 'DH-1206-0001');
   assert.ok(model.qrBlock.payload.length > 20);
 

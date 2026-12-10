@@ -34,7 +34,7 @@ import {
   type OverviewAccountingMode,
   type OverviewPeriodPreset,
 } from '../utils/overviewAnalytics';
-import { formatVnd } from '../utils/shopLogic';
+import { formatVnNumber, formatVnd } from '../utils/shopLogic';
 
 interface OverviewAdminPanelProps {
   orders: OrderRecord[];
@@ -86,15 +86,15 @@ function formatCompactAxisVnd(value: number): string {
   const abs = Math.abs(value);
   const sign = value < 0 ? '-' : '';
   if (abs >= 1_000_000_000) {
-    return `${sign}${(abs / 1_000_000_000).toFixed(1).replace(/\.0$/, '')} tỷ`;
+    return `${sign}${formatVnNumber(abs / 1_000_000_000, { maximumFractionDigits: 1 })} tỷ`;
   }
   if (abs >= 1_000_000) {
-    return `${sign}${(abs / 1_000_000).toFixed(1).replace(/\.0$/, '')} tr`;
+    return `${sign}${formatVnNumber(abs / 1_000_000, { maximumFractionDigits: 1 })} tr`;
   }
   if (abs >= 1_000) {
-    return `${sign}${Math.round(abs / 1_000)}k`;
+    return `${sign}${formatVnNumber(Math.round(abs / 1_000), { maximumFractionDigits: 0 })}k`;
   }
-  return `${sign}${abs}`;
+  return `${sign}${formatVnNumber(abs, { maximumFractionDigits: 0 })}`;
 }
 
 export function OverviewAdminPanel({
@@ -293,7 +293,7 @@ export function OverviewAdminPanel({
         ) : null}
         <span>
           {isPositive ? '+' : ''}
-          {pct}% vs {labelSuffix}
+          {formatVnNumber(pct, { maximumFractionDigits: 1 })}% vs {labelSuffix}
         </span>
       </span>
     );
@@ -447,7 +447,7 @@ export function OverviewAdminPanel({
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-2.5">
           <div className="flex items-start justify-between gap-2">
             <span className="text-xs font-semibold text-slate-600">
-              Doanh thu thuần ({metrics.qualifyingOrderCount} đơn)
+              Doanh thu thuần ({formatVnNumber(metrics.qualifyingOrderCount, { maximumFractionDigits: 0 })} đơn)
             </span>
             <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
               <TrendingUp className="w-4 h-4" aria-hidden="true" />
@@ -487,7 +487,7 @@ export function OverviewAdminPanel({
             </p>
             <div className="mt-1.5 flex items-center gap-2">
               <span className="inline-flex px-1.5 py-0.5 text-[11px] font-semibold bg-emerald-50 text-emerald-800 rounded-md tabular-nums">
-                Biên lãi: {metrics.grossMarginPercent}%
+                Biên lãi: {formatVnNumber(metrics.grossMarginPercent, { maximumFractionDigits: 1 })}%
               </span>
             </div>
           </div>
@@ -625,7 +625,7 @@ export function OverviewAdminPanel({
             {activeBucket ? (
               <>
                 <span className="font-semibold text-slate-900">
-                  {activeBucket.fullLabel} ({activeBucket.orderCount} đơn)
+                  {activeBucket.fullLabel} ({formatVnNumber(activeBucket.orderCount, { maximumFractionDigits: 0 })} đơn)
                 </span>
                 <div className="flex flex-wrap items-center gap-3">
                   <span>
@@ -861,7 +861,7 @@ export function OverviewAdminPanel({
                       {row.label}
                     </span>
                     <span className="font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                      {formatVnd(row.amount)} ({row.sharePercent}%)
+                      {formatVnd(row.amount)} ({formatVnNumber(row.sharePercent, { maximumFractionDigits: 1 })}%)
                     </span>
                   </div>
                   <svg
@@ -903,7 +903,7 @@ export function OverviewAdminPanel({
                   </span>
                   <span className="font-semibold text-slate-900 tabular-nums">
                     {formatVnd(metrics.periodReceiptsCash)} (
-                    {metrics.receiptCashPercent}%)
+                    {formatVnNumber(metrics.receiptCashPercent, { maximumFractionDigits: 1 })}%)
                   </span>
                 </div>
                 <svg
@@ -934,7 +934,7 @@ export function OverviewAdminPanel({
                   </span>
                   <span className="font-semibold text-slate-900 tabular-nums">
                     {formatVnd(metrics.periodReceiptsTransfer)} (
-                    {metrics.receiptTransferPercent}%)
+                    {formatVnNumber(metrics.receiptTransferPercent, { maximumFractionDigits: 1 })}%)
                   </span>
                 </div>
                 <svg
@@ -975,7 +975,7 @@ export function OverviewAdminPanel({
           <div className="flex items-start justify-between gap-2">
             <div>
               <p className="text-xs font-semibold text-slate-600">
-                Phải thu Khách hàng ({metrics.indebtedCustomerCount} khách)
+                Phải thu Khách hàng ({formatVnNumber(metrics.indebtedCustomerCount, { maximumFractionDigits: 0 })} khách)
               </p>
               <p className="font-display text-xl font-bold text-rose-700 tabular-nums mt-0.5">
                 {formatVnd(metrics.totalReceivable)}
@@ -1014,7 +1014,7 @@ export function OverviewAdminPanel({
                     </button>
                     <p className="text-[11px] text-slate-500 font-mono truncate">
                       {debtor.phone || 'Chưa có SĐT'} ·{' '}
-                      {debtor.unpaidOrderCount} đơn nợ
+                      {formatVnNumber(debtor.unpaidOrderCount, { maximumFractionDigits: 0 })} đơn nợ
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1049,7 +1049,7 @@ export function OverviewAdminPanel({
           <div className="flex items-start justify-between gap-2">
             <div>
               <p className="text-xs font-semibold text-slate-600">
-                Phải trả Nhà cung cấp ({metrics.indebtedSupplierCount} NCC)
+                Phải trả Nhà cung cấp ({formatVnNumber(metrics.indebtedSupplierCount, { maximumFractionDigits: 0 })} NCC)
               </p>
               <p className="font-display text-xl font-bold text-amber-800 tabular-nums mt-0.5">
                 {formatVnd(metrics.totalPayable)}
@@ -1076,7 +1076,8 @@ export function OverviewAdminPanel({
                       {sup.name}
                     </p>
                     <p className="text-[11px] text-slate-500 font-mono truncate">
-                      {sup.phone || 'Chưa có SĐT'} · {sup.unpaidPoCount} phiếu
+                      {sup.phone || 'Chưa có SĐT'} ·{' '}
+                      {formatVnNumber(sup.unpaidPoCount, { maximumFractionDigits: 0 })} phiếu
                       nợ
                     </p>
                   </div>
@@ -1113,7 +1114,7 @@ export function OverviewAdminPanel({
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-xs font-semibold text-slate-600">
-                  Giá trị kho hiện tại ({metrics.totalStockUnits} ĐV)
+                  Giá trị kho hiện tại ({formatVnNumber(metrics.totalStockUnits, { maximumFractionDigits: 2 })} ĐV)
                 </p>
                 <p className="font-display text-xl font-bold text-blue-700 tabular-nums mt-0.5">
                   {formatVnd(metrics.totalInventoryValue)}
@@ -1124,7 +1125,7 @@ export function OverviewAdminPanel({
               </span>
             </div>
             <p className="mt-1 text-[11px] text-slate-500">
-              Tính theo tổng (Tồn kho × Giá nhập) trên {products.length} SKU.
+              Tính theo tổng (Tồn kho × Giá nhập) trên {formatVnNumber(products.length, { maximumFractionDigits: 0 })} SKU.
             </p>
           </div>
 
@@ -1138,7 +1139,7 @@ export function OverviewAdminPanel({
                 Dưới tồn tối thiểu
               </span>
               <span className="mt-0.5 font-display text-lg font-bold text-amber-800 tabular-nums block">
-                {metrics.belowMinStockCount} SKU
+                {formatVnNumber(metrics.belowMinStockCount, { maximumFractionDigits: 0 })} SKU
               </span>
             </button>
 
@@ -1151,7 +1152,7 @@ export function OverviewAdminPanel({
                 Đã hết hàng (&lt;= 0)
               </span>
               <span className="mt-0.5 font-display text-lg font-bold text-rose-700 tabular-nums block">
-                {metrics.outOfStockCount} SKU
+                {formatVnNumber(metrics.outOfStockCount, { maximumFractionDigits: 0 })} SKU
               </span>
             </button>
           </div>
@@ -1202,7 +1203,7 @@ export function OverviewAdminPanel({
                 Đơn chưa xác nhận
               </span>
               <span className="mt-1 font-display text-2xl font-bold text-amber-800 tabular-nums block">
-                {metrics.unconfirmedOrdersCount}
+                {formatVnNumber(metrics.unconfirmedOrdersCount, { maximumFractionDigits: 0 })}
               </span>
             </div>
             <ShoppingBag
@@ -1230,7 +1231,7 @@ export function OverviewAdminPanel({
                 Đơn chưa giao hàng
               </span>
               <span className="mt-1 font-display text-2xl font-bold text-blue-700 tabular-nums block">
-                {metrics.undeliveredOrdersCount}
+                {formatVnNumber(metrics.undeliveredOrdersCount, { maximumFractionDigits: 0 })}
               </span>
             </div>
             <Truck className="w-5 h-5 text-blue-700 shrink-0" aria-hidden="true" />
@@ -1255,7 +1256,7 @@ export function OverviewAdminPanel({
                 Đơn chưa thanh toán
               </span>
               <span className="mt-1 font-display text-2xl font-bold text-rose-700 tabular-nums block">
-                {metrics.unpaidOrdersCount}
+                {formatVnNumber(metrics.unpaidOrdersCount, { maximumFractionDigits: 0 })}
               </span>
             </div>
             <AlertTriangle
@@ -1279,7 +1280,7 @@ export function OverviewAdminPanel({
                 Phiếu nhập còn nợ NCC
               </span>
               <span className="mt-1 font-display text-2xl font-bold text-indigo-800 tabular-nums block">
-                {metrics.unpaidPurchaseOrdersCount}
+                {formatVnNumber(metrics.unpaidPurchaseOrdersCount, { maximumFractionDigits: 0 })}
               </span>
             </div>
             <Receipt

@@ -11,6 +11,7 @@ import type {
   CustomerRecord,
   ExtraFeeItem,
   OrderRecord,
+  PosDraftTab,
   Product,
   ProductStockFilter,
   PurchaseOrderItem,
@@ -192,6 +193,12 @@ export function canRestoreDeletedOrdersForRole(
   return role === 'admin' || role === 'manager';
 }
 
+export function canPermanentlyDeleteDeletedOrdersForRole(
+  role: UserRole | null | undefined,
+): boolean {
+  return role === 'admin';
+}
+
 export function canViewOrderRevenueMetrics(
   role: UserRole | null | undefined,
 ): boolean {
@@ -364,8 +371,8 @@ export function syncDiscountFromAmount(
   discountAmount: number;
   netUnitCost: number;
 } {
-  const unitCost = Math.max(0, Number(unitCostInput) || 0);
-  const rawAmt = Math.max(0, Number(discountAmountInput) || 0);
+  const unitCost = Math.max(0, Math.round(Number(unitCostInput) || 0));
+  const rawAmt = Math.max(0, Math.round(Number(discountAmountInput) || 0));
   const discountAmount = unitCost > 0 ? Math.min(unitCost, rawAmt) : 0;
   const discountPercent =
     unitCost > 0 ? Number(((discountAmount / unitCost) * 100).toFixed(2)) : 0;
@@ -3110,6 +3117,143 @@ export function buildOrderCustomerMergeLookup(
   return result;
 }
 
+export interface PosTabUnpaidMergeContext {
+  customer: CustomerRecord;
+  existingUnpaidOrders: OrderRecord[];
+  includeActiveTab: boolean;
+  activeTabTotal: number;
+  totalOrderCount: number;
+  totalCombinedAmount: number;
+  totalRemainingDebt: number;
+}
+
+export function resolvePosTabUnpaidMergeInfo(params: {
+  activeTab: PosDraftTab;
+  selectedCustomer?: CustomerRecord | null;
+  activeSourceOrder?: OrderRecord | null;
+  orders: OrderRecord[];
+  customers?: CustomerRecord[];
+  isActiveTabLocked?: boolean;
+  activeTabTotal: number;
+}): PosTabUnpaidMergeContext | null {
+  const {
+    activeTab,
+    selectedCustomer = null,
+    activeSourceOrder = null,
+    orders,
+    customers = [],
+    isActiveTabLocked = false,
+    activeTabTotal,
+  } = params;
+
+  const matchedCustomer =
+    selectedCustomer ??
+    findCustomerForOrderTarget(customers, {
+      customerId: activeTab.customerId,
+      phone: activeTab.phone,
+    });
+
+  const cleanCustomerId = (
+    matchedCustomer?.id ??
+    activeTab.customerId ??
+    ''
+  ).trim();
+  const phoneTokens = extractCustomerPhoneTokens(
+    matchedCustomer?.phone || activeTab.phone,
+  );
+  const hasIdentity =
+    Boolean(matchedCustomer) ||
+    Boolean(cleanCustomerId) ||
+    phoneTokens.length > 0;
+
+  if (!hasIdentity) {
+    return null;
+  }
+
+  const targetCustomer: CustomerRecord = matchedCustomer ?? {
+    id: cleanCustomerId,
+    phone: activeTab.phone.trim(),
+    fullName:
+      activeTab.customerName.trim() || activeTab.phone.trim() || 'Khách hàng',
+    defaultAddress: activeTab.address ?? '',
+    notes: '',
+    totalOrders: 0,
+    totalSpent: 0,
+    lastOrderAt: '',
+  };
+
+  const allCustomerUnpaid = getCustomerMergeableUnpaidOrders(
+    orders,
+    targetCustomer,
+  );
+
+  const canIncludeActiveTab =
+    activeTab.items.length > 0 && !activeTab.isPaid && !isActiveTabLocked;
+
+  if (canIncludeActiveTab) {
+    const otherExistingUnpaid = allCustomerUnpaid.filter(
+      (order) =>
+        !(
+          (activeTab.sourceOrderId && order.id === activeTab.sourceOrderId) ||
+          (activeTab.sourceOrderCode &&
+            order.orderCode === activeTab.sourceOrderCode)
+        ),
+    );
+
+    if (otherExistingUnpaid.length >= 1) {
+      const safeActiveTotal = Math.max(
+        0,
+        Math.round(Number(activeTabTotal) || 0),
+      );
+      const activePaidAlready = activeSourceOrder
+        ? Math.min(safeActiveTotal, getOrderPaidAmount(activeSourceOrder))
+        : 0;
+      const activeRemainingDebt = Math.max(
+        0,
+        safeActiveTotal - activePaidAlready,
+      );
+      const existingTotal = otherExistingUnpaid.reduce(
+        (sum, order) => sum + Math.max(0, Math.round(Number(order.total) || 0)),
+        0,
+      );
+      const existingDebt = otherExistingUnpaid.reduce(
+        (sum, order) => sum + getOrderRemainingDebt(order),
+        0,
+      );
+
+      return {
+        customer: targetCustomer,
+        existingUnpaidOrders: otherExistingUnpaid,
+        includeActiveTab: true,
+        activeTabTotal: safeActiveTotal,
+        totalOrderCount: 1 + otherExistingUnpaid.length,
+        totalCombinedAmount: safeActiveTotal + existingTotal,
+        totalRemainingDebt: activeRemainingDebt + existingDebt,
+      };
+    }
+  }
+
+  if (allCustomerUnpaid.length >= 2) {
+    return {
+      customer: targetCustomer,
+      existingUnpaidOrders: allCustomerUnpaid,
+      includeActiveTab: false,
+      activeTabTotal: 0,
+      totalOrderCount: allCustomerUnpaid.length,
+      totalCombinedAmount: allCustomerUnpaid.reduce(
+        (sum, order) => sum + Math.max(0, Math.round(Number(order.total) || 0)),
+        0,
+      ),
+      totalRemainingDebt: allCustomerUnpaid.reduce(
+        (sum, order) => sum + getOrderRemainingDebt(order),
+        0,
+      ),
+    };
+  }
+
+  return null;
+}
+
 export interface ConsolidatedPurchaseItemsResult {
   items: PurchaseOrderItem[];
   mergedRowCountByKey: number[];
@@ -3149,16 +3293,341 @@ export interface PurchaseCompletionSummary {
   itemsAnalysis: PurchaseCompletionItemAnalysis[];
 }
 
+export type PurchaseItemConflictReason =
+  | 'name_mismatch'
+  | 'barcode_mismatch_for_existing_sku'
+  | 'sku_mismatch_for_existing_barcode'
+  | 'sku_barcode_split_conflict'
+  | 'po_duplicate_code_different_name'
+  | 'po_duplicate_code_mismatch'
+  | 'missing_sku_for_new_product';
+
+export interface PurchaseItemIdentityResult {
+  isNewProduct: boolean;
+  matchedProduct: Product | null;
+  secondaryMatchedProduct: Product | null;
+  cleanSku: string;
+  cleanBarcode: string;
+  cleanName: string;
+  hasCatalogConflict: boolean;
+  conflictReason: PurchaseItemConflictReason | null;
+  conflictMessage: string | null;
+  canConfirmExistingProduct: boolean;
+}
+
+export interface PurchaseDraftConflictItem {
+  rowIndex: number;
+  item: PurchaseOrderItem;
+  reason: PurchaseItemConflictReason;
+  message: string;
+  matchedProduct: Product | null;
+  secondaryMatchedProduct: Product | null;
+  peerRowIndex: number | null;
+  peerItem: PurchaseOrderItem | null;
+  canConfirmExistingProduct: boolean;
+}
+
+export function normalizePurchaseNameForCompare(name: string): string {
+  return (name ?? '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('vi');
+}
+
+export function resolvePurchaseItemIdentity(
+  rawItem: {
+    productId?: string;
+    sku?: string;
+    barcode?: string;
+    newProductBarcode?: string;
+    productName?: string;
+    isNewProduct?: boolean;
+    identityConfirmed?: boolean;
+  },
+  products: Product[] = [],
+): PurchaseItemIdentityResult {
+  const productBySku = new Map<string, Product>();
+  const productByBarcode = new Map<string, Product>();
+  for (const prod of products) {
+    if (prod.sku?.trim()) {
+      productBySku.set(prod.sku.trim().toUpperCase(), prod);
+    }
+    if (prod.barcode?.trim()) {
+      productByBarcode.set(prod.barcode.trim().toLowerCase(), prod);
+    }
+  }
+
+  const cleanSku = (rawItem.sku ?? '').trim().toUpperCase();
+  const cleanBarcode = (
+    rawItem.barcode ??
+    rawItem.newProductBarcode ??
+    ''
+  ).trim();
+  const normBarcode = cleanBarcode.toLowerCase();
+  const cleanName = (rawItem.productName ?? '').trim();
+  const normName = normalizePurchaseNameForCompare(cleanName);
+
+  const skuMatch = cleanSku ? productBySku.get(cleanSku) ?? null : null;
+  const barcodeMatch = normBarcode
+    ? productByBarcode.get(normBarcode) ?? null
+    : null;
+
+  // Rule: "chỉ tính là hàng mới nếu mã hàng mới hoặc mã vạch mới"
+  // When neither SKU nor Barcode exists in catalog, it is strictly a NEW product (never matched by name alone).
+  if (!skuMatch && !barcodeMatch) {
+    const hasAnyCode = Boolean(cleanSku || cleanBarcode);
+    if (!cleanSku && (cleanBarcode || cleanName)) {
+      return {
+        isNewProduct: true,
+        matchedProduct: null,
+        secondaryMatchedProduct: null,
+        cleanSku,
+        cleanBarcode,
+        cleanName,
+        hasCatalogConflict: true,
+        conflictReason: 'missing_sku_for_new_product',
+        conflictMessage: cleanBarcode
+          ? `Hàng mới có mã vạch "${cleanBarcode}" nhưng chưa có Mã hàng (SKU). Vui lòng nhập Mã hàng (SKU).`
+          : `Hàng mới "${cleanName}" chưa có Mã hàng (SKU). Vui lòng nhập Mã hàng (SKU).`,
+        canConfirmExistingProduct: false,
+      };
+    }
+
+    return {
+      isNewProduct: hasAnyCode || Boolean(rawItem.isNewProduct),
+      matchedProduct: null,
+      secondaryMatchedProduct: null,
+      cleanSku,
+      cleanBarcode,
+      cleanName,
+      hasCatalogConflict: false,
+      conflictReason: null,
+      conflictMessage: null,
+      canConfirmExistingProduct: false,
+    };
+  }
+
+  // SKU and Barcode point to 2 DIFFERENT existing products
+  if (skuMatch && barcodeMatch && skuMatch.id !== barcodeMatch.id) {
+    return {
+      isNewProduct: false,
+      matchedProduct: skuMatch,
+      secondaryMatchedProduct: barcodeMatch,
+      cleanSku,
+      cleanBarcode,
+      cleanName,
+      hasCatalogConflict: true,
+      conflictReason: 'sku_barcode_split_conflict',
+      conflictMessage: `Mã hàng "${cleanSku}" đang thuộc "${skuMatch.name}", nhưng Mã vạch "${cleanBarcode}" lại thuộc "${barcodeMatch.name}" (${barcodeMatch.sku}). Vui lòng sửa lại Mã hàng hoặc Mã vạch.`,
+      canConfirmExistingProduct: false,
+    };
+  }
+
+  const matchedProduct = (skuMatch ?? barcodeMatch)!;
+  const matchedCatalogSku = matchedProduct.sku.trim().toUpperCase();
+  const matchedCatalogBarcode = (matchedProduct.barcode ?? '').trim();
+  const normCatalogBarcode = matchedCatalogBarcode.toLowerCase();
+  const normCatalogName = normalizePurchaseNameForCompare(matchedProduct.name);
+
+  const nameDiffers = Boolean(normName && normName !== normCatalogName);
+  const skuDiffers = Boolean(cleanSku && cleanSku !== matchedCatalogSku);
+  const barcodeDiffers = Boolean(
+    normBarcode && normCatalogBarcode && normBarcode !== normCatalogBarcode,
+  );
+
+  if (skuDiffers && !rawItem.identityConfirmed) {
+    return {
+      isNewProduct: false,
+      matchedProduct,
+      secondaryMatchedProduct: null,
+      cleanSku,
+      cleanBarcode,
+      cleanName,
+      hasCatalogConflict: true,
+      conflictReason: 'sku_mismatch_for_existing_barcode',
+      conflictMessage: `Mã vạch "${cleanBarcode}" đã thuộc về "${matchedProduct.name}" (Mã hàng: ${matchedCatalogSku}) trong kho, nhưng đang nhập Mã hàng "${cleanSku}"${nameDiffers ? ` và Tên "${cleanName}"` : ''}. Cần xác nhận lại hoặc sửa Mã vạch / Mã hàng.`,
+      canConfirmExistingProduct: true,
+    };
+  }
+
+  if (barcodeDiffers && !rawItem.identityConfirmed) {
+    return {
+      isNewProduct: false,
+      matchedProduct,
+      secondaryMatchedProduct: null,
+      cleanSku,
+      cleanBarcode,
+      cleanName,
+      hasCatalogConflict: true,
+      conflictReason: 'barcode_mismatch_for_existing_sku',
+      conflictMessage: `Mã hàng "${cleanSku}" đã thuộc về "${matchedProduct.name}" (Mã vạch kho: ${matchedCatalogBarcode}) nhưng đang nhập Mã vạch "${cleanBarcode}"${nameDiffers ? ` và Tên "${cleanName}"` : ''}. Cần xác nhận lại hoặc sửa Mã hàng / Mã vạch.`,
+      canConfirmExistingProduct: true,
+    };
+  }
+
+  if (nameDiffers && !rawItem.identityConfirmed) {
+    const codeLabel =
+      skuMatch && barcodeMatch
+        ? `Mã hàng "${cleanSku}" và Mã vạch "${cleanBarcode}"`
+        : skuMatch
+          ? `Mã hàng "${cleanSku}"`
+          : `Mã vạch "${cleanBarcode}"`;
+    return {
+      isNewProduct: false,
+      matchedProduct,
+      secondaryMatchedProduct: null,
+      cleanSku,
+      cleanBarcode,
+      cleanName,
+      hasCatalogConflict: true,
+      conflictReason: 'name_mismatch',
+      conflictMessage: `${codeLabel} trùng với "${matchedProduct.name}" trong kho, nhưng tên hàng đang nhập là "${cleanName}". Cần xác nhận lại, đổi tên hàng hoặc sửa mã hàng / mã vạch.`,
+      canConfirmExistingProduct: true,
+    };
+  }
+
+  return {
+    isNewProduct: false,
+    matchedProduct,
+    secondaryMatchedProduct: null,
+    cleanSku,
+    cleanBarcode,
+    cleanName,
+    hasCatalogConflict: false,
+    conflictReason: null,
+    conflictMessage: null,
+    canConfirmExistingProduct: true,
+  };
+}
+
+export function evaluatePurchaseDraftConflicts(
+  items: PurchaseOrderItem[],
+  products: Product[] = [],
+): PurchaseDraftConflictItem[] {
+  const conflicts: PurchaseDraftConflictItem[] = [];
+  const conflictRowSet = new Set<number>();
+
+  const identities = items.map((item) =>
+    resolvePurchaseItemIdentity(item, products),
+  );
+
+  // 1. Catalog conflicts (per row)
+  items.forEach((item, idx) => {
+    const cleanSku = (item.sku ?? '').trim();
+    const cleanBarcode = (item.barcode ?? item.newProductBarcode ?? '').trim();
+    const cleanName = (item.productName ?? '').trim();
+    const isBlankRow =
+      !item.productId &&
+      !item.isNewProduct &&
+      !cleanSku &&
+      !cleanBarcode &&
+      !cleanName;
+    if (isBlankRow) return;
+
+    const idRes = identities[idx];
+    if (idRes.hasCatalogConflict && idRes.conflictReason && idRes.conflictMessage) {
+      conflictRowSet.add(idx);
+      conflicts.push({
+        rowIndex: idx,
+        item,
+        reason: idRes.conflictReason,
+        message: idRes.conflictMessage,
+        matchedProduct: idRes.matchedProduct,
+        secondaryMatchedProduct: idRes.secondaryMatchedProduct,
+        peerRowIndex: null,
+        peerItem: null,
+        canConfirmExistingProduct: idRes.canConfirmExistingProduct,
+      });
+    }
+  });
+
+  // 2. Intra-PO conflicts between two rows in the same receipt
+  for (let i = 0; i < items.length; i += 1) {
+    if (conflictRowSet.has(i)) continue;
+    const itemI = items[i];
+    const idI = identities[i];
+    if (!idI.cleanSku && !idI.cleanBarcode && !idI.cleanName) continue;
+
+    for (let j = 0; j < i; j += 1) {
+      const itemJ = items[j];
+      const idJ = identities[j];
+      if (!idJ.cleanSku && !idJ.cleanBarcode && !idJ.cleanName) continue;
+
+      const sameSku = Boolean(idI.cleanSku && idJ.cleanSku && idI.cleanSku === idJ.cleanSku);
+      const sameBarcode = Boolean(
+        idI.cleanBarcode &&
+          idJ.cleanBarcode &&
+          idI.cleanBarcode.toLowerCase() === idJ.cleanBarcode.toLowerCase(),
+      );
+      if (!sameSku && !sameBarcode) continue;
+
+      const normNameI = normalizePurchaseNameForCompare(idI.cleanName);
+      const normNameJ = normalizePurchaseNameForCompare(idJ.cleanName);
+      const diffName = Boolean(normNameI && normNameJ && normNameI !== normNameJ);
+
+      const diffSku = Boolean(
+        idI.cleanSku && idJ.cleanSku && idI.cleanSku !== idJ.cleanSku,
+      );
+      const diffBarcode = Boolean(
+        idI.cleanBarcode &&
+          idJ.cleanBarcode &&
+          idI.cleanBarcode.toLowerCase() !== idJ.cleanBarcode.toLowerCase(),
+      );
+
+      if (diffName) {
+        const codeLabel =
+          sameSku && sameBarcode
+            ? `Mã hàng "${idI.cleanSku}" và Mã vạch "${idI.cleanBarcode}"`
+            : sameSku
+              ? `Mã hàng "${idI.cleanSku}"`
+              : `Mã vạch "${idI.cleanBarcode}"`;
+        conflictRowSet.add(i);
+        conflicts.push({
+          rowIndex: i,
+          item: itemI,
+          reason: 'po_duplicate_code_different_name',
+          message: `Dòng #${i + 1} (${idI.cleanName || 'Chưa nhập tên'}) trùng ${codeLabel} với dòng #${j + 1} (${idJ.cleanName || 'Chưa nhập tên'}) nhưng khác tên hàng. Cần đồng bộ tên hoặc sửa mã hàng / mã vạch.`,
+          matchedProduct: idI.matchedProduct ?? idJ.matchedProduct,
+          secondaryMatchedProduct: null,
+          peerRowIndex: j,
+          peerItem: itemJ,
+          canConfirmExistingProduct: Boolean(idI.matchedProduct ?? idJ.matchedProduct),
+        });
+        break;
+      }
+
+      if (diffSku || diffBarcode) {
+        conflictRowSet.add(i);
+        conflicts.push({
+          rowIndex: i,
+          item: itemI,
+          reason: 'po_duplicate_code_mismatch',
+          message: `Dòng #${i + 1} trùng ${sameSku ? `Mã hàng "${idI.cleanSku}"` : `Mã vạch "${idI.cleanBarcode}"`} với dòng #${j + 1} nhưng ${diffSku ? 'Mã hàng' : 'Mã vạch'} không khớp nhau.`,
+          matchedProduct: idI.matchedProduct ?? idJ.matchedProduct,
+          secondaryMatchedProduct: null,
+          peerRowIndex: j,
+          peerItem: itemJ,
+          canConfirmExistingProduct: Boolean(idI.matchedProduct ?? idJ.matchedProduct),
+        });
+        break;
+      }
+    }
+  }
+
+  return conflicts;
+}
+
 export function consolidatePurchaseOrderItems(
   items: PurchaseOrderItem[],
   products: Product[] = [],
 ): ConsolidatedPurchaseItemsResult {
   const productById = new Map<string, Product>();
   const productBySku = new Map<string, Product>();
+  const productByBarcode = new Map<string, Product>();
   for (const prod of products) {
     productById.set(prod.id, prod);
     if (prod.sku?.trim()) {
       productBySku.set(prod.sku.trim().toUpperCase(), prod);
+    }
+    if (prod.barcode?.trim()) {
+      productByBarcode.set(prod.barcode.trim().toLowerCase(), prod);
     }
   }
 
@@ -3168,9 +3637,17 @@ export function consolidatePurchaseOrderItems(
   items.forEach((rawItem, idx) => {
     const cleanId = (rawItem.productId ?? '').trim();
     const cleanSku = (rawItem.sku ?? '').trim().toUpperCase();
+    const normBarcode = (
+      rawItem.barcode ??
+      rawItem.newProductBarcode ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
     const matchedProduct =
       (cleanId ? productById.get(cleanId) : undefined) ??
-      (cleanSku ? productBySku.get(cleanSku) : undefined);
+      (cleanSku ? productBySku.get(cleanSku) : undefined) ??
+      (normBarcode ? productByBarcode.get(normBarcode) : undefined);
 
     const groupKey = matchedProduct
       ? `prod:${matchedProduct.id}`
@@ -3178,7 +3655,9 @@ export function consolidatePurchaseOrderItems(
         ? `id:${cleanId}`
         : cleanSku
           ? `sku:${cleanSku}`
-          : `row:${idx}`;
+          : normBarcode
+            ? `bc:${normBarcode}`
+            : `row:${idx}`;
 
     const existingGroupIdx = groupIndexByKey.get(groupKey);
     if (existingGroupIdx !== undefined) {
@@ -3202,9 +3681,17 @@ export function consolidatePurchaseOrderItems(
     const first = rows[0];
     const cleanId = (first.productId ?? '').trim();
     const cleanSku = (first.sku ?? '').trim().toUpperCase();
+    const normBarcode = (
+      first.barcode ??
+      first.newProductBarcode ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
     const matchedProduct =
       (cleanId ? productById.get(cleanId) : undefined) ??
-      (cleanSku ? productBySku.get(cleanSku) : undefined);
+      (cleanSku ? productBySku.get(cleanSku) : undefined) ??
+      (normBarcode ? productByBarcode.get(normBarcode) : undefined);
 
     const firstConv = Math.max(0.01, Number(first.conversionFactor) || 1);
     const firstUnitNorm = (first.unitLabel || '').trim().toLowerCase();
@@ -3238,10 +3725,15 @@ export function consolidatePurchaseOrderItems(
       const qty = Math.max(0, Number(row.quantity) || 0);
       const conv = Math.max(0.01, Number(row.conversionFactor) || 1);
       const unitCost = Math.max(0, Number(row.unitCost) || 0);
-      const discountAmt = Math.min(
-        unitCost,
-        Math.max(0, Number(row.discountAmount) || 0),
-      );
+      const rawDiscountAmt = Math.max(0, Number(row.discountAmount) || 0);
+      const rawDiscountPct = Math.min(100, Math.max(0, Number(row.discountPercent) || 0));
+      const resolvedRowDiscount =
+        rawDiscountAmt > 0
+          ? rawDiscountAmt
+          : rawDiscountPct > 0 && unitCost > 0
+            ? Number(((unitCost * rawDiscountPct) / 100).toFixed(2))
+            : 0;
+      const discountAmt = Math.min(unitCost, resolvedRowDiscount);
       totalTargetQty += allSamePack ? qty : qty * conv;
       totalGross += qty * unitCost;
       totalDiscount += qty * discountAmt;
@@ -3261,11 +3753,16 @@ export function consolidatePurchaseOrderItems(
     const totalNet = Math.max(0, totalGross - totalDiscount);
     const avgUnitCost =
       cleanTotalQty > 0 ? Number((totalGross / cleanTotalQty).toFixed(2)) : 0;
-    const avgNetUnitCost =
-      cleanTotalQty > 0 ? Number((totalNet / cleanTotalQty).toFixed(2)) : 0;
-    const avgDiscountAmount = Math.max(
+    const avgDiscountAmount =
+      cleanTotalQty > 0
+        ? Math.min(
+            avgUnitCost,
+            Number((totalDiscount / cleanTotalQty).toFixed(2)),
+          )
+        : 0;
+    const avgNetUnitCost = Math.max(
       0,
-      Number((avgUnitCost - avgNetUnitCost).toFixed(2)),
+      Number((avgUnitCost - avgDiscountAmount).toFixed(2)),
     );
     const avgDiscountPercent =
       avgUnitCost > 0
@@ -3275,11 +3772,29 @@ export function consolidatePurchaseOrderItems(
           )
         : 0;
 
+    const resolvedBarcode =
+      (
+        first.barcode ||
+        first.newProductBarcode ||
+        newProdSource?.barcode ||
+        newProdSource?.newProductBarcode ||
+        matchedProduct?.barcode ||
+        ''
+      ).trim() || undefined;
+    const resolvedIsNew = matchedProduct
+      ? false
+      : Boolean(newProdSource ?? first.isNewProduct);
+
     const mergedItem: PurchaseOrderItem = {
       ...(newProdSource ?? first),
       productId: matchedProduct?.id ?? first.productId,
       sku: matchedProduct?.sku ?? first.sku,
-      productName: matchedProduct?.name ?? first.productName,
+      barcode: resolvedBarcode,
+      newProductBarcode: resolvedIsNew ? resolvedBarcode : undefined,
+      productName:
+        matchedProduct && first.identityConfirmed && first.productName.trim()
+          ? first.productName.trim()
+          : matchedProduct?.name ?? first.productName,
       unitLabel: targetUnitLabel,
       conversionFactor: targetConversionFactor,
       quantity: cleanTotalQty,
@@ -3292,7 +3807,7 @@ export function consolidatePurchaseOrderItems(
           ? resolvedSellingPrice
           : matchedProduct?.price,
       lineTotal: Math.round(totalNet),
-      isNewProduct: matchedProduct ? false : Boolean(newProdSource ?? first.isNewProduct),
+      isNewProduct: resolvedIsNew,
     };
 
     consolidatedItems.push(mergedItem);
@@ -3445,5 +3960,208 @@ export function analyzePurchaseCompletionSummary(params: {
     itemsAnalysis,
   };
 }
+
+export function parsePurchaseIntegerInput(raw: unknown): number {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return 0;
+    return Math.max(0, Math.round(raw));
+  }
+  if (typeof raw === 'string') {
+    const digits = raw.replace(/[^\d]/g, '');
+    if (!digits) return 0;
+    const parsed = parseInt(digits, 10);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+  }
+  return 0;
+}
+
+export function resolvePurchaseRowOnProductSelect(params: {
+  currentRow: PurchaseOrderItem;
+  product: Product;
+  latestCostMap: Map<string, number>;
+}): PurchaseOrderItem {
+  const { currentRow, product, latestCostMap } = params;
+  const packOpts = getEffectivePurchasePackOptions(product);
+  const firstPack = packOpts[0] ?? {
+    label: product.baseUnit ?? product.unit ?? 'Cái',
+    factor: 1,
+  };
+  const conversionFactor = Math.max(0.01, firstPack.factor);
+  const qty = Math.max(1, Math.round(Number(currentRow.quantity) || 1));
+
+  const preserveManualCost =
+    Boolean(currentRow.manualUnitCost) && Number(currentRow.unitCost) > 0;
+  const baseCost = latestCostMap.get(product.id) ?? product.costPrice ?? 0;
+  const nextUnitCost = preserveManualCost
+    ? Math.max(0, Math.round(Number(currentRow.unitCost)))
+    : baseCost > 0
+      ? Math.round(baseCost * conversionFactor)
+      : 0;
+  const nextSellingPrice = Math.max(0, Math.round(Number(product.price) || 0));
+
+  const synced = syncDiscountFromPercent(
+    nextUnitCost,
+    currentRow.discountPercent || 0,
+  );
+  const { netUnitCost, lineTotal } = computePurchaseLineTotal(
+    qty,
+    nextUnitCost,
+    synced.discountAmount,
+  );
+
+  return {
+    ...currentRow,
+    productId: product.id,
+    sku: product.sku,
+    barcode: product.barcode ?? '',
+    newProductBarcode: undefined,
+    productName: product.name,
+    unitLabel: firstPack.label,
+    conversionFactor,
+    quantity: qty,
+    unitCost: nextUnitCost,
+    manualUnitCost: preserveManualCost,
+    discountPercent: synced.discountPercent,
+    discountAmount: synced.discountAmount,
+    netUnitCost,
+    sellingPrice: nextSellingPrice,
+    lineTotal,
+    isNewProduct: false,
+    identityConfirmed: false,
+  };
+}
+
+export const PURCHASE_DRAFTS_STORAGE_KEY = 'hl_purchase_order_drafts_v1';
+
+export interface PurchaseDraftSupplierFields {
+  name: string;
+  shortName: string;
+  taxCode: string;
+  phone: string;
+  address: string;
+  area: string;
+  paymentTerms: string;
+  bankAccount: string;
+  bankName: string;
+  email: string;
+  supplyCategory: string;
+  notes: string;
+}
+
+export interface PurchaseOrderDraft {
+  id: string;
+  poCode: string;
+  supplierMode: 'existing' | 'new';
+  selectedSupplierId: string;
+  newSupplier: PurchaseDraftSupplierFields;
+  note: string;
+  updateCostPrice: boolean;
+  items: PurchaseOrderItem[];
+  extraFees: ExtraFeeItem[];
+  paidAmountInput: string;
+  isPaidManual: boolean;
+  autoCreatePaymentVoucher: boolean;
+  purchasePaymentMethod: 'cash' | 'transfer';
+  customUomRows?: number[];
+  savedAtIso: string;
+}
+
+function getSafeStorage(
+  customStorage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+): Pick<Storage, 'getItem' | 'setItem'> | null {
+  if (customStorage) return customStorage;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage;
+  }
+  return null;
+}
+
+export function loadStoredPurchaseDrafts(
+  customStorage?: Pick<Storage, 'getItem'> | null,
+): PurchaseOrderDraft[] {
+  const storage =
+    customStorage ??
+    (typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage
+      : null);
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(PURCHASE_DRAFTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (entry): entry is PurchaseOrderDraft =>
+          Boolean(entry) &&
+          typeof entry === 'object' &&
+          typeof (entry as PurchaseOrderDraft).id === 'string' &&
+          Array.isArray((entry as PurchaseOrderDraft).items),
+      )
+      .sort((a, b) => Date.parse(b.savedAtIso) - Date.parse(a.savedAtIso));
+  } catch {
+    return [];
+  }
+}
+
+export function saveStoredPurchaseDrafts(
+  drafts: PurchaseOrderDraft[],
+  customStorage?: Pick<Storage, 'setItem'> | null,
+): void {
+  const storage =
+    customStorage ??
+    (typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage
+      : null);
+  if (!storage) return;
+  try {
+    storage.setItem(PURCHASE_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export function upsertPurchaseOrderDraft(
+  draftInput: Omit<PurchaseOrderDraft, 'id' | 'savedAtIso'> & {
+    id?: string;
+    savedAtIso?: string;
+  },
+  customStorage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+): { drafts: PurchaseOrderDraft[]; savedDraft: PurchaseOrderDraft } {
+  const storage = getSafeStorage(customStorage);
+  const existing = loadStoredPurchaseDrafts(storage);
+  const nowIso = draftInput.savedAtIso ?? new Date().toISOString();
+  const id =
+    draftInput.id && draftInput.id.trim()
+      ? draftInput.id.trim()
+      : `po-draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const savedDraft: PurchaseOrderDraft = {
+    ...draftInput,
+    id,
+    savedAtIso: nowIso,
+    extraFees: normalizeExtraFees(draftInput.extraFees),
+  };
+
+  const nextDrafts = [
+    savedDraft,
+    ...existing.filter((entry) => entry.id !== id),
+  ].sort((a, b) => Date.parse(b.savedAtIso) - Date.parse(a.savedAtIso));
+
+  saveStoredPurchaseDrafts(nextDrafts, storage);
+  return { drafts: nextDrafts, savedDraft };
+}
+
+export function removePurchaseOrderDraft(
+  draftId: string,
+  customStorage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+): PurchaseOrderDraft[] {
+  const storage = getSafeStorage(customStorage);
+  const existing = loadStoredPurchaseDrafts(storage);
+  const nextDrafts = existing.filter((entry) => entry.id !== draftId);
+  saveStoredPurchaseDrafts(nextDrafts, storage);
+  return nextDrafts;
+}
+
 
 

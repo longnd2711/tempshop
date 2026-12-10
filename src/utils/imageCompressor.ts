@@ -1,4 +1,5 @@
 import { buildProductImageFilename } from './imageSyncLogic';
+import { formatVnNumber } from './shopLogic';
 
 export interface CompressImageOptions {
   maxDimension?: number;
@@ -187,7 +188,12 @@ export async function compressImageToJpg(
 }
 
 export function formatFileSizeKb(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024) return `${formatVnNumber(bytes, { maximumFractionDigits: 0 })} B`;
+  if (bytes < 1024 * 1024) {
+    return `${formatVnNumber(Math.round(bytes / 1024), { maximumFractionDigits: 0 })} KB`;
+  }
+  return `${formatVnNumber(bytes / (1024 * 1024), {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })} MB`;
 }

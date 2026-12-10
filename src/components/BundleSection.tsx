@@ -1,7 +1,7 @@
 import { Check, Plus } from 'lucide-react';
 import { useState } from 'react';
 import type { BundlePack, Product } from '../types/shop';
-import { formatVnd } from '../utils/shopLogic';
+import { formatVnNumber, formatVnd } from '../utils/shopLogic';
 import { SafeImage } from './SafeImage';
 
 interface BundleSectionProps {
@@ -100,7 +100,7 @@ export function BundleSection({
                         >
                           <span className="leading-snug">{item.name}</span>
                           <span className="font-mono text-xs text-slate-500 whitespace-nowrap shrink-0 tabular-nums mt-0.5">
-                            x{item.quantity}
+                            x{formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}
                           </span>
                         </li>
                       ))}

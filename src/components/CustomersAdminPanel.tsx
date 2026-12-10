@@ -44,6 +44,7 @@ import {
   getOrderRemainingDebt,
 } from '../utils/adminLogic';
 import {
+  formatVnNumber,
   formatVnd,
   normalizeVietnameseText,
   resolveCustomerNameAndPhone,
@@ -653,12 +654,12 @@ export function CustomersAdminPanel({
         <div className="p-4 bg-white border border-slate-200 rounded-xl">
           <p className="text-xs font-medium text-slate-500">Tổng khách đã lưu</p>
           <p className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-            {stats.totalCustomers}
+            {formatVnNumber(stats.totalCustomers, { maximumFractionDigits: 0 })}
           </p>
         </div>
         <div className="p-4 bg-white border border-slate-200 rounded-xl">
           <p className="text-xs font-medium text-slate-500">
-            Tổng công nợ phải thu ({stats.debtCustomerCount} khách)
+            Tổng công nợ phải thu ({formatVnNumber(stats.debtCustomerCount, { maximumFractionDigits: 0 })} khách)
           </p>
           <p className="mt-1 font-display text-2xl font-bold text-rose-700 tabular-nums">
             {formatVnd(stats.totalDebt)}
@@ -1035,7 +1036,7 @@ export function CustomersAdminPanel({
                       </td>
                       <td className="py-3.5 px-4 text-center tabular-nums">
                         <span className="font-semibold text-slate-900">
-                          {c.totalOrders}
+                          {formatVnNumber(c.totalOrders, { maximumFractionDigits: 0 })}
                         </span>
                         {c.lastOrderAt && (
                           <p className="text-[11px] text-slate-400 mt-0.5">
@@ -1259,7 +1260,7 @@ export function CustomersAdminPanel({
                         <option key={tier.id} value={tier.id}>
                           {tier.name}
                           {tier.discountPercent > 0
-                            ? ` (-${tier.discountPercent}%)`
+                            ? ` (-${formatVnNumber(tier.discountPercent, { maximumFractionDigits: 2 })}%)`
                             : ''}
                         </option>
                       ))}
@@ -1643,7 +1644,7 @@ export function CustomersAdminPanel({
                   Toàn bộ đơn hàng và phiếu thu chi của các hồ sơ trùng sẽ tự động chuyển về hồ sơ chính được chọn bên dưới.
                 </p>
                 <p>
-                  Tổng hợp dự kiến: <strong>{mergeForm.combinedOrdersCount}</strong> đơn ·{' '}
+                  Tổng hợp dự kiến: <strong>{formatVnNumber(mergeForm.combinedOrdersCount, { maximumFractionDigits: 0 })}</strong> đơn ·{' '}
                   <strong>{formatVnd(mergeForm.combinedTotalSpent)}</strong>
                 </p>
               </div>
@@ -1680,7 +1681,7 @@ export function CustomersAdminPanel({
                         </span>
                       </span>
                       <span className="text-slate-600 tabular-nums">
-                        {c.totalOrders} đơn · {formatVnd(c.totalSpent)}
+                        {formatVnNumber(c.totalOrders, { maximumFractionDigits: 0 })} đơn · {formatVnd(c.totalSpent)}
                       </span>
                     </label>
                   ))}

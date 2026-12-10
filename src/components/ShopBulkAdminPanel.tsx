@@ -35,7 +35,7 @@ import {
   filterPurchaseOrdersForBulk,
 } from '../utils/adminLogic';
 import { isCashPaymentMethod } from '../utils/posLogic';
-import { formatVnd } from '../utils/shopLogic';
+import { formatVnNumber, formatVnd } from '../utils/shopLogic';
 import {
   sortRowsByMultiColumns,
   toggleMultiSort,
@@ -1257,7 +1257,7 @@ export function ShopBulkAdminPanel({
                           {customer.defaultAddress || '—'}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
-                          {customer.totalOrders}
+                          {formatVnNumber(customer.totalOrders, { maximumFractionDigits: 0 })}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-900">
                           {formatVnd(customer.totalSpent)}
@@ -1377,11 +1377,13 @@ export function ShopBulkAdminPanel({
                               {line.productName}
                             </p>
                             <p className="text-[11px] font-mono text-slate-500">
-                              {line.sku} · {line.affectedDocCount} chứng từ
+                              {line.sku} · {formatVnNumber(line.affectedDocCount, { maximumFractionDigits: 0 })} chứng từ
                             </p>
                           </div>
                           <div className="text-right font-mono tabular-nums shrink-0">
-                            <span className="text-slate-500">{line.currentStock}</span>
+                            <span className="text-slate-500">
+                              {formatVnNumber(line.currentStock, { maximumFractionDigits: 2 })}
+                            </span>
                             <span
                               className={`mx-1.5 font-bold ${
                                 line.deltaQty >= 0
@@ -1390,11 +1392,11 @@ export function ShopBulkAdminPanel({
                               }`}
                             >
                               {line.deltaQty >= 0
-                                ? `+${line.deltaQty}`
-                                : `${line.deltaQty}`}
+                                ? `+${formatVnNumber(line.deltaQty, { maximumFractionDigits: 2 })}`
+                                : formatVnNumber(line.deltaQty, { maximumFractionDigits: 2 })}
                             </span>
                             <span className="font-bold text-slate-900">
-                              → {line.projectedStock} {line.unit}
+                              → {formatVnNumber(line.projectedStock, { maximumFractionDigits: 2 })} {line.unit}
                             </span>
                           </div>
                         </div>
