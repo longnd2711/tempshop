@@ -969,17 +969,22 @@ export function formatOrderCustomerSlug(customerName?: string | null): string {
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/đ/g, 'd')
     .replace(/Đ/g, 'D')
-    .replace(/[^a-zA-Z0-9\s_-]+/g, ' ')
-    .trim()
-    .replace(/\s+/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
+    .replace(/[^a-zA-Z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function stripOrderCodeCustomerSuffix(orderCode: string): string {
   const trimmed = (orderCode ?? '').trim();
   const dashIdx = trimmed.indexOf(' - ');
-  return dashIdx >= 0 ? trimmed.slice(0, dashIdx).trim() : trimmed;
+  if (dashIdx >= 0) {
+    return trimmed.slice(0, dashIdx).trim();
+  }
+  const minuteMatch = trimmed.match(/^(D\d[0-9AB]\d{6}(?:-\d+)?)(?:\s+.*)?$/i);
+  if (minuteMatch?.[1]) {
+    return minuteMatch[1].toUpperCase();
+  }
+  return trimmed;
 }
 
 export function applyCustomerNameToOrderCode(
@@ -989,7 +994,7 @@ export function applyCustomerNameToOrderCode(
   const base = stripOrderCodeCustomerSuffix(orderCode);
   if (!base) return '';
   const slug = formatOrderCustomerSlug(customerName);
-  return slug ? `${base} - ${slug}` : base;
+  return slug ? `${base} ${slug}` : base;
 }
 
 export function getNextDailyOrderSequence(
@@ -1074,16 +1079,62 @@ export function getNextDailyOrderSequence(
 
 export function generateOrderCode(
   now: Date = new Date(),
-  dailySequence: number = 1,
+  _dailySequence: number = 1,
   customerName?: string | null,
 ): string {
   const yearDigit = String(now.getFullYear()).slice(-1);
   const monthCode = encodeOrderMonthCode(now.getMonth() + 1);
   const dd = String(now.getDate()).padStart(2, '0');
-  const seq = encodeRfc4648Base32(dailySequence, 2);
-  const base = `D${yearDigit}${monthCode}${dd}${seq}`;
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const base = `D${yearDigit}${monthCode}${dd}${hh}${mm}`;
   const slug = formatOrderCustomerSlug(customerName);
-  return slug ? `${base} - ${slug}` : base;
+  return slug ? `${base} ${slug}` : base;
+}
+
+export function generateUniqueOrderCode(
+  now: Date = new Date(),
+  existingOrderCodes: string[] = [],
+  customerName?: string | null,
+): string {
+  const takenFullCodes = new Set<string>();
+  const takenBaseCodes = new Set<string>();
+  for (const raw of existingOrderCodes) {
+    const clean = (raw ?? '').trim().toUpperCase();
+    if (!clean) continue;
+    takenFullCodes.add(clean);
+    const base = stripOrderCodeCustomerSuffix(clean).toUpperCase();
+    if (base) takenBaseCodes.add(base);
+  }
+
+  const baseTime = now.getTime();
+  for (let minuteOffset = 0; minuteOffset < 720; minuteOffset += 1) {
+    const candidateDate = new Date(baseTime + minuteOffset * 60_000);
+    const candidate = generateOrderCode(candidateDate, 1, customerName);
+    const candidateBase = stripOrderCodeCustomerSuffix(candidate).toUpperCase();
+    if (
+      !takenFullCodes.has(candidate.toUpperCase()) &&
+      !takenBaseCodes.has(candidateBase)
+    ) {
+      return candidate;
+    }
+  }
+
+  const base = generateOrderCode(now, 1);
+  const slug = formatOrderCustomerSlug(customerName);
+  let suffix = 2;
+  while (suffix < 10000) {
+    const candidateBase = `${base}-${suffix}`.toUpperCase();
+    const candidate = slug ? `${base}-${suffix} ${slug}` : `${base}-${suffix}`;
+    if (
+      !takenFullCodes.has(candidate.toUpperCase()) &&
+      !takenBaseCodes.has(candidateBase)
+    ) {
+      return candidate;
+    }
+    suffix += 1;
+  }
+  return generateOrderCode(now, 1, customerName);
 }
 
 export const GUEST_CHECKOUT_STORAGE_KEY = 'vpp_huong_long_guest_checkout_v1';
@@ -1429,3 +1480,113 @@ export function customerPhoneMatchesQuery(
   const queryTokens = splitPhoneTokens(cleanQuery);
   return queryTokens.some((qt) => custTokens.includes(qt));
 }
+
+const VN_SHORT_WEEKDAYS = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'] as const;
+
+function pad2Digits(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+export function resolveValidDate(input: Date | string | number): Date | null {
+  if (input instanceof Date) {
+    return Number.isNaN(input.getTime()) ? null : input;
+  }
+  if (typeof input === 'number') {
+    const d = new Date(input);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const raw = String(input ?? '').trim();
+  if (!raw) return null;
+
+  // Legacy "DD/MM/YYYY, HH:mm" or "HH:mm DD/MM/YYYY" (must run BEFORE Date.parse so 5/2/2026 isn't misread as May 2)
+  const vnMatch = raw.match(
+    /(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[\s,]+(\d{1,2}):(\d{2}))?/,
+  );
+  if (vnMatch) {
+    const day = Number(vnMatch[1]);
+    const month = Number(vnMatch[2]) - 1;
+    const year = Number(vnMatch[3]);
+    const timeBefore = raw.match(/^(\d{1,2}):(\d{2})\s+\d{1,2}\//);
+    const hour = timeBefore
+      ? Number(timeBefore[1])
+      : vnMatch[4]
+        ? Number(vnMatch[4])
+        : 0;
+    const minute = timeBefore
+      ? Number(timeBefore[2])
+      : vnMatch[5]
+        ? Number(vnMatch[5])
+        : 0;
+    const d = new Date(year, month, day, hour, minute, 0, 0);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  // Format "tMM/DD [T2..CN] [HH:mm]"
+  const compactMatch = raw.match(
+    /^t(\d{1,2})\/(\d{1,2})(?:\s+(?:CN|T[2-7]))?(?:\s+(\d{1,2}):(\d{2}))?/i,
+  );
+  if (compactMatch) {
+    const nowYear = new Date().getFullYear();
+    const month = Number(compactMatch[1]) - 1;
+    const day = Number(compactMatch[2]);
+    const hour = compactMatch[3] ? Number(compactMatch[3]) : 0;
+    const minute = compactMatch[4] ? Number(compactMatch[4]) : 0;
+    const d = new Date(nowYear, month, day, hour, minute, 0, 0);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  const isoTime = Date.parse(raw);
+  if (!Number.isNaN(isoTime)) {
+    return new Date(isoTime);
+  }
+
+  return null;
+}
+
+export function formatShortMonthDay(input: Date | string | number): string {
+  const d = resolveValidDate(input);
+  if (!d) return typeof input === 'string' ? input : '';
+  return `t${pad2Digits(d.getMonth() + 1)}/${pad2Digits(d.getDate())}`;
+}
+
+export function formatDateWithWeekday(input: Date | string | number): string {
+  const d = resolveValidDate(input);
+  if (!d) return typeof input === 'string' ? input : '';
+  const weekday = VN_SHORT_WEEKDAYS[d.getDay()] ?? '';
+  return `t${pad2Digits(d.getMonth() + 1)}/${pad2Digits(d.getDate())} ${weekday}`;
+}
+
+export function formatDateTime24hWithWeekday(
+  input: Date | string | number,
+): string {
+  const d = resolveValidDate(input);
+  if (!d) return typeof input === 'string' ? input : '';
+  const weekday = VN_SHORT_WEEKDAYS[d.getDay()] ?? '';
+  const hh = pad2Digits(d.getHours());
+  const min = pad2Digits(d.getMinutes());
+  return `t${pad2Digits(d.getMonth() + 1)}/${pad2Digits(d.getDate())} ${weekday} ${hh}:${min}`;
+}
+
+export function formatDisplayDateTime(
+  isoString?: unknown,
+  fallbackDisplay?: string,
+): string {
+  if (typeof isoString === 'string' && isoString.trim()) {
+    const parsed = resolveValidDate(isoString);
+    if (parsed) {
+      return formatDateTime24hWithWeekday(parsed);
+    }
+    return isoString;
+  }
+  const cleanFallback = (fallbackDisplay ?? '').trim();
+  if (!cleanFallback) return '';
+  const parsedFallback = resolveValidDate(cleanFallback);
+  if (parsedFallback) {
+    const hasTime = /\d{1,2}:\d{2}/.test(cleanFallback);
+    return hasTime
+      ? formatDateTime24hWithWeekday(parsedFallback)
+      : formatDateWithWeekday(parsedFallback);
+  }
+  return cleanFallback;
+}
+

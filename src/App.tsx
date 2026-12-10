@@ -11,6 +11,7 @@ import { ProductModal } from './components/ProductModal';
 import { StoreInfoSection } from './components/StoreInfoSection';
 import { PRODUCTS } from './data/catalog';
 import {
+  createCashVoucherInSupabase,
   createWholesaleOrderInSupabase,
   fetchAdminCategories,
   fetchAdminCustomers,
@@ -31,8 +32,12 @@ import {
   bulkDeleteOrdersAutoStockInSupabase,
   bulkUpdateOrdersInSupabase,
   createOrderInSupabase,
+  fetchDeletedOrdersFromSupabase,
   fetchOrdersFromSupabase,
+  loadStoredDeletedOrders,
   loadStoredOrders,
+  restoreDeletedOrderInSupabase,
+  saveStoredDeletedOrders,
   saveStoredOrders,
   updateOrderInSupabase,
   updateOrderStatusInSupabase,
@@ -44,6 +49,7 @@ import {
   loadCachedCatalog,
   saveCachedCatalog,
 } from './lib/supabaseProducts';
+import { subscribeToLoggedInRealtimeChanges } from './lib/supabaseRealtime';
 import {
   fetchShopSettingsFromSupabase,
   loadCachedShopSettings,
@@ -57,6 +63,7 @@ import type {
   CategoryId,
   CategoryNode,
   CustomerRecord,
+  DeletedOrderRecord,
   DeliveryMethod,
   OrderLifecycleStatus,
   OrderRecord,
@@ -71,12 +78,26 @@ import type {
   UserProfileRecord,
 } from './types/shop';
 import {
+  buildMergedUnpaidOrder,
+  canDeleteOrdersForRole,
   canManageInventory,
   canManageUsers,
+  canRestoreDeletedOrdersForRole,
+  canRoleRunBulkOrderAction,
+  getCustomerMergeableUnpaidOrders,
+  getOrderPermissionLockReason,
+  getOrderStatusTransitionError,
+  normalizeOrderVoucherPaymentMethod,
   parseAdminRouteFromHash,
   resolveAllowedAdminTab,
+  scrubOrderCostPricesForRole,
+  scrubProductCostPricesForRole,
 } from './utils/adminLogic';
 import { deriveOrderLifecycleStatus } from './utils/posLogic';
+import {
+  applyRealtimeOrderRowPatch,
+  type RealtimeSyncDomain,
+} from './utils/realtimeLogic';
 import {
   calculateCartSummary,
   clampCartQuantity,
@@ -138,6 +159,8 @@ export default function App() {
   );
 
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
+  const adminUserRef = useRef<AdminUser | null>(adminUser);
+  adminUserRef.current = adminUser;
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
 
   const [orders, setOrders] = useState<OrderRecord[]>(loadStoredOrders);
@@ -145,6 +168,10 @@ export default function App() {
   const [ordersNotice, setOrdersNotice] = useState<string | undefined>(
     undefined,
   );
+  const [deletedOrders, setDeletedOrders] = useState<DeletedOrderRecord[]>(
+    loadStoredDeletedOrders,
+  );
+  const [isLoadingDeletedOrders, setIsLoadingDeletedOrders] = useState(false);
 
   const [customers, setCustomers] = useState<CustomerRecord[]>([]);
   const [isLoadingCustomers, setIsLoadingCustomers] = useState(false);
@@ -296,30 +323,80 @@ export default function App() {
     }
   }, []);
 
-  const syncOrders = useCallback(async () => {
-    setIsLoadingOrders(true);
-    try {
-      const result = await fetchOrdersFromSupabase();
-      setOrders(result.orders);
-      setOrdersNotice(result.errorMessage);
-    } finally {
-      setIsLoadingOrders(false);
-    }
-  }, []);
+  const syncOrders = useCallback(
+    async (
+      roleOverride?: AdminUser['role'],
+      options?: { silent?: boolean },
+    ) => {
+      const showSpinner = !options?.silent;
+      if (showSpinner) {
+        setIsLoadingOrders(true);
+      }
+      try {
+        const effectiveRole = roleOverride ?? adminUserRef.current?.role;
+        const result = await fetchOrdersFromSupabase(effectiveRole);
+        setOrders(
+          effectiveRole
+            ? scrubOrderCostPricesForRole(result.orders, effectiveRole)
+            : result.orders,
+        );
+        setOrdersNotice(result.errorMessage);
+      } finally {
+        if (showSpinner) {
+          setIsLoadingOrders(false);
+        }
+      }
+    },
+    [],
+  );
 
-  const syncCustomers = useCallback(async () => {
-    setIsLoadingCustomers(true);
+  const syncDeletedOrders = useCallback(
+    async (
+      roleOverride?: AdminUser['role'],
+      options?: { silent?: boolean },
+    ) => {
+      const effectiveRole = roleOverride ?? adminUserRef.current?.role;
+      if (!canRestoreDeletedOrdersForRole(effectiveRole)) {
+        setDeletedOrders([]);
+        return;
+      }
+      const showSpinner = !options?.silent;
+      if (showSpinner) {
+        setIsLoadingDeletedOrders(true);
+      }
+      try {
+        const result = await fetchDeletedOrdersFromSupabase();
+        setDeletedOrders(result.deletedOrders);
+      } finally {
+        if (showSpinner) {
+          setIsLoadingDeletedOrders(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const syncCustomers = useCallback(async (options?: { silent?: boolean }) => {
+    const showSpinner = !options?.silent;
+    if (showSpinner) {
+      setIsLoadingCustomers(true);
+    }
     try {
       const res = await fetchAdminCustomers();
       setCustomers(res.customers);
       setCustomersNotice(res.errorMessage);
     } finally {
-      setIsLoadingCustomers(false);
+      if (showSpinner) {
+        setIsLoadingCustomers(false);
+      }
     }
   }, []);
 
-  const syncAdminInventory = useCallback(async () => {
-    setIsLoadingAdminProducts(true);
+  const syncAdminInventory = useCallback(async (options?: { silent?: boolean }) => {
+    const showSpinner = !options?.silent;
+    if (showSpinner) {
+      setIsLoadingAdminProducts(true);
+    }
     try {
       const catRes = await fetchAdminCategories();
       setAdminCategories(catRes.categories);
@@ -328,7 +405,9 @@ export default function App() {
       setAdminProducts(prodRes.products);
       setAdminProductsNotice(prodRes.errorMessage ?? catRes.errorMessage);
     } finally {
-      setIsLoadingAdminProducts(false);
+      if (showSpinner) {
+        setIsLoadingAdminProducts(false);
+      }
     }
   }, []);
 
@@ -355,16 +434,33 @@ export default function App() {
     }
   }, []);
 
-  const syncCashVouchers = useCallback(async () => {
-    setIsLoadingCashbook(true);
-    try {
-      const res = await fetchCashVouchers();
-      setCashVouchers(res.vouchers);
-      setCashbookNotice(res.errorMessage);
-    } finally {
-      setIsLoadingCashbook(false);
-    }
-  }, []);
+  const syncCashVouchers = useCallback(
+    async (
+      roleOverride?: AdminUser['role'],
+      emailOverride?: string | null,
+      options?: { silent?: boolean },
+    ) => {
+      const showSpinner = !options?.silent;
+      if (showSpinner) {
+        setIsLoadingCashbook(true);
+      }
+      try {
+        const effectiveRole = roleOverride ?? adminUserRef.current?.role;
+        const effectiveEmail =
+          emailOverride !== undefined
+            ? emailOverride
+            : adminUserRef.current?.email;
+        const res = await fetchCashVouchers(effectiveRole, effectiveEmail);
+        setCashVouchers(res.vouchers);
+        setCashbookNotice(res.errorMessage);
+      } finally {
+        if (showSpinner) {
+          setIsLoadingCashbook(false);
+        }
+      }
+    },
+    [],
+  );
 
   const syncAdminUsers = useCallback(async () => {
     setIsLoadingUsers(true);
@@ -404,13 +500,20 @@ export default function App() {
         setAdminUsers([]);
         setPriceTiers([]);
         setProductTierPrices([]);
+        setDeletedOrders([]);
         return;
       }
 
+      const canViewDeleted = canRestoreDeletedOrdersForRole(user.role);
+      if (!canViewDeleted) {
+        setDeletedOrders([]);
+      }
+
       await Promise.all([
-        syncOrders(),
+        syncOrders(user.role),
+        ...(canViewDeleted ? [syncDeletedOrders(user.role)] : []),
         syncCustomers(),
-        syncCashVouchers(),
+        syncCashVouchers(user.role, user.email),
         syncPriceTiers(),
       ]);
       const inventoryAllowed = canManageInventory(user.role);
@@ -441,6 +544,7 @@ export default function App() {
       syncAdminUsers,
       syncCashVouchers,
       syncCustomers,
+      syncDeletedOrders,
       syncOrders,
       syncPriceTiers,
       syncPurchaseOrders,
@@ -500,6 +604,89 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
     };
   }, [adminUser, initialCache, syncAuthorizedDataForUser, syncCatalog]);
+
+  useEffect(() => {
+    if (!adminUser) return;
+
+    const role = adminUser.role;
+    const email = adminUser.email;
+
+    const syncDomains = (domains: Set<RealtimeSyncDomain>) => {
+      if (domains.has('orders')) {
+        void syncOrders(role, { silent: true });
+      }
+      if (domains.has('deletedOrders') && canRestoreDeletedOrdersForRole(role)) {
+        void syncDeletedOrders(role, { silent: true });
+      }
+      if (domains.has('customers')) {
+        void syncCustomers({ silent: true });
+      }
+      if (domains.has('cashVouchers')) {
+        void syncCashVouchers(role, email, { silent: true });
+      }
+      if (domains.has('catalog')) {
+        void syncCatalog(false);
+      }
+      if (domains.has('adminInventory') && canManageInventory(role)) {
+        void syncAdminInventory({ silent: true });
+      }
+    };
+
+    const syncAllSilent = () => {
+      syncDomains(
+        new Set<RealtimeSyncDomain>([
+          'orders',
+          ...(canRestoreDeletedOrdersForRole(role)
+            ? (['deletedOrders'] as const)
+            : []),
+          'customers',
+          'cashVouchers',
+          'catalog',
+          ...(canManageInventory(role) ? (['adminInventory'] as const) : []),
+        ]),
+      );
+    };
+
+    const unsubscribe = subscribeToLoggedInRealtimeChanges({
+      userRole: role,
+      onOrderRealtimePatch: (patch) => {
+        setOrders((prev) => {
+          const next = applyRealtimeOrderRowPatch(prev, patch);
+          if (next !== prev) {
+            saveStoredOrders(next);
+          }
+          return next;
+        });
+      },
+      onDomainsChanged: syncDomains,
+      onReconnectSync: syncAllSilent,
+    });
+
+    let lastVisibilitySyncAt = 0;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        const nowMs = Date.now();
+        if (nowMs - lastVisibilitySyncAt > 3000) {
+          lastVisibilitySyncAt = nowMs;
+          syncAllSilent();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unsubscribe();
+    };
+  }, [
+    adminUser,
+    syncAdminInventory,
+    syncCashVouchers,
+    syncCatalog,
+    syncCustomers,
+    syncDeletedOrders,
+    syncOrders,
+  ]);
 
   useEffect(() => {
     try {
@@ -668,6 +855,30 @@ export default function App() {
   const handleUpdateOrder = async (
     order: OrderRecord,
   ): Promise<{ synced: boolean; order?: OrderRecord; errorMessage?: string }> => {
+    const existingOrder =
+      orders.find(
+        (o) =>
+          (order.id && o.id === order.id) || o.orderCode === order.orderCode,
+      ) ?? order;
+    const permissionError = getOrderStatusTransitionError(
+      adminUser?.role,
+      existingOrder,
+      {
+        isConfirmed: order.isConfirmed,
+        isDelivered: order.isDelivered,
+        isPaid: order.isPaid,
+        status: order.status,
+      },
+    );
+    if (permissionError) {
+      setOrdersNotice(permissionError);
+      return {
+        synced: false,
+        order: existingOrder,
+        errorMessage: permissionError,
+      };
+    }
+
     setOrders((prev) => {
       const exists = prev.some(
         (o) =>
@@ -747,6 +958,14 @@ export default function App() {
       isPaid: order.isPaid,
       currentStatus: order.status,
     });
+    const permError = getOrderStatusTransitionError(adminUser?.role, order, {
+      isConfirmed: nextConfirmed,
+      status: nextStatus,
+    });
+    if (permError) {
+      setOrdersNotice(permError);
+      return;
+    }
 
     setOrders((prev) => {
       const actorEmail = adminUser?.email ?? '';
@@ -788,6 +1007,15 @@ export default function App() {
       isPaid: nextPaid,
       currentStatus: order.status,
     });
+    const permError = getOrderStatusTransitionError(adminUser?.role, order, {
+      isPaid: nextPaid,
+      isConfirmed: nextConfirmed,
+      status: nextStatus,
+    });
+    if (permError) {
+      setOrdersNotice(permError);
+      return;
+    }
 
     setOrders((prev) => {
       const actorEmail = adminUser?.email ?? '';
@@ -841,6 +1069,15 @@ export default function App() {
       isPaid: order.isPaid,
       currentStatus: order.status,
     });
+    const permError = getOrderStatusTransitionError(adminUser?.role, order, {
+      isDelivered: nextDelivered,
+      isConfirmed: nextConfirmed,
+      status: nextStatus,
+    });
+    if (permError) {
+      setOrdersNotice(permError);
+      return;
+    }
 
     setOrders((prev) => {
       const actorEmail = adminUser?.email ?? '';
@@ -897,6 +1134,22 @@ export default function App() {
   ): Promise<{ ok: boolean; errorMessage?: string }> => {
     if (targetOrders.length === 0) {
       return { ok: false, errorMessage: 'Chưa chọn đơn hàng nào.' };
+    }
+    if (!canRoleRunBulkOrderAction(adminUser?.role, action)) {
+      const errMsg =
+        'Nhân viên không có quyền thực hiện thao tác hàng loạt này. Chỉ Quản lý hoặc Quản trị viên mới được phép.';
+      setOrdersNotice(errMsg);
+      return { ok: false, errorMessage: errMsg };
+    }
+    if (adminUser?.role === 'staff') {
+      for (const target of targetOrders) {
+        const lockReason = getOrderPermissionLockReason('staff', target);
+        if (lockReason) {
+          const msg = `Không thể cập nhật đơn ${target.orderCode}: ${lockReason}`;
+          setOrdersNotice(msg);
+          return { ok: false, errorMessage: msg };
+        }
+      }
     }
     const res = await bulkUpdateOrdersInSupabase(targetOrders, action, meta);
     if (!res.ok) {
@@ -1076,6 +1329,15 @@ export default function App() {
     adjustedProductCount: number;
     errorMessage?: string;
   }> => {
+    if (!canDeleteOrdersForRole(adminUser?.role)) {
+      return {
+        ok: false,
+        deletedCount: 0,
+        adjustedProductCount: 0,
+        errorMessage:
+          'Chỉ Quản lý hoặc Quản trị viên mới có quyền xóa đơn hàng.',
+      };
+    }
     if (targetOrders.length === 0) {
       return {
         ok: false,
@@ -1099,10 +1361,14 @@ export default function App() {
       saveStoredOrders(next);
       return next;
     });
+    setDeletedOrders(loadStoredDeletedOrders());
 
     if (adminUser) {
       await Promise.all([
         syncOrders(),
+        ...(canRestoreDeletedOrdersForRole(adminUser.role)
+          ? [syncDeletedOrders()]
+          : []),
         syncCatalog(false),
         syncCustomers(),
         syncCashVouchers(),
@@ -1113,6 +1379,169 @@ export default function App() {
       ok: true,
       deletedCount: res.deletedCount,
       adjustedProductCount: res.adjustedProductCount,
+    };
+  };
+
+  const handleRestoreDeletedOrder = async (
+    deletedOrder: DeletedOrderRecord,
+  ): Promise<{
+    ok: boolean;
+    restoredOrder?: OrderRecord;
+    errorMessage?: string;
+  }> => {
+    if (!canRestoreDeletedOrdersForRole(adminUser?.role)) {
+      return {
+        ok: false,
+        errorMessage:
+          'Chỉ Quản lý hoặc Quản trị viên mới có quyền khôi phục đơn hàng đã xóa.',
+      };
+    }
+    const res = await restoreDeletedOrderInSupabase(deletedOrder);
+    if (!res.ok || !res.restoredOrder) {
+      return res;
+    }
+
+    const restored = res.restoredOrder;
+    setDeletedOrders((prev) => {
+      const next = prev.filter((entry) => entry.id !== deletedOrder.id);
+      saveStoredDeletedOrders(next);
+      return next;
+    });
+    setOrders((prev) => {
+      const next = [
+        restored,
+        ...prev.filter(
+          (o) =>
+            (restored.id ? o.id !== restored.id : true) &&
+            o.orderCode !== restored.orderCode,
+        ),
+      ];
+      saveStoredOrders(next);
+      return next;
+    });
+
+    if (adminUser) {
+      await Promise.all([
+        syncOrders(),
+        syncDeletedOrders(),
+        syncCatalog(false),
+        syncCustomers(),
+        syncCashVouchers(),
+        ...(canManageInventory(adminUser.role) ? [syncAdminInventory()] : []),
+      ]);
+    }
+    return { ok: true, restoredOrder: restored };
+  };
+
+  const handleMergeCustomerUnpaidOrders = async (
+    customer: CustomerRecord,
+    sourceOrders: OrderRecord[],
+  ): Promise<{
+    ok: boolean;
+    mergedOrder?: OrderRecord;
+    deletedCount?: number;
+    errorMessage?: string;
+  }> => {
+    if (!canDeleteOrdersForRole(adminUser?.role)) {
+      return {
+        ok: false,
+        errorMessage:
+          'Chỉ Quản lý hoặc Quản trị viên mới có quyền gộp đơn chưa thanh toán và xóa đơn cũ.',
+      };
+    }
+
+    const mergeable = getCustomerMergeableUnpaidOrders(sourceOrders, customer);
+    if (mergeable.length < 2) {
+      return {
+        ok: false,
+        errorMessage: 'Cần ít nhất 2 đơn chưa thanh toán để thực hiện gộp đơn.',
+      };
+    }
+
+    const { order: mergedOrderDraft, paidAmountAlready } =
+      buildMergedUnpaidOrder({
+        customer,
+        sourceOrders: mergeable,
+        existingOrderCodes: orders.map((o) => o.orderCode),
+      });
+
+    const createRes = await createOrderInSupabase(mergedOrderDraft);
+    if (!createRes.synced) {
+      return {
+        ok: false,
+        errorMessage:
+          createRes.errorMessage ||
+          'Không thể tạo đơn gộp mới trên Supabase. Các đơn cũ vẫn được giữ nguyên.',
+      };
+    }
+
+    const createdOrder = createRes.order;
+    const delRes = await bulkDeleteOrdersAutoStockInSupabase(mergeable);
+    if (!delRes.ok) {
+      if (adminUser) {
+        await Promise.all([syncOrders(), syncCatalog(false), syncCustomers()]);
+      }
+      return {
+        ok: false,
+        mergedOrder: createdOrder,
+        errorMessage: `Đã tạo đơn gộp ${createdOrder.orderCode} nhưng chưa xóa được các đơn cũ (${delRes.errorMessage ?? 'lỗi Supabase'}). Vui lòng kiểm tra lại danh sách đơn.`,
+      };
+    }
+
+    if (
+      paidAmountAlready > 0 &&
+      paidAmountAlready < createdOrder.total &&
+      createdOrder.id
+    ) {
+      const sourceCodes = mergeable.map((o) => o.orderCode).join(', ');
+      await createCashVoucherInSupabase({
+        voucherCode: `PT-${createdOrder.orderCode}`.slice(0, 40),
+        voucherType: 'receipt',
+        category: 'customer_debt',
+        amount: paidAmountAlready,
+        paymentMethod: normalizeOrderVoucherPaymentMethod(
+          createdOrder.paymentMethod,
+        ),
+        customerId: createdOrder.customerId ?? customer.id ?? null,
+        orderId: createdOrder.id,
+        relatedCode: createdOrder.orderCode,
+        counterpartyName: createdOrder.customerName,
+        note: `Chuyển tiền đã thanh toán từ các đơn gộp (${sourceCodes})`,
+      });
+    }
+
+    const deletedKeySet = new Set(mergeable.map((o) => o.id || o.orderCode));
+    setOrders((prev) => {
+      const next = [
+        createdOrder,
+        ...prev.filter(
+          (o) =>
+            !deletedKeySet.has(o.id || o.orderCode) &&
+            o.orderCode !== createdOrder.orderCode,
+        ),
+      ];
+      saveStoredOrders(next);
+      return next;
+    });
+    setDeletedOrders(loadStoredDeletedOrders());
+
+    if (adminUser) {
+      await Promise.all([
+        syncOrders(),
+        ...(canRestoreDeletedOrdersForRole(adminUser.role)
+          ? [syncDeletedOrders()]
+          : []),
+        syncCatalog(false),
+        syncCustomers(),
+        syncCashVouchers(),
+        ...(canManageInventory(adminUser.role) ? [syncAdminInventory()] : []),
+      ]);
+    }
+
+    return {
+      ok: true,
+      mergedOrder: createdOrder,
+      deletedCount: delRes.deletedCount,
     };
   };
 
@@ -1139,6 +1568,7 @@ export default function App() {
   const handleAdminSignOut = async () => {
     await signOutAdminUser();
     setAdminUser(null);
+    setDeletedOrders([]);
     setCustomers([]);
     setAdminCategories([]);
     setAdminProducts([]);
@@ -1228,6 +1658,7 @@ export default function App() {
   const handleRefreshBulkData = async () => {
     await Promise.all([
       syncOrders(),
+      syncDeletedOrders(),
       syncCustomers(),
       syncCashVouchers(),
       syncPurchaseOrders(),
@@ -1332,15 +1763,26 @@ export default function App() {
             onSignOut={handleAdminSignOut}
             onSelectTab={handleSelectAdminTab}
             onBackToShop={handleNavigateShop}
-            orders={orders}
+            orders={scrubOrderCostPricesForRole(orders, adminUser?.role)}
+            deletedOrders={
+              canRestoreDeletedOrdersForRole(adminUser?.role)
+                ? deletedOrders
+                : []
+            }
+            isLoadingDeletedOrders={isLoadingDeletedOrders}
             posProducts={
-              adminProducts.length > 0
+              canManageInventory(adminUser?.role) && adminProducts.length > 0
                 ? adminProducts.filter((p) => p.isActive !== false)
-                : catalogProducts
+                : scrubProductCostPricesForRole(catalogProducts, adminUser?.role)
             }
             isLoadingOrders={isLoadingOrders}
             ordersNotice={ordersNotice}
-            onRefreshOrders={() => void syncOrders()}
+            onRefreshOrders={() => {
+              void syncOrders();
+              if (canRestoreDeletedOrdersForRole(adminUser?.role)) {
+                void syncDeletedOrders();
+              }
+            }}
             onToggleOrderConfirm={(o) => void handleToggleConfirm(o)}
             onToggleOrderDelivered={(o) => void handleToggleDelivered(o)}
             onToggleOrderPaid={(o) => void handleTogglePaid(o)}
@@ -1348,10 +1790,14 @@ export default function App() {
             onUpdateOrder={handleUpdateOrder}
             onBulkUpdateOrders={handleBulkUpdateOrders}
             onBulkDeleteOrders={handleBulkDeleteOrders}
+            onRestoreDeletedOrder={handleRestoreDeletedOrder}
             customers={customers}
             isLoadingCustomers={isLoadingCustomers}
             customersNotice={customersNotice}
-            onRefreshCustomers={syncCustomers}
+            onRefreshCustomers={async () => {
+              await syncCustomers();
+            }}
+            onMergeCustomerUnpaidOrders={handleMergeCustomerUnpaidOrders}
             adminProducts={adminProducts}
             adminCategories={
               adminCategories.length > 0 ? adminCategories : categoryTree

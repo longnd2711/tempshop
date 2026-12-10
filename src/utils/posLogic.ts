@@ -2,6 +2,7 @@ import type {
   CartItem,
   CategoryNode,
   CustomerRecord,
+  DeletedOrderRecord,
   ExtraFeeItem,
   OrderLifecycleStatus,
   OrderRecord,
@@ -14,7 +15,9 @@ import {
   buildCategoryDescendantSet,
   buildCategorySidebarTree,
   extractCategories,
+  formatDateTime24hWithWeekday,
   generateOrderCode,
+  generateUniqueOrderCode,
   normalizeCategoryKey,
   normalizeVietnameseText,
   searchAndRankProducts,
@@ -250,12 +253,13 @@ export function createPosTabId(now: number = Date.now()): string {
 export function createNewPosTab(
   indexNumber: number = 1,
   now: Date = new Date(),
-  dailySequence: number = indexNumber,
+  _dailySequence: number = indexNumber,
+  existingOrderCodes: string[] = [],
 ): PosDraftTab {
   return {
     id: createPosTabId(now.getTime()),
     label: `Đơn ${indexNumber}`,
-    orderCode: generateOrderCode(now, dailySequence),
+    orderCode: generateUniqueOrderCode(now, existingOrderCodes),
     sourceOrderId: null,
     sourceOrderCode: null,
     items: [],
@@ -724,6 +728,18 @@ export function analyzePosQtyInputChange(
   return { kind: 'qty' };
 }
 
+export type PosPostAddTrigger =
+  | 'commit-pending'
+  | 'quick-add'
+  | 'chained-barcode-scan'
+  | 'switch-to-search';
+
+export function resolvePosPostAddFocusTarget(
+  trigger: PosPostAddTrigger,
+): 'search' | 'qty' {
+  return trigger === 'chained-barcode-scan' ? 'qty' : 'search';
+}
+
 export function buildOrderRecordFromPosTab(
   tab: PosDraftTab,
   options: {
@@ -774,13 +790,7 @@ export function buildOrderRecordFromPosTab(
     id: tab.sourceOrderId ?? undefined,
     orderCode: resolvedOrderCode,
     customerId: tab.customerId ?? null,
-    createdAt: now.toLocaleString('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }),
+    createdAt: formatDateTime24hWithWeekday(now),
     createdAtIso: tab.sourceOrderCode ? tab.createdAtIso || nowIso : nowIso,
     customerName: tab.customerName.trim() || 'Khách lẻ',
     phone: tab.phone.replace(/[\s.-]/g, '').trim(),
@@ -808,19 +818,138 @@ export function buildOrderRecordFromPosTab(
   };
 }
 
+export function buildCompletedPosOrderRecord(
+  order: OrderRecord,
+  paymentMethod: 'cash' | 'transfer',
+  now: Date = new Date(),
+): OrderRecord {
+  const nowIso = now.toISOString();
+  const totalAmount = Math.max(0, Math.round(Number(order.total) || 0));
+  return {
+    ...order,
+    deliveryMethod: order.deliveryMethod || 'delivery',
+    paymentMethod,
+    paidAmount: totalAmount,
+    status: 'completed',
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: true,
+    confirmedAt: order.confirmedAt || nowIso,
+    deliveredAt: order.deliveredAt || nowIso,
+    paidAt: nowIso,
+  };
+}
+
+export function resolvePosScannedProduct(
+  rawCode: string,
+  products: Product[],
+): { exact: Product | null; cleanedCode: string } {
+  const cleanedCode = rawCode.replace(/[\r\n]+/g, '').trim();
+  if (!cleanedCode) {
+    return { exact: null, cleanedCode: '' };
+  }
+  const exact = findExactProductByCode(products, cleanedCode);
+  return { exact, cleanedCode };
+}
+
+export function resolvePosListHighlightIndex(
+  currentIndex: number,
+  listLength: number,
+  direction: 'up' | 'down',
+  allowNone: boolean = false,
+): number {
+  if (listLength <= 0) return -1;
+  if (direction === 'down') {
+    if (currentIndex < 0) return 0;
+    return currentIndex + 1 >= listLength ? 0 : currentIndex + 1;
+  }
+  if (currentIndex < 0) {
+    return listLength - 1;
+  }
+  if (currentIndex === 0) {
+    return allowNone ? -1 : listLength - 1;
+  }
+  return currentIndex - 1;
+}
+
+export function resolvePosSearchEnterAction(params: {
+  query: string;
+  filteredProducts: Product[];
+  allProducts: Product[];
+  highlightedIndex: number;
+  hasUserNavigated: boolean;
+}): {
+  product: Product | null;
+  trigger: 'barcode-enter' | 'keyboard-enter';
+} {
+  const {
+    query,
+    filteredProducts,
+    allProducts,
+    highlightedIndex,
+    hasUserNavigated,
+  } = params;
+
+  const exact = findExactProductByCode(allProducts, query);
+  if (!hasUserNavigated && exact) {
+    return { product: exact, trigger: 'barcode-enter' };
+  }
+
+  if (
+    hasUserNavigated &&
+    highlightedIndex >= 0 &&
+    highlightedIndex < filteredProducts.length
+  ) {
+    return {
+      product: filteredProducts[highlightedIndex],
+      trigger: 'keyboard-enter',
+    };
+  }
+
+  if (exact) {
+    return { product: exact, trigger: 'barcode-enter' };
+  }
+
+  const fallback =
+    highlightedIndex >= 0 && highlightedIndex < filteredProducts.length
+      ? filteredProducts[highlightedIndex]
+      : query.trim()
+        ? filteredProducts[0] ?? null
+        : null;
+
+  return {
+    product: fallback,
+    trigger: 'keyboard-enter',
+  };
+}
+
+export function getRecentDeletedPosOrders(
+  deletedOrders: DeletedOrderRecord[],
+  limit: number = 5,
+): DeletedOrderRecord[] {
+  return [...deletedOrders]
+    .sort((a, b) => {
+      const timeA = Date.parse(a.deletedAtIso) || 0;
+      const timeB = Date.parse(b.deletedAtIso) || 0;
+      return timeB - timeA;
+    })
+    .slice(0, Math.max(1, limit));
+}
+
 export function closePosTab(
   tabs: PosDraftTab[],
   activeTabId: string,
   tabIdToClose: string,
   now: Date = new Date(),
   nextDailySequence: number = 1,
+  existingOrderCodes: string[] = [],
 ): {
   tabs: PosDraftTab[];
   activeTabId: string;
 } {
   const remaining = tabs.filter((tab) => tab.id !== tabIdToClose);
   if (remaining.length === 0) {
-    const fresh = createNewPosTab(1, now, nextDailySequence);
+    const fresh = createNewPosTab(1, now, nextDailySequence, existingOrderCodes);
     return { tabs: [fresh], activeTabId: fresh.id };
   }
 

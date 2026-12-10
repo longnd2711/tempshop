@@ -39,7 +39,8 @@ import {
 import { decodeWorkbookFromUpload, parseExcelNumber } from './purchaseExcelLogic';
 import {
   calculateCartSummary,
-  generateOrderCode,
+  formatDateTime24hWithWeekday,
+  generateUniqueOrderCode,
   normalizeCustomerPhoneInput,
   normalizeVietnameseText,
   resolveCustomerNameAndPhone,
@@ -1093,11 +1094,15 @@ export function parseOrdersImportWorkbook(
     if (!draft) {
       let resolvedCode = rawCode.trim();
       if (!resolvedCode || existingCodeSet.has(resolvedCode.toUpperCase())) {
-        let candidate = generateOrderCode(new Date(), seqOffset++);
-        while (existingCodeSet.has(candidate.toUpperCase())) {
-          candidate = generateOrderCode(new Date(), seqOffset++);
+        const candidate = generateUniqueOrderCode(
+          new Date(),
+          Array.from(existingCodeSet),
+          customerName,
+        );
+        resolvedCode = rawCode ? `${rawCode}-${seqOffset++}` : candidate;
+        if (existingCodeSet.has(resolvedCode.toUpperCase())) {
+          resolvedCode = candidate;
         }
-        resolvedCode = rawCode ? `${rawCode}-${seqOffset}` : candidate;
       }
       existingCodeSet.add(resolvedCode.toUpperCase());
 
@@ -1153,13 +1158,7 @@ export function parseOrdersImportWorkbook(
     const nowDate = g.createdAtIso ? new Date(g.createdAtIso) : new Date();
     return {
       orderCode: g.orderCode,
-      createdAt: nowDate.toLocaleString('vi-VN', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      }),
+      createdAt: formatDateTime24hWithWeekday(nowDate),
       createdAtIso: nowDate.toISOString(),
       customerName: g.customerName,
       phone: g.phone,

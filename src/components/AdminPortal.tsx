@@ -26,7 +26,9 @@ import type {
   AdminUser,
   CashVoucherRecord,
   CategoryNode,
+  CustomerEditRequest,
   CustomerRecord,
+  DeletedOrderRecord,
   DeliveryMethod,
   OrderNavigationRequest,
   OrderRecord,
@@ -79,6 +81,8 @@ interface AdminPortalProps {
   onBackToShop: () => void;
 
   orders: OrderRecord[];
+  deletedOrders?: DeletedOrderRecord[];
+  isLoadingDeletedOrders?: boolean;
   posProducts: Product[];
   isLoadingOrders: boolean;
   ordersNotice?: string;
@@ -113,11 +117,27 @@ interface AdminPortalProps {
     adjustedProductCount: number;
     errorMessage?: string;
   }>;
+  onRestoreDeletedOrder?: (
+    deletedOrder: DeletedOrderRecord,
+  ) => Promise<{
+    ok: boolean;
+    restoredOrder?: OrderRecord;
+    errorMessage?: string;
+  }>;
 
   customers: CustomerRecord[];
   isLoadingCustomers: boolean;
   customersNotice?: string;
   onRefreshCustomers: () => Promise<void>;
+  onMergeCustomerUnpaidOrders?: (
+    customer: CustomerRecord,
+    sourceOrders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    mergedOrder?: OrderRecord;
+    deletedCount?: number;
+    errorMessage?: string;
+  }>;
 
   adminProducts: Product[];
   adminCategories: CategoryNode[];
@@ -201,6 +221,8 @@ export function AdminPortal({
   onSelectTab,
   onBackToShop,
   orders,
+  deletedOrders = [],
+  isLoadingDeletedOrders = false,
   posProducts,
   isLoadingOrders,
   ordersNotice,
@@ -212,10 +234,12 @@ export function AdminPortal({
   onUpdateOrder,
   onBulkUpdateOrders,
   onBulkDeleteOrders,
+  onRestoreDeletedOrder,
   customers,
   isLoadingCustomers,
   customersNotice,
   onRefreshCustomers,
+  onMergeCustomerUnpaidOrders,
   adminProducts,
   adminCategories,
   isLoadingAdminProducts,
@@ -269,6 +293,8 @@ export function AdminPortal({
     order: OrderRecord;
     nonce: number;
   } | null>(null);
+  const [pendingCustomerToEdit, setPendingCustomerToEdit] =
+    useState<CustomerEditRequest | null>(null);
 
   const handleOpenOrderInPos = (order: OrderRecord) => {
     setPendingOrderToLoadForPos((prev) => ({
@@ -306,6 +332,17 @@ export function AdminPortal({
       nonce: Date.now(),
     });
     onSelectTab('orders');
+  };
+
+  const handleEditOrderCustomer = (order: OrderRecord) => {
+    setPendingCustomerToEdit((prev) => ({
+      customerId: order.customerId ?? null,
+      customerName: order.customerName,
+      phone: order.phone,
+      address: order.address,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    onSelectTab('customers');
   };
 
   const handleNavigateOrders = (req: Omit<OrderNavigationRequest, 'nonce'>) => {
@@ -641,17 +678,14 @@ export function AdminPortal({
               categories={adminCategories}
               customers={customers}
               orders={orders}
+              deletedOrders={deletedOrders}
               userRole={adminUser.role}
               shopSettings={shopSettings}
               pendingOrderToLoad={pendingOrderToLoadForPos}
               onConsumePendingOrderToLoad={() => setPendingOrderToLoadForPos(null)}
               onCreateOrder={onCreateOrder}
               onUpdateOrder={onUpdateOrder}
-              onDeleteOrder={
-                onBulkDeleteOrders
-                  ? (targetOrder) => onBulkDeleteOrders([targetOrder])
-                  : undefined
-              }
+              onRestoreDeletedOrder={onRestoreDeletedOrder}
               onRefreshOrders={onRefreshOrders}
               isRefreshingOrders={isLoadingOrders}
               onRefreshCustomers={onRefreshCustomers}
@@ -666,6 +700,8 @@ export function AdminPortal({
         {activeTab === 'orders' && (
           <OrdersPage
             orders={orders}
+            deletedOrders={deletedOrders}
+            isLoadingDeletedOrders={isLoadingDeletedOrders}
             products={posProducts}
             categories={adminCategories}
             userRole={adminUser.role}
@@ -682,8 +718,10 @@ export function AdminPortal({
             onCreateOrder={onCreateOrder}
             onBulkUpdateOrders={onBulkUpdateOrders}
             onBulkDeleteOrders={onBulkDeleteOrders}
+            onRestoreDeletedOrder={onRestoreDeletedOrder}
             onOpenCashVoucher={handleOpenCashVoucher}
             onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
+            onEditOrderCustomer={handleEditOrderCustomer}
             pendingCustomerFilter={pendingOrderNav}
             onClearPendingCustomerFilter={() => setPendingOrderNav(null)}
           />
@@ -721,6 +759,9 @@ export function AdminPortal({
             onRefresh={onRefreshCustomers}
             onOpenCashVoucher={handleOpenCashVoucher}
             onViewCustomerOrderHistory={handleViewCustomerOrderHistory}
+            pendingCustomerToEdit={pendingCustomerToEdit}
+            onConsumePendingCustomerToEdit={() => setPendingCustomerToEdit(null)}
+            onMergeCustomerUnpaidOrders={onMergeCustomerUnpaidOrders}
           />
         )}
 
@@ -789,6 +830,7 @@ export function AdminPortal({
             purchaseOrders={purchaseOrders}
             suppliers={suppliers}
             userRole={adminUser.role}
+            currentUserEmail={adminUser.email}
             isLoading={isLoadingCashbook}
             notice={cashbookNotice}
             initialDraft={pendingVoucherDraft}

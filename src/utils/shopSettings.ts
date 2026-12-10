@@ -12,6 +12,7 @@ import type {
   StoreInfoCardConfig,
 } from '../types/shop';
 import { buildVietQrPayload } from './vietqr';
+import { formatShortMonthDay, resolveValidDate } from './shopLogic';
 
 export const SHOP_SETTINGS_STORAGE_KEY = 'vpp_huong_long_shop_settings_v1';
 export const K80_MIN_WIDTH_MM = 55;
@@ -396,23 +397,20 @@ export function formatPrintNumber(amount: number): string {
 export function formatOrderDayMonth(
   order: Pick<OrderRecord, 'createdAt' | 'createdAtIso'>,
 ): string {
-  const rawDisplay = (order.createdAt || '').trim();
-  const vnMatch = rawDisplay.match(/(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?/);
-  if (vnMatch) {
-    return `${vnMatch[1].padStart(2, '0')}/${vnMatch[2].padStart(2, '0')}`;
-  }
-
   if (order.createdAtIso) {
-    const parsed = new Date(order.createdAtIso);
-    if (!Number.isNaN(parsed.getTime())) {
-      const dd = String(parsed.getDate()).padStart(2, '0');
-      const mm = String(parsed.getMonth() + 1).padStart(2, '0');
-      return `${dd}/${mm}`;
+    const parsedIso = resolveValidDate(order.createdAtIso);
+    if (parsedIso) return formatShortMonthDay(parsedIso);
+  }
+  const rawDisplay = (order.createdAt || '').trim();
+  if (rawDisplay) {
+    const parsedDisplay = resolveValidDate(rawDisplay);
+    if (parsedDisplay) return formatShortMonthDay(parsedDisplay);
+    const vnMatch = rawDisplay.match(/(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?/);
+    if (vnMatch) {
+      return `t${vnMatch[2].padStart(2, '0')}/${vnMatch[1].padStart(2, '0')}`;
     }
   }
-
-  const now = new Date();
-  return `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}`;
+  return formatShortMonthDay(new Date());
 }
 
 const VN_DIGITS = [

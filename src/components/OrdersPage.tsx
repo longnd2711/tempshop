@@ -7,6 +7,7 @@ import {
   Plus,
   Printer,
   RefreshCw,
+  RotateCcw,
   Search,
   ShoppingBag,
   Trash2,
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  filterDeletedOrders,
   filterOrders,
   type BulkOrderAction,
   type ConfirmFilter,
@@ -23,6 +25,7 @@ import {
 } from '../lib/supabaseOrders';
 import type {
   CategoryNode,
+  DeletedOrderRecord,
   DeliveryMethod,
   OrderNavigationRequest,
   OrderRecord,
@@ -38,15 +41,21 @@ import {
   parseOrdersImportWorkbook,
 } from '../utils/adminExcelLogic';
 import {
-  canManageInventory,
+  canDeleteOrdersForRole,
+  canRestoreDeletedOrdersForRole,
+  canRoleRunBulkOrderAction,
+  canViewOrderRevenueMetrics,
   canViewRevenueChart,
   clampOrderFromDateForRole,
   doesOrderCountTowardDebt,
   getOrderDefaultDateRangePreset,
   getOrderPaidAmount,
+  getOrderPermissionLockReason,
+  getOrderQuickDateRangePreset,
   getOrderRemainingDebt,
   getStaffMinOrderDateTime,
   parseOrderTimestamp,
+  type OrderQuickDatePreset,
 } from '../utils/adminLogic';
 import {
   getPaymentMethodLabel,
@@ -54,7 +63,7 @@ import {
   isStorefrontSelfOrder,
   resolveOrderDocumentMode,
 } from '../utils/posLogic';
-import { formatVnd } from '../utils/shopLogic';
+import { formatDisplayDateTime, formatVnd } from '../utils/shopLogic';
 import { executeSmartOrderPrint } from '../utils/lanPrinter';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import {
@@ -88,6 +97,7 @@ interface OrdersPageProps {
     name?: string;
     phone?: string;
   }) => void;
+  onEditOrderCustomer?: (order: OrderRecord) => void;
   pendingCustomerFilter?: OrderNavigationRequest | null;
   onClearPendingCustomerFilter?: () => void;
   onCreateOrder: (order: OrderRecord) => Promise<{
@@ -112,6 +122,13 @@ interface OrdersPageProps {
     adjustedProductCount: number;
     errorMessage?: string;
   }>;
+  deletedOrders?: DeletedOrderRecord[];
+  isLoadingDeletedOrders?: boolean;
+  onRestoreDeletedOrder?: (deletedOrder: DeletedOrderRecord) => Promise<{
+    ok: boolean;
+    restoredOrder?: OrderRecord;
+    errorMessage?: string;
+  }>;
 }
 
 export function OrdersPage({
@@ -131,13 +148,19 @@ export function OrdersPage({
   onTogglePaid,
   onOpenCashVoucher,
   onViewCustomerOrderHistory,
+  onEditOrderCustomer,
   pendingCustomerFilter = null,
   onClearPendingCustomerFilter,
   onCreateOrder,
   onBulkUpdateOrders,
   onBulkDeleteOrders,
+  deletedOrders = [],
+  isLoadingDeletedOrders = false,
+  onRestoreDeletedOrder,
 }: OrdersPageProps) {
   const [query, setQuery] = useState('');
+  const [orderViewMode, setOrderViewMode] = useState<'active' | 'deleted'>('active');
+  const [restoringDeletedOrderId, setRestoringDeletedOrderId] = useState<string | null>(null);
   const [selectedOrderKeys, setSelectedOrderKeys] = useState<string[]>([]);
   const [isBulkMetaOpen, setIsBulkMetaOpen] = useState(false);
   const [bulkNoteInput, setBulkNoteInput] = useState('');
@@ -213,6 +236,28 @@ export function OrdersPage({
     setDateFrom(nextValue);
   };
 
+  const matchedQuickPreset = useMemo<OrderQuickDatePreset | null>(() => {
+    const presets: OrderQuickDatePreset[] = ['today', '7d', '1m', '3d'];
+    return (
+      presets.find((preset) => {
+        if (preset === '1m' && userRole === 'staff') return false;
+        const range = getOrderQuickDateRangePreset(preset);
+        return (
+          clampOrderFromDateForRole(range.from, userRole) === dateFrom &&
+          range.to === dateTo
+        );
+      }) ?? null
+    );
+  }, [dateFrom, dateTo, userRole]);
+
+  const handleApplyQuickDatePreset = (preset: OrderQuickDatePreset) => {
+    if (preset === '1m' && userRole === 'staff') return;
+    const range = getOrderQuickDateRangePreset(preset);
+    setDateFrom(clampOrderFromDateForRole(range.from, userRole));
+    setDateTo(range.to);
+    setDateClampNotice(null);
+  };
+
   const handleResetOrderFilters = () => {
     const freshDefault = getOrderDefaultDateRangePreset();
     setQuery('');
@@ -229,6 +274,10 @@ export function OrdersPage({
   };
 
   const handleInspectOrderCustomer = (order: OrderRecord) => {
+    if (onEditOrderCustomer) {
+      onEditOrderCustomer(order);
+      return;
+    }
     if (onViewCustomerOrderHistory) {
       onViewCustomerOrderHistory({
         customerId: order.customerId ?? null,
@@ -292,6 +341,17 @@ export function OrdersPage({
     [],
   );
 
+  const filteredDeletedOrders = useMemo(
+    () =>
+      filterDeletedOrders(deletedOrders, {
+        query,
+        dateFrom,
+        dateTo,
+        userRole,
+      }),
+    [deletedOrders, query, dateFrom, dateTo, userRole],
+  );
+
   const sortedOrders = useMemo(
     () => sortRowsByMultiColumns(filteredOrders, sortRules, orderSortAccessors),
     [filteredOrders, sortRules, orderSortAccessors],
@@ -306,7 +366,15 @@ export function OrdersPage({
   }, [filteredOrders]);
 
   const showRevenueChart = canViewRevenueChart(userRole);
-  const canDeleteOrders = canManageInventory(userRole);
+  const showRevenueKpi = canViewOrderRevenueMetrics(userRole);
+  const canDeleteOrders = canDeleteOrdersForRole(userRole);
+  const canRestoreDeletedOrders = canRestoreDeletedOrdersForRole(userRole);
+
+  useEffect(() => {
+    if (!canRestoreDeletedOrders && orderViewMode === 'deleted') {
+      setOrderViewMode('active');
+    }
+  }, [canRestoreDeletedOrders, orderViewMode]);
 
   const getOrderKey = (order: OrderRecord) => order.id ?? order.orderCode;
   const selectedKeySet = useMemo(
@@ -340,6 +408,23 @@ export function OrdersPage({
 
   const handleRunBulkOrderAction = async (action: BulkOrderAction) => {
     if (!onBulkUpdateOrders || selectedOrders.length === 0) return;
+    if (!canRoleRunBulkOrderAction(userRole, action)) {
+      setBulkFeedback(
+        'Nhân viên không có quyền thực hiện thao tác hàng loạt này.',
+      );
+      return;
+    }
+    if (userRole === 'staff') {
+      const locked = selectedOrders.find(
+        (o) => getOrderPermissionLockReason('staff', o) !== null,
+      );
+      if (locked) {
+        setBulkFeedback(
+          `Không thể thao tác đơn ${locked.orderCode}: ${getOrderPermissionLockReason('staff', locked)}`,
+        );
+        return;
+      }
+    }
     setIsBulkSubmitting(true);
     setBulkFeedback(null);
     try {
@@ -431,6 +516,26 @@ export function OrdersPage({
     onOpenOrderInPos?.(order);
   };
 
+  const handleRestoreDeletedOrder = async (entry: DeletedOrderRecord) => {
+    if (!onRestoreDeletedOrder || restoringDeletedOrderId) return;
+    setRestoringDeletedOrderId(entry.id);
+    setBulkFeedback(null);
+    try {
+      const res = await onRestoreDeletedOrder(entry);
+      if (!res.ok) {
+        setBulkFeedback(
+          res.errorMessage ?? `Không thể khôi phục đơn ${entry.orderCode}.`,
+        );
+        return;
+      }
+      setBulkFeedback(
+        `Đã khôi phục đơn ${res.restoredOrder?.orderCode ?? entry.orderCode} về danh sách đang hoạt động (trạng thái: chưa xác nhận, chưa giao hàng, chưa thanh toán).`,
+      );
+    } finally {
+      setRestoringDeletedOrderId(null);
+    }
+  };
+
   return (
     <div id="orders-management" className="space-y-6">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -459,20 +564,30 @@ export function OrdersPage({
           <button
             type="button"
             onClick={onRefresh}
-            disabled={isLoading}
+            disabled={isLoading || isLoadingDeletedOrders}
             className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
           >
             <RefreshCw
-              className={`w-4 h-4 shrink-0 ${isLoading ? 'animate-spin' : ''}`}
+              className={`w-4 h-4 shrink-0 ${
+                isLoading || isLoadingDeletedOrders ? 'animate-spin' : ''
+              }`}
               aria-hidden="true"
             />
-            <span>{isLoading ? 'Đang tải...' : 'Làm mới đơn hàng'}</span>
+            <span>
+              {isLoading || isLoadingDeletedOrders
+                ? 'Đang tải...'
+                : 'Làm mới đơn hàng'}
+            </span>
           </button>
         </div>
       </div>
 
       <>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div
+          className={`grid grid-cols-2 ${
+            showRevenueKpi ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
+          } gap-3 sm:gap-4`}
+        >
             <div className="p-4 bg-white border border-slate-200 rounded-xl">
               <p className="text-xs font-medium text-slate-500">Tổng số đơn</p>
               <p className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
@@ -491,12 +606,14 @@ export function OrdersPage({
                 {stats.unpaidCount}
               </p>
             </div>
-            <div className="p-4 bg-white border border-slate-200 rounded-xl">
-              <p className="text-xs font-medium text-slate-500">Tổng giá trị đơn</p>
-              <p className="mt-1 font-display text-xl sm:text-2xl font-bold text-blue-700 tabular-nums">
-                {formatVnd(stats.totalRevenue)}
-              </p>
-            </div>
+            {showRevenueKpi && (
+              <div className="p-4 bg-white border border-slate-200 rounded-xl">
+                <p className="text-xs font-medium text-slate-500">Tổng giá trị đơn</p>
+                <p className="mt-1 font-display text-xl sm:text-2xl font-bold text-blue-700 tabular-nums">
+                  {formatVnd(stats.totalRevenue)}
+                </p>
+              </div>
+            )}
           </div>
 
           {notice && (
@@ -527,7 +644,7 @@ export function OrdersPage({
             </div>
           )}
 
-          {userRole === 'admin' && (
+          {orderViewMode === 'active' && userRole === 'admin' && (
             <AdminExcelToolbar<OrderRecord>
               entityLabel="đơn hàng"
               onDownloadTemplate={downloadOrderTemplateExcel}
@@ -573,6 +690,49 @@ export function OrdersPage({
           )}
 
           <div className="space-y-3">
+            <div
+              role="tablist"
+              aria-label="Chế độ xem danh sách đơn hàng"
+              className="inline-flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 border border-slate-200 rounded-xl"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={orderViewMode === 'active'}
+                data-testid="orders-view-active-tab"
+                onClick={() => {
+                  setOrderViewMode('active');
+                }}
+                className={`px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer ${
+                  orderViewMode === 'active'
+                    ? 'bg-white text-blue-800 shadow-xs border border-slate-200'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Đơn đang hoạt động ({orders.length})
+              </button>
+              {canRestoreDeletedOrders && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={orderViewMode === 'deleted'}
+                  data-testid="orders-view-deleted-tab"
+                  onClick={() => {
+                    setOrderViewMode('deleted');
+                    setSelectedOrderKeys([]);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer ${
+                    orderViewMode === 'deleted'
+                      ? 'bg-rose-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-rose-700'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Đơn đã xóa ({deletedOrders.length})</span>
+                </button>
+              )}
+            </div>
+
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="relative w-full lg:w-96">
                 <label htmlFor="orders-search" className="sr-only">
@@ -602,118 +762,152 @@ export function OrdersPage({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor="filter-confirm-status"
-                    className="text-xs font-medium text-slate-600 whitespace-nowrap"
-                  >
-                    Xác nhận:
-                  </label>
-                  <select
-                    id="filter-confirm-status"
-                    value={confirmFilter}
-                    onChange={(e) =>
-                      setConfirmFilter(e.target.value as ConfirmFilter)
-                    }
-                    className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
-                  >
-                    <option value="all">Tất cả</option>
-                    <option value="unconfirmed">Chưa xác nhận</option>
-                    <option value="confirmed">Đã xác nhận</option>
-                  </select>
-                </div>
+              {orderViewMode === 'active' && (
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="filter-confirm-status"
+                      className="text-xs font-medium text-slate-600 whitespace-nowrap"
+                    >
+                      Xác nhận:
+                    </label>
+                    <select
+                      id="filter-confirm-status"
+                      value={confirmFilter}
+                      onChange={(e) =>
+                        setConfirmFilter(e.target.value as ConfirmFilter)
+                      }
+                      className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+                    >
+                      <option value="all">Tất cả</option>
+                      <option value="unconfirmed">Chưa xác nhận</option>
+                      <option value="confirmed">Đã xác nhận</option>
+                    </select>
+                  </div>
 
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor="filter-delivery-status"
-                    className="text-xs font-medium text-slate-600 whitespace-nowrap"
-                  >
-                    Giao hàng:
-                  </label>
-                  <select
-                    id="filter-delivery-status"
-                    value={deliveryFilter}
-                    onChange={(e) =>
-                      setDeliveryFilter(e.target.value as DeliveryFilter)
-                    }
-                    className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
-                  >
-                    <option value="all">Tất cả</option>
-                    <option value="undelivered">Chưa giao</option>
-                    <option value="delivered">Đã giao</option>
-                  </select>
-                </div>
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="filter-delivery-status"
+                      className="text-xs font-medium text-slate-600 whitespace-nowrap"
+                    >
+                      Giao hàng:
+                    </label>
+                    <select
+                      id="filter-delivery-status"
+                      value={deliveryFilter}
+                      onChange={(e) =>
+                        setDeliveryFilter(e.target.value as DeliveryFilter)
+                      }
+                      className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+                    >
+                      <option value="all">Tất cả</option>
+                      <option value="undelivered">Chưa giao</option>
+                      <option value="delivered">Đã giao</option>
+                    </select>
+                  </div>
 
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor="filter-pay-status"
-                    className="text-xs font-medium text-slate-600 whitespace-nowrap"
-                  >
-                    Thanh toán:
-                  </label>
-                  <select
-                    id="filter-pay-status"
-                    value={payFilter}
-                    onChange={(e) => setPayFilter(e.target.value as PayFilter)}
-                    className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
-                  >
-                    <option value="all">Tất cả</option>
-                    <option value="unpaid">Chưa thanh toán</option>
-                    <option value="paid_cash">Đã thu tiền mặt</option>
-                    <option value="paid_transfer">Đã chuyển khoản</option>
-                    <option value="paid">Tất cả đã thanh toán</option>
-                  </select>
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="filter-pay-status"
+                      className="text-xs font-medium text-slate-600 whitespace-nowrap"
+                    >
+                      Thanh toán:
+                    </label>
+                    <select
+                      id="filter-pay-status"
+                      value={payFilter}
+                      onChange={(e) => setPayFilter(e.target.value as PayFilter)}
+                      className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+                    >
+                      <option value="all">Tất cả</option>
+                      <option value="unpaid">Chưa thanh toán</option>
+                      <option value="paid_cash">Đã thu tiền mặt</option>
+                      <option value="paid_transfer">Đã chuyển khoản</option>
+                      <option value="paid">Tất cả đã thanh toán</option>
+                    </select>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
-            <div className="p-3.5 bg-white border border-slate-200 rounded-xl flex flex-col md:flex-row md:items-end gap-3">
-              <div className="flex-1 min-w-0">
-                <label
-                  htmlFor="orders-date-from"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Từ thời gian phát sinh
-                  {userRole === 'staff' && (
-                    <span className="ml-1.5 text-[11px] font-normal text-amber-700">
-                      (Nhân viên: tối đa 7 ngày gần nhất)
-                    </span>
-                  )}
-                </label>
-                <input
-                  id="orders-date-from"
-                  type="datetime-local"
-                  value={dateFrom}
-                  min={userRole === 'staff' ? staffMinDateTime : undefined}
-                  onChange={(e) => handleDateFromChange(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
-                />
+            <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2.5">
+              <div className="flex flex-col md:flex-row md:items-end gap-3">
+                <div className="flex-1 min-w-0">
+                  <label
+                    htmlFor="orders-date-from"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Từ thời gian phát sinh
+                    {userRole === 'staff' && (
+                      <span className="ml-1.5 text-[11px] font-normal text-amber-700">
+                        (Nhân viên: tối đa 7 ngày gần nhất)
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    id="orders-date-from"
+                    type="datetime-local"
+                    value={dateFrom}
+                    min={userRole === 'staff' ? staffMinDateTime : undefined}
+                    onChange={(e) => handleDateFromChange(e.target.value)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
+                  />
+                </div>
+
+                <div className="flex-1 min-w-0">
+                  <label
+                    htmlFor="orders-date-to"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Đến thời gian
+                  </label>
+                  <input
+                    id="orders-date-to"
+                    type="datetime-local"
+                    value={dateTo}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
+                  />
+                </div>
               </div>
 
-              <div className="flex-1 min-w-0">
-                <label
-                  htmlFor="orders-date-to"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Đến thời gian
-                </label>
-                <input
-                  id="orders-date-to"
-                  type="datetime-local"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700"
-                />
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                <span className="text-[11px] font-medium text-slate-500 mr-1">
+                  Thống kê nhanh:
+                </span>
+                {(
+                  [
+                    { id: 'today', label: 'Hôm nay' },
+                    { id: '7d', label: '7 ngày' },
+                    ...(userRole === 'staff'
+                      ? []
+                      : [{ id: '1m' as const, label: '1 tháng' }]),
+                    { id: '3d', label: 'Mặc định (3 ngày)' },
+                  ] as Array<{ id: OrderQuickDatePreset; label: string }>
+                ).map((preset) => {
+                  const isActive = matchedQuickPreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`orders-quick-preset-${preset.id}`}
+                      aria-pressed={isActive}
+                      onClick={() =>
+                        preset.id === '3d'
+                          ? handleResetOrderFilters()
+                          : handleApplyQuickDatePreset(preset.id)
+                      }
+                      className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                        isActive
+                          ? 'bg-blue-700 text-white border-blue-700'
+                          : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-blue-50 hover:text-blue-800 hover:border-blue-300'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
               </div>
-
-              <button
-                type="button"
-                onClick={handleResetOrderFilters}
-                className="min-h-[38px] px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg whitespace-nowrap cursor-pointer"
-              >
-                Mặc định (3 ngày gần nhất)
-              </button>
             </div>
 
             {dateClampNotice && (
@@ -734,7 +928,7 @@ export function OrdersPage({
             )}
           </div>
 
-          {(bulkFeedback || selectedOrders.length > 0) && (
+          {(bulkFeedback || (orderViewMode === 'active' && selectedOrders.length > 0)) && (
             <div className="p-3.5 bg-blue-50/80 border border-blue-200 rounded-xl space-y-2.5">
               {bulkFeedback && (
                 <div
@@ -745,7 +939,7 @@ export function OrdersPage({
                   <button
                     type="button"
                     onClick={() => setBulkFeedback(null)}
-                    aria-label="Đóng thông báo thao tác hàng loạt"
+                    aria-label="Đóng thông báo thao tác"
                     className="p-0.5 text-slate-500 hover:text-slate-800 cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -753,7 +947,7 @@ export function OrdersPage({
                 </div>
               )}
 
-              {selectedOrders.length > 0 && (
+              {orderViewMode === 'active' && selectedOrders.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-blue-950">
                     Đã chọn <strong>{selectedOrders.length}</strong> đơn hàng
@@ -762,71 +956,87 @@ export function OrdersPage({
                   <div className="flex flex-wrap items-center gap-1.5">
                     {onBulkUpdateOrders && (
                       <>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('confirm')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Xác nhận
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('deliver')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Đã giao
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('pay_cash')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Đã thu tiền mặt
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('pay_transfer')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Đã chuyển khoản
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('unpay')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Chưa thanh toán
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('cancel')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Hủy đơn
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => void handleRunBulkOrderAction('reopen')}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Mở lại
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBulkSubmitting}
-                          onClick={() => setIsBulkMetaOpen((prev) => !prev)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          <Pencil className="w-3 h-3" aria-hidden="true" />
-                          <span>Sửa thông tin</span>
-                        </button>
+                        {canRoleRunBulkOrderAction(userRole, 'confirm') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('confirm')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Xác nhận
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'deliver') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('deliver')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Đã giao
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'pay_cash') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('pay_cash')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Đã thu tiền mặt
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'pay_transfer') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('pay_transfer')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-white hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Đã chuyển khoản
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'unpay') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('unpay')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Chưa thanh toán
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'cancel') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('cancel')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Hủy đơn
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'reopen') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => void handleRunBulkOrderAction('reopen')}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Mở lại
+                          </button>
+                        )}
+                        {canRoleRunBulkOrderAction(userRole, 'edit_meta') && (
+                          <button
+                            type="button"
+                            disabled={isBulkSubmitting}
+                            onClick={() => setIsBulkMetaOpen((prev) => !prev)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            <Pencil className="w-3 h-3" aria-hidden="true" />
+                            <span>Sửa thông tin</span>
+                          </button>
+                        )}
                       </>
                     )}
 
@@ -875,7 +1085,7 @@ export function OrdersPage({
                 </div>
               )}
 
-              {isBulkMetaOpen && selectedOrders.length > 0 && (
+              {orderViewMode === 'active' && isBulkMetaOpen && selectedOrders.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-blue-200 items-end">
                   <div>
                     <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -943,7 +1153,213 @@ export function OrdersPage({
             </div>
           )}
 
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+          {canRestoreDeletedOrders && orderViewMode === 'deleted' ? (
+            <div className="bg-white border border-rose-200 rounded-xl overflow-hidden shadow-xs">
+              {filteredDeletedOrders.length === 0 ? (
+                <div className="py-14 px-6 text-center">
+                  <p className="font-display text-base font-semibold text-slate-900">
+                    {deletedOrders.length === 0
+                      ? 'Chưa có đơn hàng đã xóa nào được lưu'
+                      : 'Không có đơn đã xóa nào khớp bộ lọc'}
+                  </p>
+                  <p className="mt-1.5 text-sm text-slate-500">
+                    {deletedOrders.length === 0
+                      ? 'Khi quản trị viên xóa đơn hàng, bản sao lưu lịch sử xóa sẽ hiển thị tại đây để tra cứu và khôi phục nhanh.'
+                      : 'Thử xóa từ khóa hoặc đổi khoảng thời gian để tìm lại đơn đã xóa.'}
+                  </p>
+                  {deletedOrders.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetOrderFilters}
+                      className="mt-5 min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
+                    >
+                      Đặt lại bộ lọc
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table
+                    data-testid="deleted-orders-table"
+                    className="w-full min-w-[880px] text-left border-collapse"
+                  >
+                    <thead>
+                      <tr className="bg-rose-50/70 border-b border-rose-200 text-xs font-semibold text-slate-700">
+                        <th className="py-3.5 px-4">Mã đơn / Thời gian / Tổng tiền</th>
+                        <th className="py-3.5 px-4">Khách hàng &amp; Địa chỉ</th>
+                        <th className="py-3.5 px-4">Chi tiết mặt hàng</th>
+                        <th className="py-3.5 px-4">Thông tin xóa</th>
+                        <th className="py-3.5 px-4 text-right whitespace-nowrap">
+                          Thao tác
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 text-sm">
+                      {filteredDeletedOrders.map((entry) => {
+                        const visibleItems = entry.items.slice(0, 3);
+                        const hiddenItemCount = Math.max(0, entry.items.length - 3);
+                        const isRestoring = restoringDeletedOrderId === entry.id;
+                        const createdDisplay =
+                          formatDisplayDateTime(
+                            entry.originalCreatedAtIso,
+                            entry.originalCreatedAt,
+                          ) || '—';
+                        const deletedDisplay =
+                          formatDisplayDateTime(
+                            entry.deletedAtIso,
+                            entry.deletedAt,
+                          ) || '—';
+
+                        return (
+                          <tr
+                            key={entry.id}
+                            className="align-top bg-rose-50/15 hover:bg-rose-50/40 transition-colors"
+                          >
+                            <td className="py-4 px-4 whitespace-nowrap min-w-[205px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="font-mono font-semibold text-slate-900">
+                                  {entry.orderCode}
+                                </p>
+                                <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200 rounded">
+                                  Đã xóa
+                                </span>
+                                {entry.orderType === 'wholesale' && (
+                                  <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                                    Bán buôn
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 text-xs text-slate-600 tabular-nums">
+                                Tạo đơn: {createdDisplay}
+                              </p>
+                              <p className="mt-0.5 text-xs font-medium text-rose-700 tabular-nums">
+                                Xóa lúc: {deletedDisplay}
+                              </p>
+                              <p className="mt-2 pt-1.5 border-t border-slate-200/70 text-sm font-bold text-slate-900 tabular-nums">
+                                Tổng: {formatVnd(entry.total)}
+                              </p>
+                            </td>
+
+                            <td className="py-4 px-4 max-w-[230px]">
+                              <p className="font-semibold text-slate-900">
+                                {entry.customerName || 'Khách lẻ'}
+                              </p>
+                              {entry.phone && (
+                                <p className="mt-0.5 font-mono text-xs text-slate-700">
+                                  {entry.phone}
+                                </p>
+                              )}
+                              {entry.address && (
+                                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                                  <span className="font-medium text-slate-700">
+                                    {entry.deliveryMethod === 'pickup'
+                                      ? 'Nhận tại CT2.1111'
+                                      : 'Giao tận nơi'}
+                                    :
+                                  </span>{' '}
+                                  {entry.address}
+                                </p>
+                              )}
+                              {entry.note && (
+                                <p className="mt-1 text-xs text-slate-500 italic">
+                                  Ghi chú: {entry.note}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="py-4 px-4 max-w-[270px]">
+                              {entry.items.length === 0 ? (
+                                <span className="text-xs text-slate-400">
+                                  Chưa có chi tiết mặt hàng
+                                </span>
+                              ) : (
+                                <>
+                                  <ul className="space-y-1 text-xs text-slate-700">
+                                    {visibleItems.map((item, idx) => (
+                                      <li
+                                        key={`${item.productId}-${item.variant}-${idx}`}
+                                        className="flex items-start justify-between gap-2"
+                                      >
+                                        <span className="leading-snug">
+                                          {item.name}
+                                          {item.variant &&
+                                          item.variant !== 'Tiêu chuẩn'
+                                            ? ` (${item.variant})`
+                                            : ''}
+                                        </span>
+                                        <span className="font-mono text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
+                                          x{item.quantity}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                  {hiddenItemCount > 0 && (
+                                    <p className="mt-1 text-[11px] font-medium text-slate-500">
+                                      + {hiddenItemCount} mặt hàng khác...
+                                    </p>
+                                  )}
+                                </>
+                              )}
+                            </td>
+
+                            <td className="py-4 px-4 text-xs text-slate-700 space-y-1 max-w-[210px]">
+                              <p className="truncate" title={entry.deletedByEmail}>
+                                <span className="text-slate-500">Người xóa:</span>{' '}
+                                <span className="font-medium text-slate-900">
+                                  {entry.deletedByEmail || 'Quản trị viên'}
+                                </span>
+                              </p>
+                              <p
+                                className={
+                                  entry.stockRestored
+                                    ? 'text-emerald-700 font-medium'
+                                    : 'text-slate-500'
+                                }
+                              >
+                                {entry.stockRestored
+                                  ? 'Đã hoàn lại tồn kho khi xóa'
+                                  : 'Không phát sinh hoàn tồn kho'}
+                              </p>
+                              {entry.deletedVouchersCount > 0 && (
+                                <p className="text-slate-600">
+                                  Đã hủy {entry.deletedVouchersCount} phiếu thu/chi gắn đơn
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="py-4 px-4 whitespace-nowrap text-right">
+                              {onRestoreDeletedOrder && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(restoringDeletedOrderId)}
+                                  onClick={() =>
+                                    void handleRestoreDeletedOrder(entry)
+                                  }
+                                  data-testid={`restore-deleted-order-${entry.orderCode}`}
+                                  className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  <RotateCcw
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      isRestoring ? 'animate-spin' : ''
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {isRestoring ? 'Đang khôi phục...' : 'Khôi phục'}
+                                  </span>
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
             {filteredOrders.length === 0 ? (
               <div className="py-14 px-6 text-center">
                 <p className="font-display text-base font-semibold text-slate-900">
@@ -1098,7 +1514,8 @@ export function OrdersPage({
                             )}
                           </div>
                           <p className="mt-1 text-xs text-slate-500 tabular-nums">
-                            {order.createdAt || 'Vừa đặt'}
+                            {formatDisplayDateTime(order.createdAtIso, order.createdAt) ||
+                              'Vừa đặt'}
                           </p>
                           <div className="mt-2 pt-1.5 border-t border-slate-200/70 space-y-0.5">
                             <p className="text-sm font-bold text-slate-900 tabular-nums">
@@ -1143,7 +1560,11 @@ export function OrdersPage({
                           <button
                             type="button"
                             onClick={() => handleInspectOrderCustomer(order)}
-                            title="Xem lịch sử mua hàng của khách hàng này"
+                            title={
+                              onEditOrderCustomer
+                                ? 'Mở cập nhật thông tin khách hàng'
+                                : 'Xem lịch sử mua hàng của khách hàng này'
+                            }
                             className="font-semibold text-blue-800 hover:text-blue-900 hover:underline text-left cursor-pointer"
                           >
                             {order.customerName || 'Khách lẻ'}
@@ -1216,117 +1637,156 @@ export function OrdersPage({
                         </td>
 
                         <td className="py-4 px-4 whitespace-nowrap">
-                          <div className="flex flex-col items-start gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => onToggleConfirm(order)}
-                              aria-pressed={order.isConfirmed}
-                              className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                                order.isConfirmed
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                  : isUrgentStorefront
-                                    ? 'bg-orange-600 text-white border-orange-600 hover:bg-orange-700'
-                                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                              }`}
-                            >
-                              {order.isConfirmed ? (
-                                <>
-                                  <CheckCircle2
-                                    className="w-3.5 h-3.5 shrink-0"
-                                    aria-hidden="true"
-                                  />
-                                  <span>Đã xác nhận</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Clock
-                                    className="w-3.5 h-3.5 shrink-0"
-                                    aria-hidden="true"
-                                  />
-                                  <span>Chưa xác nhận</span>
-                                </>
-                              )}
-                            </button>
+                          {(() => {
+                            const rowLockReason = getOrderPermissionLockReason(
+                              userRole,
+                              order,
+                            );
+                            const paidLockReason =
+                              rowLockReason ??
+                              (userRole === 'staff' && order.isPaid
+                                ? 'Nhân viên không có quyền hủy trạng thái đã thanh toán.'
+                                : null);
 
-                            <button
-                              type="button"
-                              onClick={() => onToggleDelivered(order)}
-                              aria-pressed={order.isDelivered}
-                              className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                                order.isDelivered
-                                  ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
-                                  : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-                              }`}
-                            >
-                              <Truck
-                                className="w-3.5 h-3.5 shrink-0"
-                                aria-hidden="true"
-                              />
-                              <span>
-                                {order.isDelivered ? 'Đã giao' : 'Chưa giao'}
-                              </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => onTogglePaid(order)}
-                              aria-pressed={order.isPaid}
-                              title={
-                                order.isPaid
-                                  ? 'Bấm để hủy thanh toán (cộng lại vào công nợ khách)'
-                                  : 'Bấm để xác nhận đã thanh toán'
-                              }
-                              className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                                order.isPaid
-                                  ? isCashPaymentMethod(order.paymentMethod)
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                    : 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'
-                                  : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-                              }`}
-                            >
-                              <Wallet
-                                className="w-3.5 h-3.5 shrink-0"
-                                aria-hidden="true"
-                              />
-                              <span>
-                                {order.isPaid
-                                  ? isCashPaymentMethod(order.paymentMethod)
-                                    ? 'Đã thu tiền mặt'
-                                    : 'Đã chuyển khoản'
-                                  : 'Chưa thanh toán'}
-                              </span>
-                            </button>
-
-                            {!order.isPaid && (
-                              <span className="text-[11px] text-slate-500">
-                                {getPaymentMethodLabel(order.paymentMethod)}
-                              </span>
-                            )}
-                            {!order.isPaid &&
-                              countsTowardDebt &&
-                              remainingDebt > 0 &&
-                              onOpenCashVoucher && (
+                            return (
+                              <div className="flex flex-col items-start gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    onOpenCashVoucher({
-                                      voucherType: 'receipt',
-                                      category: 'sales_income',
-                                      orderId: order.id ?? null,
-                                      customerId: order.customerId ?? null,
-                                      relatedCode: order.orderCode,
-                                      counterpartyName:
-                                        order.customerName || order.phone,
-                                      amount: remainingDebt,
-                                      note: `Thu tiền đơn ${order.orderCode}`,
-                                    })
-                                  }
-                                  className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                                  disabled={Boolean(rowLockReason)}
+                                  onClick={() => onToggleConfirm(order)}
+                                  aria-pressed={order.isConfirmed}
+                                  title={rowLockReason ?? undefined}
+                                  className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors ${
+                                    rowLockReason
+                                      ? 'opacity-65 cursor-not-allowed'
+                                      : 'cursor-pointer'
+                                  } ${
+                                    order.isConfirmed
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                      : isUrgentStorefront
+                                        ? 'bg-orange-600 text-white border-orange-600 hover:bg-orange-700'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                                  }`}
                                 >
-                                  + Lập phiếu thu
+                                  {order.isConfirmed ? (
+                                    <>
+                                      <CheckCircle2
+                                        className="w-3.5 h-3.5 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span>Đã xác nhận</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Clock
+                                        className="w-3.5 h-3.5 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span>Chưa xác nhận</span>
+                                    </>
+                                  )}
                                 </button>
-                              )}
-                          </div>
+
+                                <button
+                                  type="button"
+                                  disabled={Boolean(rowLockReason)}
+                                  onClick={() => onToggleDelivered(order)}
+                                  aria-pressed={order.isDelivered}
+                                  title={rowLockReason ?? undefined}
+                                  className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors ${
+                                    rowLockReason
+                                      ? 'opacity-65 cursor-not-allowed'
+                                      : 'cursor-pointer'
+                                  } ${
+                                    order.isDelivered
+                                      ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                                      : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+                                  }`}
+                                >
+                                  <Truck
+                                    className="w-3.5 h-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {order.isDelivered ? 'Đã giao' : 'Chưa giao'}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={Boolean(paidLockReason)}
+                                  onClick={() => onTogglePaid(order)}
+                                  aria-pressed={order.isPaid}
+                                  title={
+                                    paidLockReason ??
+                                    (order.isPaid
+                                      ? 'Bấm để hủy thanh toán (cộng lại vào công nợ khách)'
+                                      : 'Bấm để xác nhận đã thanh toán')
+                                  }
+                                  className={`inline-flex items-center gap-1.5 w-full max-w-[165px] min-h-[34px] px-2.5 py-1 text-xs font-semibold rounded-lg border transition-colors ${
+                                    paidLockReason
+                                      ? 'opacity-65 cursor-not-allowed'
+                                      : 'cursor-pointer'
+                                  } ${
+                                    order.isPaid
+                                      ? isCashPaymentMethod(order.paymentMethod)
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                        : 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'
+                                      : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                                  }`}
+                                >
+                                  <Wallet
+                                    className="w-3.5 h-3.5 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {order.isPaid
+                                      ? isCashPaymentMethod(order.paymentMethod)
+                                        ? 'Đã thu tiền mặt'
+                                        : 'Đã chuyển khoản'
+                                      : 'Chưa thanh toán'}
+                                  </span>
+                                </button>
+
+                                {rowLockReason && (
+                                  <span className="text-[11px] font-medium text-amber-800">
+                                    Đã khóa chỉnh sửa
+                                  </span>
+                                )}
+
+                                {!order.isPaid && (
+                                  <span className="text-[11px] text-slate-500">
+                                    {getPaymentMethodLabel(order.paymentMethod)}
+                                  </span>
+                                )}
+                                {!order.isPaid &&
+                                  !rowLockReason &&
+                                  countsTowardDebt &&
+                                  remainingDebt > 0 &&
+                                  onOpenCashVoucher && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenCashVoucher({
+                                          voucherType: 'receipt',
+                                          category: 'sales_income',
+                                          orderId: order.id ?? null,
+                                          customerId: order.customerId ?? null,
+                                          relatedCode: order.orderCode,
+                                          counterpartyName:
+                                            order.customerName || order.phone,
+                                          amount: remainingDebt,
+                                          note: `Thu tiền đơn ${order.orderCode}`,
+                                        })
+                                      }
+                                      className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                                    >
+                                      + Lập phiếu thu
+                                    </button>
+                                  )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         <td className="py-4 px-4 whitespace-nowrap text-right">
@@ -1396,9 +1856,10 @@ export function OrdersPage({
                 </table>
               </div>
             )}
-          </div>
+            </div>
+          )}
 
-          {showRevenueChart && (
+          {orderViewMode === 'active' && showRevenueChart && (
             <RevenueChartCard
               orders={orders}
               userRole={userRole}

@@ -7,6 +7,7 @@
 -- ============================================================================
 
 -- 00. DỌN DẸP CẤU TRÚC CŨ (Nếu chạy trên DB mới reset)
+DROP VIEW IF EXISTS public.staff_order_items;
 DROP VIEW IF EXISTS public.public_products;
 DROP TRIGGER IF EXISTS on_auth_user_created_profile ON auth.users;
 DROP FUNCTION IF EXISTS public.handle_new_user_profile();
@@ -61,6 +62,7 @@ DROP TABLE IF EXISTS public.cash_vouchers CASCADE;
 DROP TABLE IF EXISTS public.purchase_order_items CASCADE;
 DROP TABLE IF EXISTS public.purchase_orders CASCADE;
 DROP TABLE IF EXISTS public.suppliers CASCADE;
+DROP TABLE IF EXISTS public.deleted_orders CASCADE;
 DROP TABLE IF EXISTS public.order_items CASCADE;
 DROP TABLE IF EXISTS public.orders CASCADE;
 DROP TABLE IF EXISTS public.customers CASCADE;
@@ -582,10 +584,65 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_actor TEXT := '';
+    v_role TEXT := NULL;
     v_skip_voucher_sync BOOLEAN := (current_setting('app.skip_order_voucher_sync', true) = '1');
+    v_staff_debt_receipt BOOLEAN := (current_setting('app.staff_receipt_payment_update', true) = '1');
+    v_only_customer_relink BOOLEAN := false;
 BEGIN
     IF auth.uid() IS NOT NULL THEN
         v_actor := public.current_app_user_email();
+        v_role := public.current_app_role();
+    END IF;
+
+    IF TG_OP = 'UPDATE' AND v_role = 'staff' THEN
+        v_only_customer_relink := (
+            NEW.customer_id IS DISTINCT FROM OLD.customer_id
+            AND NEW.order_code IS NOT DISTINCT FROM OLD.order_code
+            AND NEW.customer_name IS NOT DISTINCT FROM OLD.customer_name
+            AND NEW.phone IS NOT DISTINCT FROM OLD.phone
+            AND NEW.delivery_method IS NOT DISTINCT FROM OLD.delivery_method
+            AND NEW.address IS NOT DISTINCT FROM OLD.address
+            AND NEW.note IS NOT DISTINCT FROM OLD.note
+            AND NEW.payment_method IS NOT DISTINCT FROM OLD.payment_method
+            AND NEW.subtotal IS NOT DISTINCT FROM OLD.subtotal
+            AND NEW.discount_amount IS NOT DISTINCT FROM OLD.discount_amount
+            AND NEW.shipping_fee IS NOT DISTINCT FROM OLD.shipping_fee
+            AND NEW.extra_fees IS NOT DISTINCT FROM OLD.extra_fees
+            AND NEW.extra_fee_total IS NOT DISTINCT FROM OLD.extra_fee_total
+            AND NEW.total_amount IS NOT DISTINCT FROM OLD.total_amount
+            AND NEW.paid_amount IS NOT DISTINCT FROM OLD.paid_amount
+            AND NEW.status IS NOT DISTINCT FROM OLD.status
+            AND NEW.is_confirmed IS NOT DISTINCT FROM OLD.is_confirmed
+            AND NEW.is_delivered IS NOT DISTINCT FROM OLD.is_delivered
+            AND NEW.is_paid IS NOT DISTINCT FROM OLD.is_paid
+        );
+
+        IF NOT v_only_customer_relink THEN
+            IF COALESCE(OLD.status, 'pending') = 'cancelled' THEN
+                RAISE EXCEPTION 'Nhân viên không có quyền chỉnh sửa đơn đã hủy';
+            END IF;
+
+            IF (
+                (COALESCE(OLD.is_confirmed, false) = true
+                 AND COALESCE(OLD.is_delivered, false) = true
+                 AND COALESCE(OLD.is_paid, false) = true)
+                OR COALESCE(OLD.status, 'pending') = 'completed'
+            ) THEN
+                RAISE EXCEPTION 'Nhân viên không có quyền chỉnh sửa đơn đã hoàn tất';
+            END IF;
+
+            IF COALESCE(NEW.status, 'pending') = 'cancelled' THEN
+                RAISE EXCEPTION 'Nhân viên không có quyền hủy đơn hàng';
+            END IF;
+
+            IF COALESCE(OLD.is_paid, false) = true AND COALESCE(NEW.is_paid, false) = false THEN
+                RAISE EXCEPTION 'Nhân viên không có quyền hủy trạng thái đã thanh toán của đơn hàng';
+            END IF;
+
+            IF NOT v_staff_debt_receipt AND OLD.created_at < NOW() - INTERVAL '24 hours' THEN
+                RAISE EXCEPTION 'Nhân viên chỉ được phép chỉnh sửa đơn hàng phát sinh trong 24 giờ gần nhất';
+            END IF;
+        END IF;
     END IF;
 
     NEW.payment_method := CASE
@@ -787,7 +844,40 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_prod RECORD;
+    v_items_snapshot JSONB := '[]'::jsonb;
+    v_vouchers_snapshot JSONB := '[]'::jsonb;
+    v_voucher_count INTEGER := 0;
+    v_stock_restored BOOLEAN := false;
 BEGIN
+    IF current_setting('app.skip_deleted_order_archive', true) IS DISTINCT FROM '1' THEN
+        SELECT COALESCE(jsonb_agg(to_jsonb(oi.*) ORDER BY oi.created_at ASC, oi.id ASC), '[]'::jsonb)
+        INTO v_items_snapshot
+        FROM public.order_items oi
+        WHERE oi.order_id = OLD.id;
+
+        SELECT
+            COALESCE(jsonb_agg(to_jsonb(cv.*) ORDER BY cv.created_at ASC, cv.id ASC), '[]'::jsonb),
+            COUNT(*)::INTEGER
+        INTO v_vouchers_snapshot, v_voucher_count
+        FROM public.cash_vouchers cv
+        WHERE cv.order_id = OLD.id;
+
+        v_stock_restored := (
+            current_setting('app.skip_order_delete_stock', true) IS DISTINCT FROM '1'
+            AND COALESCE(OLD.status, 'pending') <> 'cancelled'
+            AND COALESCE(OLD.stock_deducted, false) = true
+        );
+
+        PERFORM public.archive_order_to_deleted_orders(
+            OLD,
+            v_items_snapshot,
+            v_vouchers_snapshot,
+            v_stock_restored,
+            CASE WHEN current_setting('app.skip_order_delete_vouchers', true) IS DISTINCT FROM '1' THEN v_voucher_count ELSE 0 END,
+            'direct_delete'
+        );
+    END IF;
+
     IF current_setting('app.skip_order_delete_stock', true) IS DISTINCT FROM '1'
        AND COALESCE(OLD.status, 'pending') <> 'cancelled'
        AND COALESCE(OLD.stock_deducted, false) = true THEN
@@ -850,10 +940,18 @@ CREATE POLICY "Public insert orders"
     TO anon
     WITH CHECK (true);
 
-CREATE POLICY "Staff, Manager and Admin read orders"
+CREATE POLICY "Manager and Admin read all orders"
     ON public.orders FOR SELECT
     TO authenticated
-    USING (public.current_app_role() IN ('staff', 'manager', 'admin'));
+    USING (public.current_app_role() IN ('manager', 'admin'));
+
+CREATE POLICY "Staff read orders last 7 days"
+    ON public.orders FOR SELECT
+    TO authenticated
+    USING (
+        public.current_app_role() = 'staff'
+        AND created_at >= NOW() - INTERVAL '7 days'
+    );
 
 CREATE POLICY "Staff, Manager and Admin update orders"
     ON public.orders FOR UPDATE
@@ -895,16 +993,191 @@ CREATE POLICY "Public insert order_items"
     TO anon
     WITH CHECK (true);
 
-CREATE POLICY "Staff, Manager and Admin read order_items"
+CREATE POLICY "Manager and Admin read order_items"
     ON public.order_items FOR SELECT
     TO authenticated
-    USING (public.current_app_role() IN ('staff', 'manager', 'admin'));
+    USING (public.current_app_role() IN ('manager', 'admin'));
 
 CREATE POLICY "Manager and Admin manage order_items"
     ON public.order_items FOR ALL
     TO authenticated
     USING (public.current_app_role() IN ('manager', 'admin'))
     WITH CHECK (public.current_app_role() IN ('manager', 'admin'));
+
+CREATE OR REPLACE VIEW public.staff_order_items AS
+SELECT
+    oi.id,
+    oi.order_id,
+    oi.product_id,
+    oi.sku,
+    oi.product_name,
+    oi.variant,
+    oi.unit,
+    oi.unit_price,
+    oi.quantity,
+    oi.conversion_factor,
+    oi.discount_percent,
+    oi.discount_amount,
+    oi.line_total,
+    oi.image_url,
+    oi.created_at
+FROM public.order_items oi
+JOIN public.orders o ON o.id = oi.order_id
+WHERE public.current_app_role() IN ('staff', 'manager', 'admin')
+  AND (
+      public.current_app_role() IN ('manager', 'admin')
+      OR o.created_at >= NOW() - INTERVAL '7 days'
+  );
+
+GRANT SELECT ON public.staff_order_items TO authenticated;
+
+CREATE TABLE public.deleted_orders (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    original_order_id UUID NOT NULL,
+    order_code TEXT NOT NULL DEFAULT '',
+    customer_id UUID,
+    customer_name TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    delivery_method TEXT NOT NULL DEFAULT 'delivery',
+    address TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT 'transfer',
+    subtotal NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    discount_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    shipping_fee NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    extra_fees JSONB NOT NULL DEFAULT '[]'::jsonb,
+    extra_fee_total NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    total_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    paid_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    order_type TEXT NOT NULL DEFAULT 'retail',
+    order_source TEXT NOT NULL DEFAULT 'pos',
+    price_tier_id UUID,
+    price_tier_name TEXT,
+    original_created_at TIMESTAMPTZ,
+    deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_by_email TEXT NOT NULL DEFAULT '',
+    delete_source TEXT NOT NULL DEFAULT 'manual',
+    stock_restored BOOLEAN NOT NULL DEFAULT true,
+    deleted_vouchers_count INTEGER NOT NULL DEFAULT 0,
+    order_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    items_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
+    vouchers_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb
+);
+
+CREATE INDEX idx_deleted_orders_deleted_at ON public.deleted_orders(deleted_at DESC);
+CREATE INDEX idx_deleted_orders_original_order_id ON public.deleted_orders(original_order_id);
+CREATE INDEX idx_deleted_orders_order_code ON public.deleted_orders(order_code);
+
+ALTER TABLE public.deleted_orders ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Manager and Admin read deleted_orders"
+    ON public.deleted_orders FOR SELECT
+    TO authenticated
+    USING (public.current_app_role() IN ('manager', 'admin'));
+
+CREATE POLICY "Manager and Admin insert deleted_orders"
+    ON public.deleted_orders FOR INSERT
+    TO authenticated
+    WITH CHECK (public.current_app_role() IN ('manager', 'admin'));
+
+CREATE POLICY "Manager and Admin delete deleted_orders"
+    ON public.deleted_orders FOR DELETE
+    TO authenticated
+    USING (public.current_app_role() IN ('manager', 'admin'));
+
+GRANT SELECT, INSERT, DELETE ON public.deleted_orders TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.archive_order_to_deleted_orders(
+    p_order public.orders,
+    p_items_snapshot JSONB,
+    p_vouchers_snapshot JSONB,
+    p_stock_restored BOOLEAN,
+    p_deleted_vouchers_count INTEGER,
+    p_delete_source TEXT DEFAULT 'manual'
+)
+RETURNS UUID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_actor TEXT := '';
+    v_archive_id UUID;
+BEGIN
+    IF auth.uid() IS NOT NULL THEN
+        v_actor := COALESCE(public.current_app_user_email(), '');
+    END IF;
+
+    INSERT INTO public.deleted_orders (
+        original_order_id,
+        order_code,
+        customer_id,
+        customer_name,
+        phone,
+        delivery_method,
+        address,
+        note,
+        payment_method,
+        subtotal,
+        discount_amount,
+        shipping_fee,
+        extra_fees,
+        extra_fee_total,
+        total_amount,
+        paid_amount,
+        order_type,
+        order_source,
+        price_tier_id,
+        price_tier_name,
+        original_created_at,
+        deleted_at,
+        deleted_by_email,
+        delete_source,
+        stock_restored,
+        deleted_vouchers_count,
+        order_snapshot,
+        items_snapshot,
+        vouchers_snapshot
+    )
+    VALUES (
+        p_order.id,
+        COALESCE(p_order.order_code, ''),
+        p_order.customer_id,
+        COALESCE(p_order.customer_name, ''),
+        COALESCE(p_order.phone, ''),
+        COALESCE(p_order.delivery_method, 'delivery'),
+        COALESCE(p_order.address, ''),
+        COALESCE(p_order.note, ''),
+        COALESCE(p_order.payment_method, 'transfer'),
+        COALESCE(p_order.subtotal, 0),
+        COALESCE(p_order.discount_amount, 0),
+        COALESCE(p_order.shipping_fee, 0),
+        COALESCE(p_order.extra_fees, '[]'::jsonb),
+        COALESCE(p_order.extra_fee_total, 0),
+        COALESCE(p_order.total_amount, 0),
+        COALESCE(p_order.paid_amount, 0),
+        COALESCE(p_order.order_type, 'retail'),
+        COALESCE(p_order.order_source, 'pos'),
+        p_order.price_tier_id,
+        p_order.price_tier_name,
+        p_order.created_at,
+        NOW(),
+        v_actor,
+        COALESCE(NULLIF(TRIM(p_delete_source), ''), 'manual'),
+        COALESCE(p_stock_restored, false),
+        GREATEST(COALESCE(p_deleted_vouchers_count, 0), 0),
+        to_jsonb(p_order),
+        COALESCE(p_items_snapshot, '[]'::jsonb),
+        COALESCE(p_vouchers_snapshot, '[]'::jsonb)
+    )
+    RETURNING id INTO v_archive_id;
+
+    RETURN v_archive_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.archive_order_to_deleted_orders(public.orders, JSONB, JSONB, BOOLEAN, INTEGER, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.archive_order_to_deleted_orders(public.orders, JSONB, JSONB, BOOLEAN, INTEGER, TEXT) TO authenticated;
 
 -- Hàm & Trigger tự động tính cột ordered_quantity trong products
 CREATE OR REPLACE FUNCTION public.refresh_product_ordered_quantity(p_product_id UUID)
@@ -1521,10 +1794,21 @@ CREATE TRIGGER trg_cash_vouchers_updated_at
 
 ALTER TABLE public.cash_vouchers ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Staff, Manager and Admin read cash_vouchers"
+CREATE POLICY "Manager and Admin read all cash_vouchers"
     ON public.cash_vouchers FOR SELECT
     TO authenticated
-    USING (public.current_app_role() IN ('staff', 'manager', 'admin'));
+    USING (public.current_app_role() IN ('manager', 'admin'));
+
+CREATE POLICY "Staff read own recent customer cash_vouchers"
+    ON public.cash_vouchers FOR SELECT
+    TO authenticated
+    USING (
+        public.current_app_role() = 'staff'
+        AND category IN ('customer_debt', 'sales_income', 'customer_refund')
+        AND NULLIF(TRIM(COALESCE(created_by_email, '')), '') IS NOT NULL
+        AND LOWER(TRIM(created_by_email)) = LOWER(TRIM(COALESCE(public.current_app_user_email(), '')))
+        AND voucher_date >= NOW() - INTERVAL '7 days'
+    );
 
 CREATE POLICY "Staff insert customer cash_vouchers"
     ON public.cash_vouchers FOR INSERT
@@ -1532,6 +1816,8 @@ CREATE POLICY "Staff insert customer cash_vouchers"
     WITH CHECK (
         public.current_app_role() = 'staff'
         AND category IN ('customer_debt', 'sales_income', 'customer_refund')
+        AND LOWER(TRIM(COALESCE(created_by_email, ''))) = LOWER(TRIM(COALESCE(public.current_app_user_email(), '')))
+        AND voucher_date >= NOW() - INTERVAL '7 days'
     );
 
 CREATE POLICY "Manager and Admin full access on cash_vouchers"
@@ -2024,6 +2310,10 @@ BEGIN
         v_order_source := 'storefront';
     END IF;
 
+    IF v_role = 'staff' AND LOWER(TRIM(COALESCE(p_status, ''))) = 'cancelled' THEN
+        RAISE EXCEPTION 'Nhân viên không có quyền tạo đơn ở trạng thái đã hủy';
+    END IF;
+
     IF auth.uid() IS NULL AND v_clean_phone = '' THEN
         RAISE EXCEPTION 'Thiếu số điện thoại liên hệ';
     END IF;
@@ -2240,7 +2530,7 @@ BEGIN
         v_quantity := COALESCE((v_item->>'quantity')::NUMERIC(12, 2), 1);
         v_conv := GREATEST(COALESCE((v_item->>'conversion_factor')::NUMERIC(10, 2), 1), 0.01);
         v_raw_cost := NULLIF(TRIM(COALESCE(v_item->>'cost_price', '')), '');
-        IF v_raw_cost IS NOT NULL THEN
+        IF v_role IN ('manager', 'admin') AND v_raw_cost IS NOT NULL THEN
             v_cost_price := GREATEST(v_raw_cost::NUMERIC(12, 2), 0);
         ELSE
             v_cost_price := GREATEST(ROUND(COALESCE(v_prod_cost, 0) * v_conv, 2), 0);
@@ -2326,8 +2616,12 @@ DECLARE
     v_target_order_id UUID;
     v_prev_customer_id UUID;
     v_customer_id UUID := NULL;
+    v_prev_status TEXT := 'pending';
+    v_prev_is_confirmed BOOLEAN := false;
+    v_prev_is_delivered BOOLEAN := false;
     v_prev_is_paid BOOLEAN := false;
     v_prev_paid_amount NUMERIC(12, 2) := 0;
+    v_prev_created_at TIMESTAMPTZ;
     v_prev_stock_deducted BOOLEAN := false;
     v_prev_prod RECORD;
     v_clean_phone TEXT;
@@ -2368,21 +2662,54 @@ BEGIN
     END IF;
 
     IF p_order_id IS NOT NULL THEN
-        SELECT id, customer_id, is_paid, paid_amount, COALESCE(stock_deducted, false)
-        INTO v_target_order_id, v_prev_customer_id, v_prev_is_paid, v_prev_paid_amount, v_prev_stock_deducted
+        SELECT
+            id, customer_id, status, is_confirmed, is_delivered, is_paid,
+            paid_amount, created_at, COALESCE(stock_deducted, false)
+        INTO
+            v_target_order_id, v_prev_customer_id, v_prev_status, v_prev_is_confirmed,
+            v_prev_is_delivered, v_prev_is_paid, v_prev_paid_amount, v_prev_created_at,
+            v_prev_stock_deducted
         FROM public.orders
         WHERE id = p_order_id;
     END IF;
 
     IF v_target_order_id IS NULL AND COALESCE(TRIM(p_order_code), '') <> '' THEN
-        SELECT id, customer_id, is_paid, paid_amount, COALESCE(stock_deducted, false)
-        INTO v_target_order_id, v_prev_customer_id, v_prev_is_paid, v_prev_paid_amount, v_prev_stock_deducted
+        SELECT
+            id, customer_id, status, is_confirmed, is_delivered, is_paid,
+            paid_amount, created_at, COALESCE(stock_deducted, false)
+        INTO
+            v_target_order_id, v_prev_customer_id, v_prev_status, v_prev_is_confirmed,
+            v_prev_is_delivered, v_prev_is_paid, v_prev_paid_amount, v_prev_created_at,
+            v_prev_stock_deducted
         FROM public.orders
         WHERE order_code = TRIM(p_order_code);
     END IF;
 
     IF v_target_order_id IS NULL THEN
         RAISE EXCEPTION 'Không tìm thấy đơn hàng cần cập nhật';
+    END IF;
+
+    IF v_role = 'staff' THEN
+        IF COALESCE(v_prev_status, 'pending') = 'cancelled' THEN
+            RAISE EXCEPTION 'Nhân viên không có quyền chỉnh sửa đơn đã hủy';
+        END IF;
+        IF (
+            (COALESCE(v_prev_is_confirmed, false)
+             AND COALESCE(v_prev_is_delivered, false)
+             AND COALESCE(v_prev_is_paid, false))
+            OR COALESCE(v_prev_status, 'pending') = 'completed'
+        ) THEN
+            RAISE EXCEPTION 'Nhân viên không có quyền chỉnh sửa đơn đã hoàn tất';
+        END IF;
+        IF v_prev_created_at < NOW() - INTERVAL '24 hours' THEN
+            RAISE EXCEPTION 'Nhân viên chỉ được phép chỉnh sửa đơn hàng phát sinh trong 24 giờ gần nhất';
+        END IF;
+        IF LOWER(TRIM(COALESCE(p_status, ''))) = 'cancelled' THEN
+            RAISE EXCEPTION 'Nhân viên không có quyền hủy đơn hàng';
+        END IF;
+        IF COALESCE(v_prev_is_paid, false) = true AND COALESCE(p_mark_paid, false) = false THEN
+            RAISE EXCEPTION 'Nhân viên không có quyền hủy trạng thái đã thanh toán của đơn hàng';
+        END IF;
     END IF;
 
     IF p_delivery_method NOT IN ('delivery', 'pickup') THEN
@@ -2615,7 +2942,7 @@ BEGIN
         v_quantity := COALESCE((v_item->>'quantity')::NUMERIC(12, 2), 1);
         v_conv := GREATEST(COALESCE((v_item->>'conversion_factor')::NUMERIC(10, 2), 1), 0.01);
         v_raw_cost := NULLIF(TRIM(COALESCE(v_item->>'cost_price', '')), '');
-        IF v_raw_cost IS NOT NULL THEN
+        IF v_role IN ('manager', 'admin') AND v_raw_cost IS NOT NULL THEN
             v_cost_price := GREATEST(v_raw_cost::NUMERIC(12, 2), 0);
         ELSE
             v_cost_price := GREATEST(ROUND(COALESCE(v_prod_cost, 0) * v_conv, 2), 0);
@@ -3728,14 +4055,30 @@ BEGIN
         RAISE EXCEPTION 'Thiếu mã phiếu thu/chi';
     END IF;
 
-    SELECT COALESCE(email, '') INTO v_email FROM public.user_profiles WHERE user_id = auth.uid();
+    v_email := COALESCE(NULLIF(TRIM(public.current_app_user_email()), ''), '');
 
     IF p_order_id IS NOT NULL THEN
-        SELECT id, order_code, customer_id, customer_name
+        SELECT id, order_code, customer_id, customer_name, status, is_confirmed, is_delivered, is_paid, created_at
         INTO v_ord
         FROM public.orders
         WHERE id = p_order_id;
         IF FOUND THEN
+            IF v_role = 'staff' AND p_category = 'customer_refund' THEN
+                IF COALESCE(v_ord.status, 'pending') = 'cancelled' THEN
+                    RAISE EXCEPTION 'Nhân viên không có quyền lập phiếu hoàn tiền cho đơn đã hủy';
+                END IF;
+                IF (
+                    (COALESCE(v_ord.is_confirmed, false)
+                     AND COALESCE(v_ord.is_delivered, false)
+                     AND COALESCE(v_ord.is_paid, false))
+                    OR COALESCE(v_ord.status, 'pending') = 'completed'
+                ) THEN
+                    RAISE EXCEPTION 'Nhân viên không có quyền lập phiếu hoàn tiền cho đơn đã hoàn tất';
+                END IF;
+                IF v_ord.created_at < NOW() - INTERVAL '24 hours' THEN
+                    RAISE EXCEPTION 'Nhân viên không có quyền lập phiếu hoàn tiền cho đơn đã quá 24 giờ';
+                END IF;
+            END IF;
             v_resolved_related_code := COALESCE(NULLIF(v_resolved_related_code, ''), v_ord.order_code);
             v_resolved_customer_id := COALESCE(v_resolved_customer_id, v_ord.customer_id);
             v_resolved_counterparty := COALESCE(NULLIF(v_resolved_counterparty, ''), NULLIF(v_ord.customer_name, ''));
@@ -3794,6 +4137,7 @@ BEGIN
     IF p_voucher_type = 'receipt' AND p_category IN ('customer_debt', 'sales_income') THEN
         v_remaining := p_amount;
         PERFORM set_config('app.skip_order_voucher_sync', '1', true);
+        PERFORM set_config('app.staff_receipt_payment_update', '1', true);
 
         IF p_order_id IS NOT NULL THEN
             SELECT id, total_amount, paid_amount, is_paid
@@ -3858,6 +4202,7 @@ BEGIN
             END LOOP;
         END IF;
 
+        PERFORM set_config('app.staff_receipt_payment_update', '0', true);
         PERFORM set_config('app.skip_order_voucher_sync', '0', true);
     END IF;
 
@@ -4192,6 +4537,10 @@ BEGIN
         RAISE EXCEPTION 'Thao tác cập nhật hàng loạt không hợp lệ: %', p_action;
     END IF;
 
+    IF v_role = 'staff' AND v_action NOT IN ('confirm', 'deliver', 'pay', 'pay_cash', 'pay_transfer') THEN
+        RAISE EXCEPTION 'Nhân viên không có quyền thực hiện thao tác hàng loạt này: %', p_action;
+    END IF;
+
     SELECT ARRAY_AGG(DISTINCT x)
     INTO v_order_ids
     FROM UNNEST(COALESCE(p_order_ids, ARRAY[]::UUID[])) AS x
@@ -4199,6 +4548,24 @@ BEGIN
 
     IF v_order_ids IS NULL OR COALESCE(array_length(v_order_ids, 1), 0) = 0 THEN
         RETURN jsonb_build_object('updated_count', 0);
+    END IF;
+
+    IF v_role = 'staff' AND EXISTS (
+        SELECT 1
+        FROM public.orders o
+        WHERE o.id = ANY(v_order_ids)
+          AND (
+              COALESCE(o.status, 'pending') = 'cancelled'
+              OR (
+                  COALESCE(o.is_confirmed, false) = true
+                  AND COALESCE(o.is_delivered, false) = true
+                  AND COALESCE(o.is_paid, false) = true
+              )
+              OR COALESCE(o.status, 'pending') = 'completed'
+              OR o.created_at < NOW() - INTERVAL '24 hours'
+          )
+    ) THEN
+        RAISE EXCEPTION 'Có đơn hàng đã hoàn tất, đã hủy hoặc quá 24 giờ nên nhân viên không thể cập nhật hàng loạt';
     END IF;
 
     IF v_action = 'confirm' THEN
@@ -4355,6 +4722,11 @@ DECLARE
     v_deleted_count INTEGER := 0;
     v_adjusted_products INTEGER := 0;
     v_deleted_vouchers INTEGER := 0;
+    v_ord public.orders%ROWTYPE;
+    v_items_snapshot JSONB;
+    v_vouchers_snapshot JSONB;
+    v_order_voucher_count INTEGER;
+    v_order_stock_restored BOOLEAN;
     v_prod RECORD;
     v_cv RECORD;
     v_prod_id UUID;
@@ -4376,6 +4748,38 @@ BEGIN
             'deleted_vouchers', 0
         );
     END IF;
+
+    FOR v_ord IN
+        SELECT *
+        FROM public.orders
+        WHERE id = ANY(v_order_ids)
+    LOOP
+        SELECT COALESCE(jsonb_agg(to_jsonb(oi.*) ORDER BY oi.created_at ASC, oi.id ASC), '[]'::jsonb)
+        INTO v_items_snapshot
+        FROM public.order_items oi
+        WHERE oi.order_id = v_ord.id;
+
+        SELECT
+            COALESCE(jsonb_agg(to_jsonb(cv.*) ORDER BY cv.created_at ASC, cv.id ASC), '[]'::jsonb),
+            COUNT(*)::INTEGER
+        INTO v_vouchers_snapshot, v_order_voucher_count
+        FROM public.cash_vouchers cv
+        WHERE cv.order_id = v_ord.id;
+
+        v_order_stock_restored := (
+            COALESCE(v_ord.status, 'pending') <> 'cancelled'
+            AND COALESCE(v_ord.stock_deducted, false) = true
+        );
+
+        PERFORM public.archive_order_to_deleted_orders(
+            v_ord,
+            v_items_snapshot,
+            v_vouchers_snapshot,
+            v_order_stock_restored,
+            v_order_voucher_count,
+            'bulk_delete'
+        );
+    END LOOP;
 
     SELECT ARRAY_AGG(DISTINCT COALESCE(oi.product_id, p.id))
     INTO v_affected_product_ids
@@ -4432,11 +4836,13 @@ BEGIN
         v_deleted_vouchers := v_deleted_vouchers + 1;
     END LOOP;
 
+    PERFORM set_config('app.skip_deleted_order_archive', '1', true);
     PERFORM set_config('app.skip_order_delete_stock', '1', true);
     PERFORM set_config('app.skip_order_delete_vouchers', '1', true);
     DELETE FROM public.orders
     WHERE id = ANY(v_order_ids);
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
+    PERFORM set_config('app.skip_deleted_order_archive', '0', true);
     PERFORM set_config('app.skip_order_delete_stock', '0', true);
     PERFORM set_config('app.skip_order_delete_vouchers', '0', true);
 
@@ -4574,6 +4980,11 @@ DECLARE
     v_deleted_count INTEGER := 0;
     v_adjusted_products INTEGER := 0;
     v_deleted_vouchers INTEGER := 0;
+    v_ord public.orders%ROWTYPE;
+    v_items_snapshot JSONB;
+    v_vouchers_snapshot JSONB;
+    v_order_voucher_count INTEGER;
+    v_order_stock_restored BOOLEAN;
     v_prod RECORD;
     v_cv RECORD;
     v_prod_id UUID;
@@ -4595,6 +5006,39 @@ BEGIN
             'deleted_vouchers', 0
         );
     END IF;
+
+    FOR v_ord IN
+        SELECT *
+        FROM public.orders
+        WHERE id = ANY(v_order_ids)
+    LOOP
+        SELECT COALESCE(jsonb_agg(to_jsonb(oi.*) ORDER BY oi.created_at ASC, oi.id ASC), '[]'::jsonb)
+        INTO v_items_snapshot
+        FROM public.order_items oi
+        WHERE oi.order_id = v_ord.id;
+
+        SELECT
+            COALESCE(jsonb_agg(to_jsonb(cv.*) ORDER BY cv.created_at ASC, cv.id ASC), '[]'::jsonb),
+            COUNT(*)::INTEGER
+        INTO v_vouchers_snapshot, v_order_voucher_count
+        FROM public.cash_vouchers cv
+        WHERE cv.order_id = v_ord.id;
+
+        v_order_stock_restored := (
+            COALESCE(p_adjust_stock, false)
+            AND COALESCE(v_ord.status, 'pending') <> 'cancelled'
+            AND COALESCE(v_ord.stock_deducted, false) = true
+        );
+
+        PERFORM public.archive_order_to_deleted_orders(
+            v_ord,
+            v_items_snapshot,
+            v_vouchers_snapshot,
+            v_order_stock_restored,
+            CASE WHEN COALESCE(p_delete_linked_vouchers, true) THEN v_order_voucher_count ELSE 0 END,
+            'admin_bulk_delete'
+        );
+    END LOOP;
 
     SELECT ARRAY_AGG(DISTINCT COALESCE(oi.product_id, p.id))
     INTO v_affected_product_ids
@@ -4655,11 +5099,13 @@ BEGIN
         END LOOP;
     END IF;
 
+    PERFORM set_config('app.skip_deleted_order_archive', '1', true);
     PERFORM set_config('app.skip_order_delete_stock', '1', true);
     PERFORM set_config('app.skip_order_delete_vouchers', '1', true);
     DELETE FROM public.orders
     WHERE id = ANY(v_order_ids);
     GET DIAGNOSTICS v_deleted_count = ROW_COUNT;
+    PERFORM set_config('app.skip_deleted_order_archive', '0', true);
     PERFORM set_config('app.skip_order_delete_stock', '0', true);
     PERFORM set_config('app.skip_order_delete_vouchers', '0', true);
 
@@ -4680,6 +5126,280 @@ $$;
 
 REVOKE ALL ON FUNCTION public.admin_bulk_delete_orders(UUID[], BOOLEAN, BOOLEAN) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.admin_bulk_delete_orders(UUID[], BOOLEAN, BOOLEAN) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.restore_deleted_order(
+    p_deleted_order_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_role TEXT;
+    v_del public.deleted_orders%ROWTYPE;
+    v_customer_id UUID := NULL;
+    v_price_tier_id UUID := NULL;
+    v_restored_order_id UUID;
+    v_base_code TEXT;
+    v_candidate_code TEXT;
+    v_suffix_idx INTEGER := 0;
+    v_should_deduct_stock BOOLEAN := false;
+    v_item JSONB;
+    v_raw_product_id TEXT;
+    v_resolved_product_id UUID;
+    v_qty NUMERIC(12, 2);
+    v_conv NUMERIC(10, 2);
+    v_sku TEXT;
+    v_prod_rec RECORD;
+    v_affected_product_ids UUID[] := ARRAY[]::UUID[];
+    v_prod_id UUID;
+BEGIN
+    v_role := public.current_app_role();
+    IF auth.uid() IS NULL OR v_role NOT IN ('manager', 'admin') THEN
+        RAISE EXCEPTION 'Chỉ tài khoản quản lý hoặc quản trị mới được phép khôi phục đơn hàng đã xóa';
+    END IF;
+
+    SELECT *
+    INTO v_del
+    FROM public.deleted_orders
+    WHERE id = p_deleted_order_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Không tìm thấy đơn hàng đã xóa để khôi phục';
+    END IF;
+
+    IF v_del.customer_id IS NOT NULL
+       AND EXISTS (SELECT 1 FROM public.customers WHERE id = v_del.customer_id) THEN
+        v_customer_id := v_del.customer_id;
+    END IF;
+
+    IF v_del.price_tier_id IS NOT NULL
+       AND EXISTS (SELECT 1 FROM public.price_tiers WHERE id = v_del.price_tier_id) THEN
+        v_price_tier_id := v_del.price_tier_id;
+    END IF;
+
+    v_base_code := COALESCE(
+        NULLIF(TRIM(v_del.order_code), ''),
+        'KP-' || UPPER(LEFT(v_del.original_order_id::text, 8))
+    );
+    v_candidate_code := v_base_code;
+    WHILE EXISTS (SELECT 1 FROM public.orders WHERE order_code = v_candidate_code) LOOP
+        v_suffix_idx := v_suffix_idx + 1;
+        v_candidate_code := CASE
+            WHEN v_suffix_idx = 1 THEN v_base_code || '-KP'
+            ELSE v_base_code || '-KP' || v_suffix_idx::text
+        END;
+    END LOOP;
+
+    IF NOT EXISTS (SELECT 1 FROM public.orders WHERE id = v_del.original_order_id) THEN
+        v_restored_order_id := v_del.original_order_id;
+    ELSE
+        v_restored_order_id := gen_random_uuid();
+    END IF;
+
+    v_should_deduct_stock := (
+        COALESCE(v_del.stock_restored, false) = true
+        OR COALESCE(v_del.order_snapshot->>'status', '') = 'cancelled'
+        OR NOT COALESCE((v_del.order_snapshot->>'stock_deducted')::boolean, false)
+    );
+
+    INSERT INTO public.orders (
+        id,
+        order_code,
+        customer_id,
+        customer_name,
+        phone,
+        delivery_method,
+        address,
+        note,
+        payment_method,
+        subtotal,
+        discount_amount,
+        shipping_fee,
+        extra_fees,
+        extra_fee_total,
+        total_amount,
+        paid_amount,
+        status,
+        is_confirmed,
+        is_delivered,
+        is_paid,
+        order_type,
+        order_source,
+        price_tier_id,
+        price_tier_name,
+        stock_deducted,
+        confirmed_at,
+        delivered_at,
+        paid_at,
+        confirmed_by_email,
+        delivered_by_email,
+        paid_by_email,
+        created_at
+    )
+    VALUES (
+        v_restored_order_id,
+        v_candidate_code,
+        v_customer_id,
+        COALESCE(v_del.customer_name, ''),
+        COALESCE(v_del.phone, ''),
+        CASE WHEN v_del.delivery_method = 'pickup' THEN 'pickup' ELSE 'delivery' END,
+        COALESCE(v_del.address, ''),
+        COALESCE(v_del.note, ''),
+        CASE
+            WHEN LOWER(TRIM(COALESCE(v_del.payment_method, ''))) IN ('cash', 'cod') THEN LOWER(TRIM(v_del.payment_method))
+            ELSE 'transfer'
+        END,
+        GREATEST(COALESCE(v_del.subtotal, 0), 0),
+        GREATEST(COALESCE(v_del.discount_amount, 0), 0),
+        GREATEST(COALESCE(v_del.shipping_fee, 0), 0),
+        COALESCE(v_del.extra_fees, '[]'::jsonb),
+        GREATEST(COALESCE(v_del.extra_fee_total, 0), 0),
+        GREATEST(COALESCE(v_del.total_amount, 0), 0),
+        0,
+        'pending',
+        false,
+        false,
+        false,
+        CASE WHEN v_del.order_type = 'wholesale' THEN 'wholesale' ELSE 'retail' END,
+        CASE
+            WHEN v_del.order_source IN ('storefront', 'pos', 'wholesale') THEN v_del.order_source
+            ELSE 'pos'
+        END,
+        v_price_tier_id,
+        v_del.price_tier_name,
+        true,
+        NULL,
+        NULL,
+        NULL,
+        '',
+        '',
+        '',
+        COALESCE(v_del.original_created_at, NOW())
+    );
+
+    FOR v_item IN
+        SELECT value
+        FROM jsonb_array_elements(COALESCE(v_del.items_snapshot, '[]'::jsonb))
+    LOOP
+        v_resolved_product_id := NULL;
+        v_raw_product_id := NULLIF(TRIM(COALESCE(v_item->>'product_id', '')), '');
+        v_sku := TRIM(COALESCE(v_item->>'sku', ''));
+        v_qty := GREATEST(COALESCE((v_item->>'quantity')::numeric, 1), 0.01);
+        v_conv := GREATEST(COALESCE((v_item->>'conversion_factor')::numeric, 1), 0.01);
+
+        IF v_raw_product_id IS NOT NULL
+           AND v_raw_product_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+           AND EXISTS (SELECT 1 FROM public.products WHERE id = v_raw_product_id::uuid) THEN
+            v_resolved_product_id := v_raw_product_id::uuid;
+        ELSIF v_sku <> '' THEN
+            SELECT p.id
+            INTO v_resolved_product_id
+            FROM public.products p
+            WHERE UPPER(p.sku) = UPPER(v_sku)
+            LIMIT 1;
+        END IF;
+
+        INSERT INTO public.order_items (
+            order_id,
+            product_id,
+            sku,
+            product_name,
+            variant,
+            unit,
+            unit_price,
+            cost_price,
+            quantity,
+            conversion_factor,
+            discount_percent,
+            discount_amount,
+            line_total,
+            image_url
+        )
+        VALUES (
+            v_restored_order_id,
+            v_resolved_product_id,
+            v_sku,
+            COALESCE(NULLIF(TRIM(v_item->>'product_name'), ''), 'Sản phẩm'),
+            COALESCE(NULLIF(TRIM(v_item->>'variant'), ''), 'Tiêu chuẩn'),
+            COALESCE(NULLIF(TRIM(v_item->>'unit'), ''), 'Cái'),
+            GREATEST(COALESCE((v_item->>'unit_price')::numeric, 0), 0),
+            CASE
+                WHEN v_item ? 'cost_price' AND v_item->>'cost_price' IS NOT NULL AND TRIM(v_item->>'cost_price') <> ''
+                    THEN GREATEST((v_item->>'cost_price')::numeric, 0)
+                ELSE NULL
+            END,
+            v_qty,
+            v_conv,
+            GREATEST(LEAST(COALESCE((v_item->>'discount_percent')::numeric, 0), 100), 0),
+            GREATEST(COALESCE((v_item->>'discount_amount')::numeric, 0), 0),
+            GREATEST(COALESCE((v_item->>'line_total')::numeric, 0), 0),
+            NULLIF(TRIM(COALESCE(v_item->>'image_url', '')), '')
+        );
+
+        IF v_resolved_product_id IS NOT NULL THEN
+            v_affected_product_ids := array_append(v_affected_product_ids, v_resolved_product_id);
+        END IF;
+    END LOOP;
+
+    IF v_should_deduct_stock THEN
+        FOR v_prod_rec IN
+            SELECT
+                COALESCE(oi.product_id, p.id) AS resolved_product_id,
+                SUM(
+                    GREATEST(COALESCE(oi.quantity, 0), 0)
+                    * GREATEST(COALESCE(oi.conversion_factor, 1), 0.01)
+                ) AS deduct_qty
+            FROM public.order_items oi
+            LEFT JOIN public.products p
+                ON oi.product_id IS NULL
+               AND NULLIF(TRIM(oi.sku), '') IS NOT NULL
+               AND UPPER(p.sku) = UPPER(TRIM(oi.sku))
+            WHERE oi.order_id = v_restored_order_id
+              AND COALESCE(oi.product_id, p.id) IS NOT NULL
+            GROUP BY COALESCE(oi.product_id, p.id)
+        LOOP
+            IF COALESCE(v_prod_rec.deduct_qty, 0) > 0 THEN
+                PERFORM set_config('app.stock_movement_type', 'sale_out', true);
+                PERFORM set_config('app.stock_ref_type', 'order', true);
+                PERFORM set_config('app.stock_ref_id', v_restored_order_id::text, true);
+                PERFORM set_config('app.stock_ref_code', v_candidate_code, true);
+                PERFORM set_config('app.stock_note', 'Trừ kho do khôi phục đơn ' || v_candidate_code, true);
+
+                UPDATE public.products
+                SET stock_quantity = stock_quantity - v_prod_rec.deduct_qty
+                WHERE id = v_prod_rec.resolved_product_id;
+            END IF;
+        END LOOP;
+    END IF;
+
+    IF array_length(v_affected_product_ids, 1) IS NOT NULL THEN
+        FOR v_prod_id IN
+            SELECT DISTINCT x
+            FROM UNNEST(v_affected_product_ids) AS x
+        LOOP
+            PERFORM public.refresh_product_ordered_quantity(v_prod_id);
+        END LOOP;
+    END IF;
+
+    PERFORM public.refresh_customer_order_stats(v_customer_id);
+
+    DELETE FROM public.deleted_orders
+    WHERE id = p_deleted_order_id;
+
+    RETURN jsonb_build_object(
+        'ok', true,
+        'order_id', v_restored_order_id,
+        'order_code', v_candidate_code,
+        'stock_deducted', v_should_deduct_stock
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.restore_deleted_order(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.restore_deleted_order(UUID) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.admin_bulk_delete_purchase_orders(
     p_po_ids UUID[],
@@ -5376,3 +6096,42 @@ CREATE POLICY "Admin delete product images"
         bucket_id = 'product-images'
         AND public.current_app_role() IN ('manager', 'admin')
     );
+
+-- ============================================================================
+-- 10. Bật Supabase Realtime cho 6 bảng đồng bộ tức thì
+-- ============================================================================
+DO $$
+DECLARE
+    v_tbl TEXT;
+    v_tables TEXT[] := ARRAY[
+        'orders',
+        'order_items',
+        'deleted_orders',
+        'products',
+        'cash_vouchers',
+        'customers'
+    ];
+BEGIN
+    FOREACH v_tbl IN ARRAY v_tables
+    LOOP
+        IF EXISTS (
+            SELECT 1
+            FROM pg_tables
+            WHERE schemaname = 'public'
+              AND tablename = v_tbl
+        ) AND NOT EXISTS (
+            SELECT 1
+            FROM pg_publication_tables
+            WHERE pubname = 'supabase_realtime'
+              AND schemaname = 'public'
+              AND tablename = v_tbl
+        ) THEN
+            EXECUTE format(
+                'ALTER PUBLICATION supabase_realtime ADD TABLE public.%I',
+                v_tbl
+            );
+        END IF;
+    END LOOP;
+END
+$$;
+

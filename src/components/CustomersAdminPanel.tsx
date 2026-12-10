@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -20,6 +20,7 @@ import {
   type UpsertCustomerInput,
 } from '../lib/supabaseAdmin';
 import type {
+  CustomerEditRequest,
   CustomerRecord,
   OrderRecord,
   PriceTierRecord,
@@ -34,8 +35,12 @@ import {
 import {
   buildMergedCustomerPreview,
   calculateCustomerDebtMap,
+  canDeleteOrdersForRole,
   CUSTOMER_GROUP_OPTIONS,
+  doesOrderBelongToCustomer,
   doesOrderCountTowardDebt,
+  findCustomerForOrderTarget,
+  getCustomerMergeableUnpaidOrders,
   getOrderRemainingDebt,
 } from '../utils/adminLogic';
 import {
@@ -62,6 +67,17 @@ interface CustomersAdminPanelProps {
   onRefresh: () => Promise<void>;
   onOpenCashVoucher?: (draft: QuickVoucherDraft) => void;
   onViewCustomerOrderHistory?: (customer: CustomerRecord) => void;
+  pendingCustomerToEdit?: CustomerEditRequest | null;
+  onConsumePendingCustomerToEdit?: () => void;
+  onMergeCustomerUnpaidOrders?: (
+    customer: CustomerRecord,
+    sourceOrders: OrderRecord[],
+  ) => Promise<{
+    ok: boolean;
+    mergedOrder?: OrderRecord;
+    deletedCount?: number;
+    errorMessage?: string;
+  }>;
 }
 
 interface CustomerFormState {
@@ -120,6 +136,9 @@ export function CustomersAdminPanel({
   onRefresh,
   onOpenCashVoucher,
   onViewCustomerOrderHistory,
+  pendingCustomerToEdit = null,
+  onConsumePendingCustomerToEdit,
+  onMergeCustomerUnpaidOrders,
 }: CustomersAdminPanelProps) {
   const canBulkModify = userRole === 'admin' || userRole === 'manager';
 
@@ -147,6 +166,10 @@ export function CustomersAdminPanel({
   const [formError, setFormError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmMergeUnpaidOrders, setConfirmMergeUnpaidOrders] = useState(false);
+  const [isMergingUnpaidOrders, setIsMergingUnpaidOrders] = useState(false);
+  const [mergeUnpaidError, setMergeUnpaidError] = useState<string | null>(null);
+  const [mergeUnpaidSuccess, setMergeUnpaidSuccess] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const customerDebtMap = useMemo(
@@ -269,6 +292,9 @@ export function CustomersAdminPanel({
   const openCreate = () => {
     setForm(EMPTY_CUSTOMER_FORM);
     setConfirmDeleteId(null);
+    setConfirmMergeUnpaidOrders(false);
+    setMergeUnpaidError(null);
+    setMergeUnpaidSuccess(null);
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -289,9 +315,37 @@ export function CustomersAdminPanel({
       notes: customer.notes,
     });
     setConfirmDeleteId(null);
+    setConfirmMergeUnpaidOrders(false);
+    setMergeUnpaidError(null);
+    setMergeUnpaidSuccess(null);
     setFormError(null);
     setIsFormOpen(true);
   };
+
+  useEffect(() => {
+    if (!pendingCustomerToEdit || !pendingCustomerToEdit.nonce) return;
+    const matched = findCustomerForOrderTarget(customers, {
+      customerId: pendingCustomerToEdit.customerId,
+      phone: pendingCustomerToEdit.phone,
+    });
+    if (matched) {
+      openEdit(matched);
+    } else {
+      setForm({
+        ...EMPTY_CUSTOMER_FORM,
+        fullName: (pendingCustomerToEdit.customerName ?? '').trim(),
+        phone: (pendingCustomerToEdit.phone ?? '').trim(),
+        defaultAddress: (pendingCustomerToEdit.address ?? '').trim(),
+      });
+      setConfirmDeleteId(null);
+      setConfirmMergeUnpaidOrders(false);
+      setMergeUnpaidError(null);
+      setMergeUnpaidSuccess(null);
+      setFormError(null);
+      setIsFormOpen(true);
+    }
+    onConsumePendingCustomerToEdit?.();
+  }, [pendingCustomerToEdit, customers, onConsumePendingCustomerToEdit]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -472,14 +526,88 @@ export function CustomersAdminPanel({
     }
   };
 
+  const editingCustomerRecord = useMemo<CustomerRecord | null>(() => {
+    if (!form.id) return null;
+    return (
+      customers.find((c) => c.id === form.id) ?? {
+        id: form.id,
+        phone: form.phone,
+        fullName: form.fullName,
+        defaultAddress: form.defaultAddress,
+        area: form.area || null,
+        customerGroup: form.customerGroup || 'Khách lẻ',
+        defaultPriceTierId: form.defaultPriceTierId || null,
+        taxCode: form.taxCode || null,
+        bankAccount: form.bankAccount || null,
+        bankName: form.bankName || null,
+        email: form.email || null,
+        notes: form.notes,
+        totalOrders: 0,
+        totalSpent: 0,
+        lastOrderAt: '',
+      }
+    );
+  }, [customers, form]);
+
   const editingCustomerDebt = form.id
     ? customerDebtMap.get(form.id) ?? null
     : null;
 
   const editingCustomerOrders = useMemo(() => {
-    if (!form.id) return [];
-    return orders.filter((o) => o.customerId === form.id).slice(0, 5);
-  }, [orders, form.id]);
+    if (!editingCustomerRecord) return [];
+    return orders
+      .filter((o) => doesOrderBelongToCustomer(o, editingCustomerRecord))
+      .slice(0, 5);
+  }, [orders, editingCustomerRecord]);
+
+  const editingCustomerUnpaidOrders = useMemo(() => {
+    if (!editingCustomerRecord) return [];
+    return getCustomerMergeableUnpaidOrders(orders, editingCustomerRecord);
+  }, [orders, editingCustomerRecord]);
+
+  const editingCustomerUnpaidRemainingTotal = useMemo(
+    () =>
+      editingCustomerUnpaidOrders.reduce(
+        (sum, order) => sum + getOrderRemainingDebt(order),
+        0,
+      ),
+    [editingCustomerUnpaidOrders],
+  );
+
+  const canMergeUnpaidOrders = canDeleteOrdersForRole(userRole);
+
+  const handleConfirmMergeUnpaidOrders = async () => {
+    if (
+      !onMergeCustomerUnpaidOrders ||
+      !editingCustomerRecord ||
+      editingCustomerUnpaidOrders.length < 2 ||
+      isMergingUnpaidOrders
+    ) {
+      return;
+    }
+    setMergeUnpaidError(null);
+    setMergeUnpaidSuccess(null);
+    setIsMergingUnpaidOrders(true);
+    try {
+      const res = await onMergeCustomerUnpaidOrders(
+        editingCustomerRecord,
+        editingCustomerUnpaidOrders,
+      );
+      if (!res.ok) {
+        setMergeUnpaidError(
+          res.errorMessage ?? 'Không thể gộp các đơn chưa thanh toán.',
+        );
+        return;
+      }
+      setConfirmMergeUnpaidOrders(false);
+      const summary = `Đã gộp ${res.deletedCount ?? editingCustomerUnpaidOrders.length} đơn chưa thanh toán thành đơn ${res.mergedOrder?.orderCode ?? ''} (Ghi chú: Đơn gộp) để thanh toán 1 lần.`;
+      setMergeUnpaidSuccess(summary);
+      setFeedback(summary);
+      await onRefresh();
+    } finally {
+      setIsMergingUnpaidOrders(false);
+    }
+  };
 
   return (
     <div id="customers-management" className="space-y-6">
@@ -1252,51 +1380,149 @@ export function CustomersAdminPanel({
                 />
               </div>
 
-              {form.id && editingCustomerOrders.length > 0 && (
-                <div className="space-y-1.5 pt-2 border-t border-slate-200">
-                  <p className="text-xs font-semibold text-slate-700">
-                    5 đơn hàng gần nhất
-                  </p>
-                  <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg text-xs">
-                    {editingCustomerOrders.map((ord) => {
-                      const remaining = getOrderRemainingDebt(ord);
-                      return (
-                        <div
-                          key={ord.orderCode}
-                          className="px-3 py-2 flex items-center justify-between gap-2"
+              {form.id &&
+                (editingCustomerOrders.length > 0 ||
+                  editingCustomerUnpaidOrders.length >= 2) && (
+                <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-slate-700">
+                      5 đơn hàng gần nhất
+                    </p>
+                    {canMergeUnpaidOrders &&
+                      onMergeCustomerUnpaidOrders &&
+                      editingCustomerUnpaidOrders.length >= 2 &&
+                      !confirmMergeUnpaidOrders && (
+                        <button
+                          type="button"
+                          data-testid="merge-unpaid-orders-button"
+                          onClick={() => {
+                            setMergeUnpaidError(null);
+                            setMergeUnpaidSuccess(null);
+                            setConfirmMergeUnpaidOrders(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors cursor-pointer"
                         >
-                          <div>
-                            <span className="font-mono font-semibold text-slate-900">
-                              {ord.orderCode}
-                            </span>
-                            <span className="text-slate-500 ml-2">
-                              {ord.createdAt}
-                            </span>
-                          </div>
-                          <div className="text-right tabular-nums">
-                            <span className="font-semibold text-slate-900">
-                              {formatVnd(ord.total)}
-                            </span>
-                            {ord.status === 'cancelled' ? (
-                              <span className="ml-2 text-slate-500">Đã hủy</span>
-                            ) : !doesOrderCountTowardDebt(ord) ? (
-                              <span className="ml-2 text-slate-500">
-                                Đã đặt (chưa tính nợ)
-                              </span>
-                            ) : remaining > 0 ? (
-                              <span className="ml-2 text-rose-700 font-semibold">
-                                (Nợ {formatVnd(remaining)})
-                              </span>
-                            ) : (
-                              <span className="ml-2 text-emerald-700">
-                                Đã thu
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                          <GitMerge className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>
+                            Gộp {editingCustomerUnpaidOrders.length} đơn chưa thanh toán (
+                            {formatVnd(editingCustomerUnpaidRemainingTotal)})
+                          </span>
+                        </button>
+                      )}
                   </div>
+
+                  {confirmMergeUnpaidOrders &&
+                    editingCustomerUnpaidOrders.length >= 2 && (
+                      <div
+                        role="alertdialog"
+                        aria-label="Xác nhận gộp các đơn chưa thanh toán"
+                        data-testid="merge-unpaid-orders-confirm"
+                        className="p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2 text-xs text-amber-950"
+                      >
+                        <p className="font-bold">
+                          Gộp {editingCustomerUnpaidOrders.length} đơn chưa thanh toán thành 1 đơn tổng?
+                        </p>
+                        <p className="leading-relaxed">
+                          Các đơn sẽ gộp:{' '}
+                          <span className="font-mono font-semibold">
+                            {editingCustomerUnpaidOrders
+                              .map((o) => o.orderCode)
+                              .join(', ')}
+                          </span>{' '}
+                          · Tổng còn nợ:{' '}
+                          <strong>
+                            {formatVnd(editingCustomerUnpaidRemainingTotal)}
+                          </strong>
+                          . Đơn tổng mới có ghi chú <strong>&quot;Đơn gộp&quot;</strong> và
+                          sẽ xóa {editingCustomerUnpaidOrders.length} đơn cũ (lưu vào lịch sử đơn đã xóa).
+                        </p>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={isMergingUnpaidOrders}
+                            onClick={() => setConfirmMergeUnpaidOrders(false)}
+                            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="confirm-merge-unpaid-orders-button"
+                            disabled={isMergingUnpaidOrders}
+                            onClick={() => void handleConfirmMergeUnpaidOrders()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer disabled:opacity-60"
+                          >
+                            <GitMerge className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              {isMergingUnpaidOrders
+                                ? 'Đang gộp đơn...'
+                                : 'Xác nhận gộp thành 1 đơn'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                  {mergeUnpaidError && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-lg"
+                    >
+                      {mergeUnpaidError}
+                    </div>
+                  )}
+
+                  {mergeUnpaidSuccess && (
+                    <div
+                      role="status"
+                      className="px-3 py-2 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg"
+                    >
+                      {mergeUnpaidSuccess}
+                    </div>
+                  )}
+
+                  {editingCustomerOrders.length > 0 && (
+                    <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg text-xs">
+                      {editingCustomerOrders.map((ord) => {
+                        const remaining = getOrderRemainingDebt(ord);
+                        return (
+                          <div
+                            key={ord.orderCode}
+                            className="px-3 py-2 flex items-center justify-between gap-2"
+                          >
+                            <div>
+                              <span className="font-mono font-semibold text-slate-900">
+                                {ord.orderCode}
+                              </span>
+                              <span className="text-slate-500 ml-2">
+                                {ord.createdAt}
+                              </span>
+                            </div>
+                            <div className="text-right tabular-nums">
+                              <span className="font-semibold text-slate-900">
+                                {formatVnd(ord.total)}
+                              </span>
+                              {ord.status === 'cancelled' ? (
+                                <span className="ml-2 text-slate-500">Đã hủy</span>
+                              ) : !doesOrderCountTowardDebt(ord) ? (
+                                <span className="ml-2 text-slate-500">
+                                  Đã đặt (chưa tính nợ)
+                                </span>
+                              ) : remaining > 0 ? (
+                                <span className="ml-2 text-rose-700 font-semibold">
+                                  (Nợ {formatVnd(remaining)})
+                                </span>
+                              ) : (
+                                <span className="ml-2 text-emerald-700">
+                                  Đã thu
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 

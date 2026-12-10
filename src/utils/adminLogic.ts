@@ -1,5 +1,6 @@
 import type {
   AdminTab,
+  CartItem,
   CashVoucherCategory,
   CashVoucherPaymentMethod,
   CashVoucherRecord,
@@ -24,7 +25,15 @@ import type {
   SupplierRecord,
   UserRole,
 } from '../types/shop';
-import { getProductActivityTimestamp, normalizeVietnameseText } from './shopLogic';
+import {
+  formatDateTime24hWithWeekday,
+  formatDateWithWeekday,
+  formatShortMonthDay,
+  generateUniqueOrderCode,
+  getProductActivityTimestamp,
+  normalizeVietnameseText,
+  resolveValidDate,
+} from './shopLogic';
 
 export function canAccessAdminTab(
   role: UserRole | null | undefined,
@@ -168,6 +177,36 @@ export function canRecalculateMetrics(role: UserRole | null | undefined): boolea
 }
 
 export function canManageOverview(role: UserRole | null | undefined): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
+export function canDeleteOrdersForRole(
+  role: UserRole | null | undefined,
+): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
+export function canRestoreDeletedOrdersForRole(
+  role: UserRole | null | undefined,
+): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
+export function canViewOrderRevenueMetrics(
+  role: UserRole | null | undefined,
+): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
+export function canViewShopCashbookSummary(
+  role: UserRole | null | undefined,
+): boolean {
+  return role === 'admin' || role === 'manager';
+}
+
+export function canViewProductCostPrice(
+  role: UserRole | null | undefined,
+): boolean {
   return role === 'admin' || role === 'manager';
 }
 
@@ -523,6 +562,75 @@ export function getOrderDefaultDateRangePreset(now: Date = new Date()): {
   };
 }
 
+export type OrderQuickDatePreset = 'today' | '7d' | '1m' | '3d';
+
+export function getOrderQuickDateRangePreset(
+  preset: OrderQuickDatePreset,
+  now: Date = new Date(),
+): {
+  from: string;
+  to: string;
+} {
+  if (preset === '3d') {
+    return getOrderDefaultDateRangePreset(now);
+  }
+
+  const toDate = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    23,
+    59,
+    0,
+    0,
+  );
+
+  let fromDate: Date;
+  if (preset === 'today') {
+    fromDate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      0,
+      0,
+      0,
+      0,
+    );
+  } else if (preset === '7d') {
+    fromDate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - 6,
+      0,
+      0,
+      0,
+      0,
+    );
+  } else {
+    const targetMonthIndex = now.getMonth() - 1;
+    const daysInTargetMonth = new Date(
+      now.getFullYear(),
+      targetMonthIndex + 1,
+      0,
+    ).getDate();
+    const clampedDay = Math.min(now.getDate(), daysInTargetMonth);
+    fromDate = new Date(
+      now.getFullYear(),
+      targetMonthIndex,
+      clampedDay,
+      0,
+      0,
+      0,
+      0,
+    );
+  }
+
+  return {
+    from: formatDateTimeLocalInput(fromDate),
+    to: formatDateTimeLocalInput(toDate),
+  };
+}
+
 export function getStaffMinOrderDateTime(now: Date = new Date()): string {
   const minDate = new Date(
     now.getFullYear(),
@@ -597,40 +705,16 @@ export function parseOrderTimestamp(
   const raw = (order.createdAt || '').trim();
   if (!raw) return null;
 
-  // Match "DD/MM/YYYY, HH:mm" or "HH:mm DD/MM/YYYY"
-  const vnDateFirst = raw.match(
-    /(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[\s,]+(\d{1,2}):(\d{2}))?/,
-  );
-  if (vnDateFirst) {
-    const day = Number(vnDateFirst[1]);
-    const month = Number(vnDateFirst[2]) - 1;
-    const year = Number(vnDateFirst[3]);
-    const hour = vnDateFirst[4] ? Number(vnDateFirst[4]) : 0;
-    const minute = vnDateFirst[5] ? Number(vnDateFirst[5]) : 0;
-    const timeMatchBefore = raw.match(/^(\d{1,2}):(\d{2})\s+\d{1,2}\//);
-    const resolvedHour = timeMatchBefore ? Number(timeMatchBefore[1]) : hour;
-    const resolvedMinute = timeMatchBefore ? Number(timeMatchBefore[2]) : minute;
-    const date = new Date(year, month, day, resolvedHour, resolvedMinute, 0, 0);
-    if (!Number.isNaN(date.getTime())) {
-      return date.getTime();
-    }
-  }
-
-  const fallback = Date.parse(raw);
-  return Number.isNaN(fallback) ? null : fallback;
+  const resolved = resolveValidDate(raw);
+  return resolved ? resolved.getTime() : null;
 }
 
 function formatShortDate(date: Date): string {
-  const dd = String(date.getDate()).padStart(2, '0');
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  return `${dd}/${mm}`;
+  return formatShortMonthDay(date);
 }
 
 function formatFullDate(date: Date): string {
-  const dd = String(date.getDate()).padStart(2, '0');
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const yyyy = date.getFullYear();
-  return `${dd}/${mm}/${yyyy}`;
+  return formatDateWithWeekday(date);
 }
 
 function pad2(n: number): string {
@@ -2495,3 +2579,443 @@ export function computeRefundAdjustedPayment(input: {
     isPaid: total > 0 && nextPaid >= total,
   };
 }
+
+export const STAFF_ORDER_EDIT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const STAFF_CASHBOOK_MAX_AGE_DAYS = 7;
+
+export const STAFF_ALLOWED_CASH_VOUCHER_CATEGORIES: readonly CashVoucherCategory[] = [
+  'sales_income',
+  'customer_debt',
+  'customer_refund',
+];
+
+export type StaffBulkOrderAction =
+  | 'confirm'
+  | 'unconfirm'
+  | 'deliver'
+  | 'undeliver'
+  | 'pay'
+  | 'pay_cash'
+  | 'pay_transfer'
+  | 'unpay'
+  | 'cancel'
+  | 'reopen'
+  | 'edit_meta';
+
+export function isOrderCompleted(
+  order: Partial<Pick<OrderRecord, 'status' | 'isConfirmed' | 'isDelivered' | 'isPaid'>>,
+): boolean {
+  return (
+    order.status === 'completed' ||
+    (Boolean(order.isConfirmed) &&
+      Boolean(order.isDelivered) &&
+      Boolean(order.isPaid))
+  );
+}
+
+export function getOrderPermissionLockReason(
+  role: UserRole | null | undefined,
+  order: Partial<
+    Pick<
+      OrderRecord,
+      'status' | 'isConfirmed' | 'isDelivered' | 'isPaid' | 'createdAtIso' | 'createdAt'
+    >
+  >,
+  now: Date = new Date(),
+): string | null {
+  if (role === 'admin' || role === 'manager') {
+    return null;
+  }
+  if (!role) {
+    return 'Cần đăng nhập để thao tác đơn hàng.';
+  }
+  if (order.status === 'cancelled') {
+    return 'Đơn hàng đã hủy. Chỉ Quản lý hoặc Quản trị viên mới được mở lại hoặc chỉnh sửa.';
+  }
+  if (isOrderCompleted(order)) {
+    return 'Đơn hàng đã hoàn tất. Chỉ Quản lý hoặc Quản trị viên mới được sửa hoặc mở lại.';
+  }
+
+  const createdTs = parseOrderTimestamp({
+    createdAtIso: order.createdAtIso,
+    createdAt: order.createdAt ?? '',
+  });
+  if (
+    createdTs !== null &&
+    now.getTime() - createdTs > STAFF_ORDER_EDIT_MAX_AGE_MS
+  ) {
+    return 'Đơn hàng đã quá 24 giờ kể từ lúc tạo. Chỉ Quản lý hoặc Quản trị viên mới được chỉnh sửa.';
+  }
+
+  return null;
+}
+
+export function canStaffModifyOrder(
+  role: UserRole | null | undefined,
+  order: Partial<
+    Pick<
+      OrderRecord,
+      'status' | 'isConfirmed' | 'isDelivered' | 'isPaid' | 'createdAtIso' | 'createdAt'
+    >
+  >,
+  now: Date = new Date(),
+): boolean {
+  return getOrderPermissionLockReason(role, order, now) === null;
+}
+
+export function getOrderStatusTransitionError(
+  role: UserRole | null | undefined,
+  order: Partial<
+    Pick<
+      OrderRecord,
+      'status' | 'isConfirmed' | 'isDelivered' | 'isPaid' | 'createdAtIso' | 'createdAt'
+    >
+  >,
+  patch: {
+    isConfirmed?: boolean;
+    isDelivered?: boolean;
+    isPaid?: boolean;
+    status?: OrderRecord['status'];
+  },
+  now: Date = new Date(),
+): string | null {
+  const lockReason = getOrderPermissionLockReason(role, order, now);
+  if (lockReason) {
+    return lockReason;
+  }
+  if (role === 'staff') {
+    if (patch.status === 'cancelled') {
+      return 'Nhân viên không có quyền hủy đơn hàng. Vui lòng liên hệ Quản lý.';
+    }
+    if (order.isPaid && patch.isPaid === false) {
+      return 'Nhân viên không có quyền hủy trạng thái đã thanh toán của đơn hàng.';
+    }
+  }
+  return null;
+}
+
+export function canRoleRunBulkOrderAction(
+  role: UserRole | null | undefined,
+  action: StaffBulkOrderAction,
+): boolean {
+  if (role === 'admin' || role === 'manager') return true;
+  if (role !== 'staff') return false;
+  return (
+    action === 'confirm' ||
+    action === 'deliver' ||
+    action === 'pay' ||
+    action === 'pay_cash' ||
+    action === 'pay_transfer'
+  );
+}
+
+export function getAllowedFilterVoucherCategoriesForRole(
+  role: UserRole | null | undefined,
+): CashVoucherCategory[] {
+  if (role === 'staff') {
+    return [...STAFF_ALLOWED_CASH_VOUCHER_CATEGORIES];
+  }
+  return Object.keys(CASH_VOUCHER_CATEGORY_LABELS) as CashVoucherCategory[];
+}
+
+export function filterCashVouchersForRole(
+  vouchers: CashVoucherRecord[],
+  role: UserRole | null | undefined,
+  currentUserEmail?: string | null,
+  now: Date = new Date(),
+): CashVoucherRecord[] {
+  if (role === 'admin' || role === 'manager') {
+    return vouchers;
+  }
+  if (role !== 'staff') {
+    return [];
+  }
+  const normalizedEmail = (currentUserEmail ?? '').trim().toLowerCase();
+  if (!normalizedEmail) {
+    return [];
+  }
+  const minTs = now.getTime() - STAFF_CASHBOOK_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+  const allowedCats = new Set<CashVoucherCategory>(
+    STAFF_ALLOWED_CASH_VOUCHER_CATEGORIES,
+  );
+
+  return vouchers.filter((voucher) => {
+    if (!allowedCats.has(voucher.category)) return false;
+    const creator = (voucher.createdByEmail ?? '').trim().toLowerCase();
+    if (!creator || creator !== normalizedEmail) return false;
+    const rawDate = voucher.voucherDateIso || voucher.createdAt || '';
+    if (!rawDate) return false;
+    const isoTs = Date.parse(rawDate);
+    const parsedTs = Number.isFinite(isoTs)
+      ? isoTs
+      : resolveValidDate(rawDate)?.getTime() ?? NaN;
+    if (!Number.isFinite(parsedTs) || parsedTs < minTs) return false;
+    return true;
+  });
+}
+
+export function scrubProductCostPricesForRole(
+  products: Product[],
+  role: UserRole | null | undefined,
+): Product[] {
+  if (canViewProductCostPrice(role)) {
+    return products;
+  }
+  return products.map((product) => {
+    if (product.costPrice === undefined) return product;
+    const { costPrice: _omitted, ...rest } = product;
+    return rest;
+  });
+}
+
+export function scrubOrderCostPricesForRole(
+  orders: OrderRecord[],
+  role: UserRole | null | undefined,
+): OrderRecord[] {
+  if (canViewProductCostPrice(role)) {
+    return orders;
+  }
+  return orders.map((order) => ({
+    ...order,
+    items: order.items.map((item) => {
+      if (item.costPrice === undefined) return item;
+      const { costPrice: _omitted, ...rest } = item;
+      return rest;
+    }),
+  }));
+}
+
+function extractCustomerPhoneTokens(raw: string | null | undefined): string[] {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return [];
+  const parts = trimmed
+    .split(/[,;/]+/)
+    .map((part) => part.replace(/[\s.-]/g, '').trim())
+    .filter(Boolean);
+  const tokens: string[] = [];
+  for (const part of parts) {
+    const digitsOnly = part.replace(/[^\d]/g, '');
+    if (digitsOnly.length >= 6) {
+      tokens.push(digitsOnly);
+    } else {
+      tokens.push(part.toLowerCase());
+    }
+  }
+  return Array.from(new Set(tokens));
+}
+
+function doCustomerPhonesMatch(
+  phoneA: string | null | undefined,
+  phoneB: string | null | undefined,
+): boolean {
+  const tokensA = extractCustomerPhoneTokens(phoneA);
+  const tokensB = extractCustomerPhoneTokens(phoneB);
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+  const setB = new Set(tokensB);
+  return tokensA.some((token) => setB.has(token));
+}
+
+export function findCustomerForOrderTarget(
+  customers: CustomerRecord[],
+  target: {
+    customerId?: string | null;
+    phone?: string | null;
+  },
+): CustomerRecord | null {
+  const targetId = (target.customerId ?? '').trim();
+  if (targetId) {
+    const byId = customers.find((c) => c.id === targetId);
+    if (byId) return byId;
+  }
+  if ((target.phone ?? '').trim()) {
+    const byPhone = customers.find((c) =>
+      doCustomerPhonesMatch(c.phone, target.phone),
+    );
+    if (byPhone) return byPhone;
+  }
+  return null;
+}
+
+export function doesOrderBelongToCustomer(
+  order: Pick<OrderRecord, 'customerId' | 'phone'>,
+  customer: Pick<CustomerRecord, 'id' | 'phone'>,
+): boolean {
+  if (order.customerId) {
+    return order.customerId === customer.id;
+  }
+  return doCustomerPhonesMatch(order.phone, customer.phone);
+}
+
+export function getCustomerMergeableUnpaidOrders(
+  orders: OrderRecord[],
+  customer: Pick<CustomerRecord, 'id' | 'phone'>,
+): OrderRecord[] {
+  return orders
+    .filter(
+      (order) =>
+        doesOrderBelongToCustomer(order, customer) &&
+        order.status !== 'cancelled' &&
+        !order.isPaid,
+    )
+    .sort((a, b) => {
+      const tsA = parseOrderTimestamp(a) ?? 0;
+      const tsB = parseOrderTimestamp(b) ?? 0;
+      return tsA - tsB;
+    });
+}
+
+export function buildMergedUnpaidOrder(params: {
+  customer: CustomerRecord;
+  sourceOrders: OrderRecord[];
+  existingOrderCodes?: string[];
+  now?: Date;
+}): {
+  order: OrderRecord;
+  paidAmountAlready: number;
+} {
+  const { customer, sourceOrders, existingOrderCodes = [] } = params;
+  const now = params.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  const mergedItemsMap = new Map<string, CartItem>();
+  const extraFees: ExtraFeeItem[] = [];
+  let sourceNetProductsTotal = 0;
+  let paidAmountAlready = 0;
+
+  for (const src of sourceOrders) {
+    for (const item of src.items) {
+      const conv = Math.max(0.01, Number(item.conversionFactor ?? 1) || 1);
+      const unitPrice = Math.max(0, Number(item.unitPrice) || 0);
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      if (qty <= 0) continue;
+
+      const prodKey = (item.productId || item.sku || item.name).trim().toUpperCase();
+      const mergeKey = `${prodKey}|${item.name.trim()}|${(item.variant ?? 'Tiêu chuẩn').trim()}|${(item.unit ?? 'Cái').trim()}|${unitPrice}|${conv}`;
+      const existingItem = mergedItemsMap.get(mergeKey);
+      if (existingItem) {
+        mergedItemsMap.set(mergeKey, {
+          ...existingItem,
+          quantity: Number((existingItem.quantity + qty).toFixed(2)),
+        });
+      } else {
+        mergedItemsMap.set(mergeKey, {
+          ...item,
+          conversionFactor: conv,
+          unitPrice,
+          quantity: Number(qty.toFixed(2)),
+          discountPercent: 0,
+          discountAmount: 0,
+        });
+      }
+    }
+
+    const orderFees = normalizeExtraFees(src.extraFees);
+    for (const fee of orderFees) {
+      extraFees.push({ ...fee });
+    }
+    const legacyShippingFee = Math.max(0, Math.round(Number(src.shippingFee) || 0));
+    if (legacyShippingFee > 0) {
+      extraFees.push({
+        label: `Phí giao hàng (${src.orderCode || 'đơn cũ'})`,
+        amount: legacyShippingFee,
+      });
+    }
+
+    const orderFeeTotal =
+      src.extraFeeTotal !== undefined && src.extraFeeTotal !== null
+        ? Math.max(0, Math.round(Number(src.extraFeeTotal) || 0))
+        : sumExtraFees(orderFees);
+    const orderTotal = Math.max(0, Math.round(Number(src.total) || 0));
+    sourceNetProductsTotal += Math.max(
+      0,
+      orderTotal - orderFeeTotal - legacyShippingFee,
+    );
+    paidAmountAlready += Math.min(orderTotal, getOrderPaidAmount(src));
+  }
+
+  const items = Array.from(mergedItemsMap.values());
+  const subtotal = Math.round(
+    items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0),
+  );
+  const extraFeeTotal = sumExtraFees(extraFees);
+  const discountAmount = Math.min(
+    subtotal,
+    Math.max(0, Math.round(subtotal - sourceNetProductsTotal)),
+  );
+  const total = Math.max(0, subtotal - discountAmount + extraFeeTotal);
+
+  const isConfirmed = sourceOrders.some((o) =>
+    Boolean(o.isConfirmed || o.isDelivered),
+  );
+  const isDelivered =
+    sourceOrders.length > 0 && sourceOrders.every((o) => Boolean(o.isDelivered));
+  const status: OrderRecord['status'] = isConfirmed ? 'confirmed' : 'pending';
+  const orderType: OrderRecord['orderType'] =
+    sourceOrders.length > 0 && sourceOrders.every((o) => o.orderType === 'wholesale')
+      ? 'wholesale'
+      : 'retail';
+
+  const latestWithAddress = [...sourceOrders]
+    .reverse()
+    .find((o) => Boolean(o.address?.trim()));
+  const customerName =
+    customer.fullName.trim() ||
+    sourceOrders.find((o) => o.customerName.trim())?.customerName.trim() ||
+    customer.phone.trim() ||
+    'Khách lẻ';
+  const phone =
+    customer.phone.trim() ||
+    sourceOrders.find((o) => o.phone.trim())?.phone.trim() ||
+    '';
+  const address =
+    customer.defaultAddress.trim() ||
+    latestWithAddress?.address.trim() ||
+    'Tại quầy';
+  const deliveryMethod = sourceOrders.some((o) => o.deliveryMethod === 'delivery')
+    ? 'delivery'
+    : 'pickup';
+  const paymentMethod =
+    sourceOrders[sourceOrders.length - 1]?.paymentMethod ?? 'transfer';
+
+  const orderCode = generateUniqueOrderCode(
+    now,
+    existingOrderCodes,
+    customerName,
+  );
+
+  return {
+    order: {
+      orderCode,
+      customerId: customer.id,
+      createdAt: formatDateTime24hWithWeekday(now),
+      createdAtIso: nowIso,
+      customerName,
+      phone,
+      deliveryMethod,
+      address,
+      note: 'Đơn gộp',
+      paymentMethod,
+      items,
+      subtotal,
+      discountAmount,
+      shippingFee: 0,
+      extraFees,
+      extraFeeTotal,
+      paidAmount: 0,
+      total,
+      status,
+      isConfirmed,
+      isDelivered,
+      isPaid: false,
+      confirmedAt: isConfirmed ? nowIso : null,
+      deliveredAt: isDelivered ? nowIso : null,
+      paidAt: null,
+      orderType,
+      orderSource: 'pos',
+      syncedToSupabase: false,
+    },
+    paidAmountAlready: Math.min(total, Math.max(0, Math.round(paidAmountAlready))),
+  };
+}
+
+

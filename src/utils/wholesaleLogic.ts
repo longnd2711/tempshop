@@ -11,6 +11,7 @@ import type {
 } from '../types/shop';
 import { normalizeExtraFees, sumExtraFees } from './adminLogic';
 import { deriveOrderLifecycleStatus } from './posLogic';
+import { formatDateTime24hWithWeekday } from './shopLogic';
 
 export const WHOLESALE_TABS_STORAGE_KEY = 'vpp_huong_long_wholesale_tabs_v1';
 
@@ -377,13 +378,7 @@ export function buildOrderRecordFromWholesaleTab(
   return {
     orderCode: tab.orderCode,
     customerId: tab.customerId ?? null,
-    createdAt: now.toLocaleString('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }),
+    createdAt: formatDateTime24hWithWeekday(now),
     createdAtIso: isoNow,
     customerName: tab.customerName.trim() || 'Khách sỉ',
     phone: tab.phone.replace(/[\s.-]/g, '').trim(),

@@ -18,12 +18,17 @@ import {
   extractTopCategories,
   FEATURED_CATEGORY_FILTER,
   filterAndSortProducts,
+  formatDateTime24hWithWeekday,
+  formatDateWithWeekday,
+  formatDisplayDateTime,
   formatOrderCustomerSlug,
+  formatShortMonthDay,
   formatStockAndOrderedDisplay,
   formatStockDisplay,
   formatStockQuantity,
   formatVnd,
   generateOrderCode,
+  generateUniqueOrderCode,
   getNextDailyOrderSequence,
   getProductActivityTimestamp,
   isProductFeatured,
@@ -37,9 +42,14 @@ import {
   saveGuestCheckout,
   searchAndRankProducts,
   sortProductsByNewest,
+  stripOrderCodeCustomerSuffix,
   validateCheckoutForm,
 } from './shopLogic';
-import { buildVietQrImageUrl, buildVietQrPayload } from './vietqr';
+import {
+  buildVietQrImageUrl,
+  buildVietQrPayload,
+  sanitizeVietQrTransferContent,
+} from './vietqr';
 import {
   BACKGROUND_SYNC_INTERVAL_MS,
   isCatalogCacheStale,
@@ -52,9 +62,13 @@ import {
   saveCachedCatalog,
 } from '../lib/supabaseProducts';
 import {
+  buildLocalDeletedOrderRecord,
+  buildRestoredOrderRecordFromDeleted,
+  filterDeletedOrders,
   filterOrders,
   isValidUuid,
   loadStoredOrders,
+  mapSupabaseDeletedOrderRow,
   mapSupabaseOrderRow,
   mergeOrders,
   normalizeOrderRecord,
@@ -73,6 +87,7 @@ import {
   buildBulkCategoryUpdatePayload,
   buildBulkProductUpdatePayload,
   buildMergedCustomerPreview,
+  buildMergedUnpaidOrder,
   buildNeedImportCandidates,
   buildRevenueChartData,
   calculateCashbookSummary,
@@ -84,33 +99,49 @@ import {
   calculateSupplierDebtMap,
   canAccessAdminTab,
   canBulkManageShop,
+  canDeleteOrdersForRole,
   canManageInventory,
   canManageShopSettings,
   canManageUsers,
   canManageWholesale,
+  canRestoreDeletedOrdersForRole,
+  canRoleRunBulkOrderAction,
+  canStaffModifyOrder,
   canViewAllRevenuePeriods,
+  canViewOrderRevenueMetrics,
+  canViewProductCostPrice,
   canViewRevenueChart,
+  canViewShopCashbookSummary,
   clampOrderFromDateForRole,
   computeOrderAutoVoucherAmount,
   computePurchaseLineTotal,
   computeRefundAdjustedPayment,
+  doesOrderBelongToCustomer,
+  filterCashVouchersForRole,
   filterCustomersForBulk,
   filterOrdersForBulk,
   filterPurchaseOrdersForBulk,
+  findCustomerForOrderTarget,
   findMinimumPackSumAtLeast,
   formatStockBoundInput,
   formatVariantsInput,
   generatePurchaseCode,
   generateVoucherCode,
   getAllowedAdminTabs,
+  getAllowedFilterVoucherCategoriesForRole,
   getAllowedVoucherCategoriesForRole,
+  getCustomerMergeableUnpaidOrders,
   getEffectivePurchasePackOptions,
   getLatestProductImportCostMap,
   getOrderDefaultDateRangePreset,
+  getOrderPermissionLockReason,
+  getOrderQuickDateRangePreset,
+  getOrderStatusTransitionError,
   getStaffMinOrderDateTime,
   getTodayFullDayPreset,
   getVisibleRevenueModesForRole,
   getYesterdayEveningPreset,
+  isOrderCompleted as isAdminOrderCompleted,
   matchesProductStockFilter,
   normalizeExtraFees,
   normalizeOrderVoucherPaymentMethod,
@@ -120,15 +151,26 @@ import {
   parseImageUrlsInput,
   parseNullableStockBound,
   parseNullableVatPercent,
+  parseOrderTimestamp,
   parseVariantsInput,
   resolveAllowedAdminTab,
   resolveProductVatPercent,
   REVENUE_PERIOD_LABELS,
+  scrubOrderCostPricesForRole,
+  scrubProductCostPricesForRole,
   slugifyVietnamese,
   sumExtraFees,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
 } from './adminLogic';
+import {
+  applyRealtimeOrderRowPatch,
+  createRealtimeSyncBatcher,
+  getRealtimeTablesForRole,
+  REALTIME_CORE_TABLES,
+  resolveRealtimeSyncDomains,
+  type RealtimeSyncDomain,
+} from './realtimeLogic';
 import {
   buildNeedImportExportRows,
   parsePurchaseImportWorkbook,
@@ -163,6 +205,7 @@ import {
 import {
   addPosItemToDraft,
   analyzePosQtyInputChange,
+  buildCompletedPosOrderRecord,
   buildOrderRecordFromPosTab,
   buildPosMainCategoryGroups,
   calculatePosOrderTotals,
@@ -175,6 +218,7 @@ import {
   getIncompletePosOrders,
   getPaymentMethodLabel,
   getRecentCompletedPosOrders,
+  getRecentDeletedPosOrders,
   isCashPaymentMethod,
   isOrderCompleted,
   isPosTabBlank,
@@ -187,7 +231,11 @@ import {
   POS_TABS_STORAGE_KEY,
   rankCustomerMatchesForQuery,
   resolveOrderDocumentMode,
+  resolvePosListHighlightIndex,
+  resolvePosPostAddFocusTarget,
   resolvePosQtyInputCommit,
+  resolvePosScannedProduct,
+  resolvePosSearchEnterAction,
   savePosTabsState,
   searchPosProducts,
   setPosItemQuantity,
@@ -229,6 +277,7 @@ import type {
   CashVoucherRecord,
   CategoryNode,
   CustomerRecord,
+  DeletedOrderRecord,
   OrderRecord,
   Product,
   PurchaseOrderRecord,
@@ -429,7 +478,7 @@ test('buildVietQrPayload encodes VIB account, exact amount, and order ID with CR
   assert.match(payload, /6304[0-9A-F]{4}$/);
 });
 
-test('buildVietQrImageUrl formats official VietQR compact2 image URL with Nguyễn Thu Hương', () => {
+test('buildVietQrImageUrl formats official VietQR compact2 image URL with unaccented transfer content', () => {
   const url = buildVietQrImageUrl({
     accountNumber: '916219452',
     amount: 135000,
@@ -443,6 +492,26 @@ test('buildVietQrImageUrl formats official VietQR compact2 image URL with Nguy�
   assert.equal(parsed.searchParams.get('amount'), '135000');
   assert.equal(parsed.searchParams.get('addInfo'), 'DH-0542-123');
   assert.equal(parsed.searchParams.get('accountName'), 'Nguyễn Thu Hương');
+
+  assert.equal(
+    sanitizeVietQrTransferContent('D6B211905 chị Nga!'),
+    'D6B211905 chi Nga',
+  );
+  const ngaUrl = new URL(
+    buildVietQrImageUrl({
+      accountNumber: '916219452',
+      amount: 195000,
+      orderId: 'D6B211905 chị Nga!',
+      accountName: 'Nguyễn Thu Hương',
+    }),
+  );
+  assert.equal(ngaUrl.searchParams.get('addInfo'), 'D6B211905 chi Nga');
+  const ngaPayload = buildVietQrPayload({
+    accountNumber: '916219452',
+    amount: 195000,
+    orderId: 'D6B211905 chị Nga!',
+  });
+  assert.ok(ngaPayload.includes('D6B211905 chi Nga'));
 });
 
 test('normalizeGoogleDriveImageUrl converts share links into direct thumbnail URLs', () => {
@@ -2321,22 +2390,34 @@ test('encodeRfc4648Base32, generateOrderCode, getNextDailyOrderSequence, and gen
   assert.equal(encodeOrderMonthCode(10), '0');
   assert.equal(encodeOrderMonthCode(11), 'A');
   assert.equal(encodeOrderMonthCode(12), 'B');
-  assert.equal(formatOrderCustomerSlug('chị Lan CT2'), 'chi_Lan_CT2');
+  assert.equal(formatOrderCustomerSlug('chị Nga'), 'chi Nga');
+  assert.equal(formatOrderCustomerSlug('chị Lan - CT2!'), 'chi Lan CT2');
   assert.equal(formatOrderCustomerSlug('Khách lẻ'), '');
 
   const nov28 = new Date(2026, 10, 28, 9, 5, 0); // 28/11/2026 09:05
-  assert.equal(generateOrderCode(nov28, 1), 'D6A28AB');
-  assert.equal(generateOrderCode(nov28, 1024), 'D6A28BAA');
+  assert.equal(generateOrderCode(nov28, 1), 'D6A280905');
 
-  const dec18 = new Date(2026, 11, 18, 14, 0, 0); // 18/12/2026
+  const dec21 = new Date(2026, 11, 21, 19, 5, 0); // 21/12/2026 19:05
   assert.equal(
-    generateOrderCode(dec18, 1, 'chị Lan CT2'),
-    'D6B18AB - chi_Lan_CT2',
+    generateOrderCode(dec21, 1, 'chị Nga'),
+    'D6B211905 chi Nga',
   );
-  assert.equal(generateOrderCode(dec18, 1, 'Khách lẻ'), 'D6B18AB');
+  assert.equal(generateOrderCode(dec21, 1, 'Khách lẻ'), 'D6B211905');
   assert.equal(
-    applyCustomerNameToOrderCode('D6B18AB - chi_Lan_CT2', ''),
-    'D6B18AB',
+    stripOrderCodeCustomerSuffix('D6B211905 chi Nga'),
+    'D6B211905',
+  );
+  assert.equal(
+    applyCustomerNameToOrderCode('D6B211905 chi Nga', ''),
+    'D6B211905',
+  );
+  assert.equal(
+    applyCustomerNameToOrderCode('D6B211905', 'chị Nga!'),
+    'D6B211905 chi Nga',
+  );
+  assert.equal(
+    generateUniqueOrderCode(dec21, ['D6B211905 chi Nga'], 'Anh Minh'),
+    'D6B211906 Anh Minh',
   );
 
   const existingOrders: Array<Pick<OrderRecord, 'createdAtIso' | 'createdAt' | 'orderCode'>> = [
@@ -3607,11 +3688,11 @@ test('shopSettings permissions, route parsing, normalization, links, and print t
   assert.ok(scaled58Html.includes('width: 58mm'));
   assert.ok(scaled58Html.includes('Subtitle thử nghiệm'));
 
-  // Vietnamese number in words & DD/MM helper checks
+  // Vietnamese number in words & tMM/DD helper checks (5/2/2026 = Feb 5 => t02/05)
   assert.equal(formatVndInWords(0), 'Không đồng');
   assert.equal(formatVndInWords(76000), 'Bảy mươi sáu nghìn đồng');
   assert.equal(formatVndInWords(105000), 'Một trăm linh năm nghìn đồng');
-  assert.equal(formatOrderDayMonth({ createdAt: '5/2/2026, 08:15' }), '05/02');
+  assert.equal(formatOrderDayMonth({ createdAt: '5/2/2026, 08:15' }), 't02/05');
 
   const customInvoiceSettings = normalizeShopSettings({
     invoiceTemplate: {
@@ -5404,14 +5485,14 @@ test('resolveOrderDocumentMode always uses invoice, Lưu đơn hàng keeps pendi
 
   assert.equal(
     syncPosTabOrderCodeWithCustomer(transferDraft, 'chị Lan CT2'),
-    'D6B18AB - chi_Lan_CT2',
+    'D6B181000 chi Lan CT2',
   );
 
   const completedCash = buildOrderRecordFromPosTab(transferDraft, {
     completionMode: 'cash',
     now: dec18,
   });
-  assert.equal(completedCash.orderCode, 'D6B18AB - chi_Lan_CT2');
+  assert.equal(completedCash.orderCode, 'D6B181000 chi Lan CT2');
   assert.equal(completedCash.isConfirmed, true);
   assert.equal(completedCash.isDelivered, true);
   assert.equal(completedCash.isPaid, true);
@@ -5534,6 +5615,937 @@ test('isStorefrontSelfOrder detects explicit storefront orders and legacy pendin
   assert.equal(isStorefrontSelfOrder({ ...baseOrder, isConfirmed: true }), false);
   assert.equal(isStorefrontSelfOrder({ ...baseOrder, status: 'cancelled' }), false);
 });
+
+test('resolvePosPostAddFocusTarget returns focus to search after adding an item except chained barcode scans', () => {
+  assert.equal(resolvePosPostAddFocusTarget('commit-pending'), 'search');
+  assert.equal(resolvePosPostAddFocusTarget('quick-add'), 'search');
+  assert.equal(resolvePosPostAddFocusTarget('switch-to-search'), 'search');
+  assert.equal(resolvePosPostAddFocusTarget('chained-barcode-scan'), 'qty');
+});
+
+test('buildCompletedPosOrderRecord and resolvePosScannedProduct handle quick-complete cash/transfer and camera scan codes', () => {
+  const pendingOrder: OrderRecord = {
+    id: 'ord-1',
+    orderCode: 'D6C09A1 - chi_lan',
+    createdAt: '09/12/2026, 09:00',
+    customerName: 'Chị Lan',
+    phone: '0912345678',
+    address: 'CT2.1208',
+    note: '',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'transfer',
+    items: [],
+    subtotal: 150000,
+    shippingFee: 0,
+    total: 150000,
+    paidAmount: 0,
+    status: 'pending',
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+  };
+
+  const now = new Date('2026-12-09T10:15:00.000Z');
+  const cashCompleted = buildCompletedPosOrderRecord(pendingOrder, 'cash', now);
+  assert.equal(cashCompleted.status, 'completed');
+  assert.equal(cashCompleted.paymentMethod, 'cash');
+  assert.equal(cashCompleted.isConfirmed, true);
+  assert.equal(cashCompleted.isDelivered, true);
+  assert.equal(cashCompleted.isPaid, true);
+  assert.equal(cashCompleted.paidAmount, 150000);
+  assert.equal(cashCompleted.paidAt, '2026-12-09T10:15:00.000Z');
+
+  const transferCompleted = buildCompletedPosOrderRecord(
+    { ...pendingOrder, confirmedAt: '2026-12-09T09:30:00.000Z' },
+    'transfer',
+    now,
+  );
+  assert.equal(transferCompleted.paymentMethod, 'transfer');
+  assert.equal(transferCompleted.confirmedAt, '2026-12-09T09:30:00.000Z');
+
+  const sampleProducts = [
+    {
+      id: 'p1',
+      sku: 'BUT-TL027',
+      barcode: '8935001800279',
+      name: 'Bút bi TL-027',
+      category: 'Bút',
+      categoryLabel: 'Bút',
+      popularRank: 0,
+      price: 5000,
+      unit: 'Cây',
+      stock: 100,
+      orderedQuantity: 0,
+      image: '',
+      variants: ['Xanh'],
+      description: '',
+    },
+  ];
+  const matchedBarcode = resolvePosScannedProduct(' 8935001800279\n', sampleProducts);
+  assert.equal(matchedBarcode.exact?.id, 'p1');
+  assert.equal(matchedBarcode.cleanedCode, '8935001800279');
+
+  const unmatched = resolvePosScannedProduct('9999999999', sampleProducts);
+  assert.equal(unmatched.exact, null);
+  assert.equal(unmatched.cleanedCode, '9999999999');
+});
+
+test('standardized date formats use tMM/DD, short weekday T2..CN, and 24h HH:mm consistently', () => {
+  // 30/12/2026 is Wednesday (T4), 17:05 local time
+  const wedDec30 = new Date(2026, 11, 30, 17, 5, 0);
+  assert.equal(formatShortMonthDay(wedDec30), 't12/30');
+  assert.equal(formatDateWithWeekday(wedDec30), 't12/30 T4');
+  assert.equal(formatDateTime24hWithWeekday(wedDec30), 't12/30 T4 17:05');
+
+  // 27/12/2026 is Sunday (CN), 08:05 local time
+  const sunDec27 = new Date(2026, 11, 27, 8, 5, 0);
+  assert.equal(formatDateWithWeekday(sunDec27), 't12/27 CN');
+  assert.equal(formatDateTime24hWithWeekday(sunDec27), 't12/27 CN 08:05');
+
+  // formatDisplayDateTime converts ISO or legacy strings cleanly
+  assert.equal(
+    formatDisplayDateTime(undefined, '30/12/2026, 17:05'),
+    't12/30 T4 17:05',
+  );
+  assert.equal(formatDisplayDateTime(undefined, '30/12/2026'), 't12/30 T4');
+
+  // parseOrderTimestamp parses both ISO and compact t12/30 T4 17:05 fallback
+  const currentYear = new Date().getFullYear();
+  const parsedCompact = parseOrderTimestamp({
+    createdAt: 't12/30 T4 17:05',
+  });
+  assert.ok(parsedCompact !== null);
+  const parsedDate = new Date(parsedCompact);
+  assert.equal(parsedDate.getFullYear(), currentYear);
+  assert.equal(parsedDate.getMonth(), 11);
+  assert.equal(parsedDate.getDate(), 30);
+  assert.equal(parsedDate.getHours(), 17);
+  assert.equal(parsedDate.getMinutes(), 5);
+});
+
+test('POS keyboard navigation resolves arrow wrapping and Cách A Enter add-one cleanly', () => {
+  // Arrow wrapping for product & customer lists
+  assert.equal(resolvePosListHighlightIndex(-1, 3, 'down'), 0);
+  assert.equal(resolvePosListHighlightIndex(2, 3, 'down'), 0);
+  assert.equal(resolvePosListHighlightIndex(0, 3, 'up'), 2);
+  assert.equal(resolvePosListHighlightIndex(0, 3, 'up', true), -1);
+  assert.equal(resolvePosListHighlightIndex(0, 0, 'down'), -1);
+
+  const catalog: Product[] = [
+    { ...sampleProducts[0], barcode: '8935001111111' },
+    { ...sampleProducts[1], barcode: '8935002222222' },
+    sampleProducts[2],
+  ];
+
+  // Un-navigated exact barcode scan preserves barcode-enter flow
+  const barcodeEnter = resolvePosSearchEnterAction({
+    query: '8935002222222',
+    filteredProducts: [catalog[1]],
+    allProducts: catalog,
+    highlightedIndex: 0,
+    hasUserNavigated: false,
+  });
+  assert.equal(barcodeEnter.trigger, 'barcode-enter');
+  assert.equal(barcodeEnter.product?.id, 'p2');
+
+  // Arrow-highlighted product uses Cách A ('keyboard-enter' adds +1 immediately)
+  const arrowEnter = resolvePosSearchEnterAction({
+    query: 'but',
+    filteredProducts: [catalog[0], catalog[1]],
+    allProducts: catalog,
+    highlightedIndex: 1,
+    hasUserNavigated: true,
+  });
+  assert.equal(arrowEnter.trigger, 'keyboard-enter');
+  assert.equal(arrowEnter.product?.id, 'p2');
+
+  // Typed text with no barcode match adds top highlighted item immediately
+  const typedEnter = resolvePosSearchEnterAction({
+    query: 'xep hinh',
+    filteredProducts: [catalog[2]],
+    allProducts: catalog,
+    highlightedIndex: 0,
+    hasUserNavigated: false,
+  });
+  assert.equal(typedEnter.trigger, 'keyboard-enter');
+  assert.equal(typedEnter.product?.id, 'p3');
+});
+
+test('deletedOrders archive, 5 recent deleted POS list, search/staff 7d filter, and restore reset work cleanly', () => {
+  const originalOrder: OrderRecord = {
+    id: 'ord-del-1',
+    orderCode: 'D6C09A1 - chi_lan',
+    customerId: 'cust-1',
+    createdAt: 't12/09 T4 09:00',
+    createdAtIso: '2026-12-09T02:00:00.000Z',
+    customerName: 'Chị Lan',
+    phone: '0912345678',
+    address: 'CT2.1111',
+    note: 'Giao chiều',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'transfer',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        name: 'Vở ô ly 96 trang',
+        categoryLabel: 'Vở',
+        unit: 'Quyển',
+        variant: '4 ô ly',
+        unitPrice: 12000,
+        quantity: 3,
+        image: '',
+      },
+    ],
+    subtotal: 36000,
+    discountAmount: 0,
+    shippingFee: 0,
+    extraFees: [],
+    extraFeeTotal: 0,
+    paidAmount: 36000,
+    total: 36000,
+    status: 'completed',
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: true,
+    confirmedByEmail: 'admin@shop.vn',
+    deliveredByEmail: 'admin@shop.vn',
+    paidByEmail: 'admin@shop.vn',
+    orderSource: 'pos',
+    orderType: 'retail',
+  };
+
+  const localArchived = buildLocalDeletedOrderRecord(
+    originalOrder,
+    new Date('2026-12-09T09:00:00.000Z'),
+  );
+  assert.equal(localArchived.orderCode, 'D6C09A1 - chi_lan');
+  assert.equal(localArchived.deleteSource, 'local');
+  assert.equal(localArchived.items.length, 1);
+
+  const mappedRemote = mapSupabaseDeletedOrderRow({
+    id: 'del-row-1',
+    original_order_id: 'ord-remote-1',
+    order_code: 'D6C08AB - anh_minh',
+    customer_name: 'Anh Minh',
+    phone: '0988777666',
+    address: 'CT1',
+    delivery_method: 'delivery',
+    payment_method: 'cash',
+    total_amount: 120000,
+    original_created_at: '2026-12-08T03:00:00.000Z',
+    deleted_at: '2026-12-09T08:00:00.000Z',
+    deleted_by_email: 'admin@shop.vn',
+    stock_restored: true,
+    deleted_vouchers_count: 1,
+    items_snapshot: [
+      {
+        product_id: 'p2',
+        sku: 'VPP-002',
+        product_name: 'Bút gel mực xanh',
+        unit: 'Cây',
+        variant: 'Mực xanh',
+        unit_price: 8000,
+        quantity: 15,
+      },
+    ],
+  });
+  assert.equal(mappedRemote.stockRestored, true);
+  assert.equal(mappedRemote.deletedVouchersCount, 1);
+  assert.equal(mappedRemote.items[0]?.productId, 'p2');
+
+  // Restoring resets status, flags, paidAmount, and actors to pending/unconfirmed/undelivered/unpaid
+  const restored = buildRestoredOrderRecordFromDeleted(
+    localArchived,
+    'ord-restored-uuid',
+  );
+  assert.equal(restored.id, 'ord-restored-uuid');
+  assert.equal(restored.status, 'pending');
+  assert.equal(restored.isConfirmed, false);
+  assert.equal(restored.isDelivered, false);
+  assert.equal(restored.isPaid, false);
+  assert.equal(restored.paidAmount, 0);
+  assert.equal(restored.confirmedByEmail, '');
+  assert.equal(restored.deliveredByEmail, '');
+  assert.equal(restored.paidByEmail, '');
+
+  // Recent 5 deleted orders for POS panel
+  const manyDeleted: DeletedOrderRecord[] = Array.from({ length: 7 }, (_, i) => ({
+    ...localArchived,
+    id: `del-${i + 1}`,
+    orderCode: `DEL-0${i + 1}`,
+    deletedAtIso: `2026-12-09T0${i + 1}:00:00.000Z`,
+  }));
+  const top5Deleted = getRecentDeletedPosOrders(manyDeleted, 5);
+  assert.deepEqual(
+    top5Deleted.map((d) => d.orderCode),
+    ['DEL-07', 'DEL-06', 'DEL-05', 'DEL-04', 'DEL-03'],
+  );
+
+  // filterDeletedOrders enforces staff 7-day window and query matching
+  const oldDeleted: DeletedOrderRecord = {
+    ...mappedRemote,
+    id: 'del-old',
+    orderCode: 'DEL-OLD-30D',
+    deletedAtIso: '2026-11-01T08:00:00.000Z',
+  };
+  const staffFiltered = filterDeletedOrders([mappedRemote, oldDeleted], {
+    query: '',
+    userRole: 'staff',
+    referenceDate: new Date('2026-12-09T10:00:00.000Z'),
+  });
+  assert.deepEqual(
+    staffFiltered.map((d) => d.orderCode),
+    ['D6C08AB - anh_minh'],
+  );
+
+  const searchDeleted = filterDeletedOrders([localArchived, mappedRemote], {
+    query: 'but gel',
+    userRole: 'admin',
+  });
+  assert.deepEqual(
+    searchDeleted.map((d) => d.orderCode),
+    ['D6C08AB - anh_minh'],
+  );
+});
+
+test('staff RBAC: role capability flags, order lock rules, cashbook scoping & costPrice scrubbing', () => {
+  // Capability flags
+  assert.equal(canDeleteOrdersForRole('staff'), false);
+  assert.equal(canDeleteOrdersForRole('manager'), true);
+  assert.equal(canDeleteOrdersForRole('admin'), true);
+  assert.equal(canRestoreDeletedOrdersForRole('staff'), false);
+  assert.equal(canRestoreDeletedOrdersForRole('manager'), true);
+  assert.equal(canRestoreDeletedOrdersForRole('admin'), true);
+  assert.equal(canViewOrderRevenueMetrics('staff'), false);
+  assert.equal(canViewOrderRevenueMetrics('manager'), true);
+  assert.equal(canViewShopCashbookSummary('staff'), false);
+  assert.equal(canViewShopCashbookSummary('admin'), true);
+  assert.equal(canViewProductCostPrice('staff'), false);
+  assert.equal(canViewProductCostPrice(undefined), false);
+  assert.equal(canViewProductCostPrice('manager'), true);
+
+  const now = new Date('2026-12-10T10:00:00.000Z');
+  const openRecentOrder: Partial<OrderRecord> = {
+    status: 'confirmed',
+    isConfirmed: true,
+    isDelivered: false,
+    isPaid: false,
+    createdAtIso: '2026-12-10T02:00:00.000Z',
+    createdAt: '10/12/2026 09:00',
+  };
+  const completedOrder: Partial<OrderRecord> = {
+    ...openRecentOrder,
+    status: 'completed',
+    isDelivered: true,
+    isPaid: true,
+  };
+  const cancelledOrder: Partial<OrderRecord> = {
+    ...openRecentOrder,
+    status: 'cancelled',
+  };
+  const expired24hOrder: Partial<OrderRecord> = {
+    ...openRecentOrder,
+    createdAtIso: '2026-12-08T08:00:00.000Z',
+  };
+
+  assert.equal(isAdminOrderCompleted(completedOrder), true);
+  assert.equal(isAdminOrderCompleted(openRecentOrder), false);
+
+  // Staff lock rules
+  assert.equal(canStaffModifyOrder('staff', openRecentOrder, now), true);
+  assert.equal(getOrderPermissionLockReason('staff', openRecentOrder, now), null);
+  assert.equal(canStaffModifyOrder('staff', completedOrder, now), false);
+  assert.match(
+    getOrderPermissionLockReason('staff', completedOrder, now) ?? '',
+    /hoàn tất/i,
+  );
+  assert.equal(canStaffModifyOrder('staff', cancelledOrder, now), false);
+  assert.match(
+    getOrderPermissionLockReason('staff', cancelledOrder, now) ?? '',
+    /đã hủy/i,
+  );
+  assert.equal(canStaffModifyOrder('staff', expired24hOrder, now), false);
+  assert.match(
+    getOrderPermissionLockReason('staff', expired24hOrder, now) ?? '',
+    /24 giờ/i,
+  );
+
+  // Manager / Admin bypass locks
+  assert.equal(canStaffModifyOrder('manager', completedOrder, now), true);
+  assert.equal(canStaffModifyOrder('admin', cancelledOrder, now), true);
+  assert.equal(canStaffModifyOrder('manager', expired24hOrder, now), true);
+
+  // Status transition rules for staff (block unpay and cancel)
+  const openPaidRecent: Partial<OrderRecord> = {
+    ...openRecentOrder,
+    isPaid: true,
+    isDelivered: false,
+  };
+  assert.equal(
+    getOrderStatusTransitionError('staff', openRecentOrder, { isPaid: true }, now),
+    null,
+  );
+  assert.match(
+    getOrderStatusTransitionError('staff', openPaidRecent, { isPaid: false }, now) ?? '',
+    /hủy trạng thái đã thanh toán/i,
+  );
+  assert.match(
+    getOrderStatusTransitionError('staff', openRecentOrder, { status: 'cancelled' }, now) ?? '',
+    /hủy đơn hàng/i,
+  );
+  assert.equal(
+    getOrderStatusTransitionError('manager', openPaidRecent, { isPaid: false }, now),
+    null,
+  );
+
+  // Bulk actions
+  assert.equal(canRoleRunBulkOrderAction('staff', 'confirm'), true);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'deliver'), true);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'pay'), true);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'pay_cash'), true);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'pay_transfer'), true);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'unpay'), false);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'cancel'), false);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'reopen'), false);
+  assert.equal(canRoleRunBulkOrderAction('staff', 'edit_meta'), false);
+  assert.equal(canRoleRunBulkOrderAction('manager', 'unpay'), true);
+
+  // Cashbook filter categories + 7-day own-email scoping
+  assert.deepEqual(getAllowedFilterVoucherCategoriesForRole('staff'), [
+    'sales_income',
+    'customer_debt',
+    'customer_refund',
+  ]);
+  assert.equal(getAllowedFilterVoucherCategoriesForRole('admin').includes('operating_expense'), true);
+
+  const vouchers: CashVoucherRecord[] = [
+    {
+      id: 'v1',
+      voucherCode: 'PT-1',
+      voucherType: 'receipt',
+      category: 'sales_income',
+      amount: 100000,
+      paymentMethod: 'cash',
+      relatedCode: '',
+      counterpartyName: 'Khách A',
+      note: '',
+      voucherDate: '10/12/2026 09:00',
+      voucherDateIso: '2026-12-10T02:00:00.000Z',
+      createdByEmail: 'StaffA@shop.vn',
+      isAutoGenerated: false,
+      createdAt: '2026-12-10T02:00:00.000Z',
+    },
+    {
+      id: 'v2',
+      voucherCode: 'PT-2',
+      voucherType: 'receipt',
+      category: 'customer_debt',
+      amount: 50000,
+      paymentMethod: 'transfer',
+      relatedCode: '',
+      counterpartyName: 'Khách B',
+      note: '',
+      voucherDate: '09/12/2026 09:00',
+      voucherDateIso: '2026-12-09T02:00:00.000Z',
+      createdByEmail: 'other@shop.vn',
+      isAutoGenerated: false,
+      createdAt: '2026-12-09T02:00:00.000Z',
+    },
+    {
+      id: 'v3',
+      voucherCode: 'PC-3',
+      voucherType: 'payment',
+      category: 'operating_expense',
+      amount: 30000,
+      paymentMethod: 'cash',
+      relatedCode: '',
+      counterpartyName: 'Điện nước',
+      note: '',
+      voucherDate: '10/12/2026 09:00',
+      voucherDateIso: '2026-12-10T02:00:00.000Z',
+      createdByEmail: 'staffa@shop.vn',
+      isAutoGenerated: false,
+      createdAt: '2026-12-10T02:00:00.000Z',
+    },
+    {
+      id: 'v4',
+      voucherCode: 'PC-4',
+      voucherType: 'payment',
+      category: 'customer_refund',
+      amount: 20000,
+      paymentMethod: 'cash',
+      relatedCode: '',
+      counterpartyName: 'Khách C',
+      note: '',
+      voucherDate: '01/12/2026 09:00',
+      voucherDateIso: '2026-12-01T02:00:00.000Z',
+      createdByEmail: 'staffa@shop.vn',
+      isAutoGenerated: false,
+      createdAt: '2026-12-01T02:00:00.000Z',
+    },
+  ];
+
+  const scopedForStaff = filterCashVouchersForRole(
+    vouchers,
+    'staff',
+    '  staffa@shop.vn ',
+    now,
+  );
+  assert.deepEqual(
+    scopedForStaff.map((v) => v.voucherCode),
+    ['PT-1'],
+  );
+  assert.deepEqual(filterCashVouchersForRole(vouchers, 'staff', '', now), []);
+  assert.equal(filterCashVouchersForRole(vouchers, 'manager', '', now).length, 4);
+
+  // costPrice scrubbing
+  const productWithCost: Product = {
+    ...sampleProducts[0],
+    costPrice: 8000,
+  };
+  assert.equal(
+    scrubProductCostPricesForRole([productWithCost], 'staff')[0]?.costPrice,
+    undefined,
+  );
+  assert.equal(
+    scrubProductCostPricesForRole([productWithCost], undefined)[0]?.costPrice,
+    undefined,
+  );
+  assert.equal(
+    scrubProductCostPricesForRole([productWithCost], 'manager')[0]?.costPrice,
+    8000,
+  );
+
+  const orderWithCost: OrderRecord = {
+    id: 'ord-cost-1',
+    orderCode: 'D6C100900',
+    customerName: 'Khách lẻ',
+    phone: '',
+    deliveryMethod: 'delivery',
+    address: 'Tại quầy',
+    note: '',
+    paymentMethod: 'cash',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        name: 'Vở ô ly',
+        categoryLabel: 'Đồ dùng học sinh',
+        unit: 'Quyển',
+        variant: 'Tiêu chuẩn',
+        image: 'https://example.com/vo.jpg',
+        unitPrice: 12000,
+        costPrice: 8000,
+        quantity: 2,
+      },
+    ],
+    subtotal: 24000,
+    shippingFee: 0,
+    total: 24000,
+    createdAt: '10/12/2026 09:00',
+    createdAtIso: '2026-12-10T02:00:00.000Z',
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+  };
+  assert.equal(
+    scrubOrderCostPricesForRole([orderWithCost], 'staff')[0]?.items[0]?.costPrice,
+    undefined,
+  );
+  assert.equal(
+    scrubOrderCostPricesForRole([orderWithCost], 'admin')[0]?.items[0]?.costPrice,
+    8000,
+  );
+});
+
+test('realtimeLogic scopes tables and sync domains by role and patches order rows', () => {
+  assert.deepEqual(REALTIME_CORE_TABLES, [
+    'orders',
+    'order_items',
+    'deleted_orders',
+    'products',
+    'cash_vouchers',
+    'customers',
+  ]);
+  assert.deepEqual(getRealtimeTablesForRole('staff'), [
+    'orders',
+    'cash_vouchers',
+    'customers',
+  ]);
+  assert.equal(getRealtimeTablesForRole('manager').length, 6);
+  assert.equal(getRealtimeTablesForRole('admin').length, 6);
+  assert.deepEqual(getRealtimeTablesForRole(null), []);
+
+  assert.deepEqual(resolveRealtimeSyncDomains('deleted_orders', 'staff'), []);
+  assert.deepEqual(resolveRealtimeSyncDomains('deleted_orders', 'manager'), [
+    'deletedOrders',
+  ]);
+  assert.deepEqual(resolveRealtimeSyncDomains('products', 'staff'), ['catalog']);
+  assert.deepEqual(resolveRealtimeSyncDomains('products', 'manager'), [
+    'catalog',
+    'adminInventory',
+  ]);
+  assert.deepEqual(resolveRealtimeSyncDomains('cash_vouchers', 'staff'), [
+    'cashVouchers',
+    'orders',
+    'customers',
+  ]);
+
+  const baseOrder: OrderRecord = {
+    id: 'ord-rt-1',
+    orderCode: 'D6C100900',
+    customerId: 'cust-1',
+    customerName: 'Chị Nga',
+    phone: '0912345678',
+    deliveryMethod: 'delivery',
+    address: 'P1101',
+    note: '',
+    paymentMethod: 'transfer',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'VPP-001',
+        name: 'Vở ô ly',
+        categoryLabel: 'Vở',
+        unit: 'Quyển',
+        variant: 'Tiêu chuẩn',
+        image: 'https://example.com/vo.jpg',
+        unitPrice: 12000,
+        quantity: 2,
+      },
+    ],
+    subtotal: 24000,
+    shippingFee: 0,
+    total: 24000,
+    createdAt: '10/12/2026 09:00',
+    createdAtIso: '2026-12-10T02:00:00.000Z',
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+    status: 'pending',
+    syncedToSupabase: true,
+  };
+
+  const patchedOrders = applyRealtimeOrderRowPatch([baseOrder], {
+    eventType: 'UPDATE',
+    newRow: {
+      id: 'ord-rt-1',
+      order_code: 'D6C100900',
+      is_confirmed: true,
+      is_delivered: true,
+      is_paid: true,
+      payment_method: 'cash',
+      total_amount: 24000,
+      paid_by_email: 'admin@shop.vn',
+    },
+  });
+  assert.equal(patchedOrders.length, 1);
+  assert.equal(patchedOrders[0].isConfirmed, true);
+  assert.equal(patchedOrders[0].isDelivered, true);
+  assert.equal(patchedOrders[0].isPaid, true);
+  assert.equal(patchedOrders[0].status, 'completed');
+  assert.equal(patchedOrders[0].paymentMethod, 'cash');
+  assert.equal(patchedOrders[0].paidByEmail, 'admin@shop.vn');
+  assert.equal(patchedOrders[0].items.length, 1);
+
+  const afterDelete = applyRealtimeOrderRowPatch(patchedOrders, {
+    eventType: 'DELETE',
+    oldRow: { id: 'ord-rt-1' },
+  });
+  assert.equal(afterDelete.length, 0);
+
+  // Batcher debounces multiple rapid bursts and flushes coalesced domains once
+  const timers = new Map<number, () => void>();
+  let nextTimerId = 1;
+  let flushedDomains: Set<RealtimeSyncDomain> | null = null;
+  let flushCount = 0;
+  const batcher = createRealtimeSyncBatcher<number>(
+    (domains) => {
+      flushCount += 1;
+      flushedDomains = domains;
+    },
+    450,
+    {
+      setTimer: (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimer: (id) => {
+        timers.delete(id);
+      },
+    },
+  );
+  batcher.schedule(['orders', 'customers']);
+  batcher.schedule(['cashVouchers', 'orders']);
+  assert.equal(timers.size, 1);
+  const [[onlyId, runFlush]] = Array.from(timers.entries());
+  timers.delete(onlyId);
+  runFlush();
+  assert.equal(flushCount, 1);
+  assert.deepEqual(
+    Array.from(flushedDomains ?? []).sort(),
+    ['cashVouchers', 'customers', 'orders'],
+  );
+});
+
+test('mergeOrders drops remotely removed synced orders when dropMissingSynced is enabled while preserving unsynced offline orders', () => {
+  const remoteStillActive: OrderRecord = {
+    id: 'ord-active',
+    orderCode: 'D6C100900',
+    customerName: 'Khách A',
+    phone: '0901112222',
+    deliveryMethod: 'delivery',
+    address: 'P101',
+    note: '',
+    paymentMethod: 'cash',
+    items: [],
+    subtotal: 50000,
+    shippingFee: 0,
+    total: 50000,
+    createdAt: '10/12/2026 09:00',
+    createdAtIso: '2026-12-10T02:00:00.000Z',
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+    syncedToSupabase: true,
+  };
+  const deletedRemotely: OrderRecord = {
+    ...remoteStillActive,
+    id: 'ord-deleted-remote',
+    orderCode: 'D6C100905',
+    syncedToSupabase: true,
+  };
+  const unsyncedOfflineOrder: OrderRecord = {
+    ...remoteStillActive,
+    id: undefined,
+    orderCode: 'D6C100910',
+    syncedToSupabase: false,
+  };
+
+  const mergedDefault = mergeOrders(
+    [remoteStillActive],
+    [deletedRemotely, unsyncedOfflineOrder],
+  );
+  assert.equal(mergedDefault.length, 3);
+
+  const mergedSyncedDrop = mergeOrders(
+    [remoteStillActive],
+    [deletedRemotely, unsyncedOfflineOrder],
+    { dropMissingSynced: true },
+  );
+  assert.deepEqual(
+    mergedSyncedDrop.map((o) => o.orderCode).sort(),
+    ['D6C100900', 'D6C100910'],
+  );
+});
+
+test('getOrderQuickDateRangePreset returns accurate today, 7d, 1m (month-end safe), and 3d ranges', () => {
+  const marchEnd = new Date(2026, 2, 31, 14, 25, 0, 0); // 2026-03-31
+  const today = getOrderQuickDateRangePreset('today', marchEnd);
+  assert.equal(today.from, '2026-03-31T00:00');
+  assert.equal(today.to, '2026-03-31T23:59');
+
+  const sevenDays = getOrderQuickDateRangePreset('7d', marchEnd);
+  assert.equal(sevenDays.from, '2026-03-25T00:00');
+  assert.equal(sevenDays.to, '2026-03-31T23:59');
+
+  const oneMonth = getOrderQuickDateRangePreset('1m', marchEnd);
+  // Clamps March 31 -> Feb 28 in non-leap year 2026 (instead of spilling into March 3)
+  assert.equal(oneMonth.from, '2026-02-28T00:00');
+  assert.equal(oneMonth.to, '2026-03-31T23:59');
+
+  const default3d = getOrderQuickDateRangePreset('3d', marchEnd);
+  assert.deepEqual(default3d, getOrderDefaultDateRangePreset(marchEnd));
+});
+
+test('customer lookup, mergeable unpaid orders filtering, and buildMergedUnpaidOrder preserve debt, items, and stock equivalence', () => {
+  const custA: CustomerRecord = {
+    id: 'cust-a',
+    phone: '0916-319-452',
+    fullName: 'Chị Nga',
+    defaultAddress: 'CT2.1111 Green Star',
+    notes: '',
+    totalOrders: 3,
+    totalSpent: 0,
+    lastOrderAt: '',
+  };
+  const custB: CustomerRecord = {
+    ...custA,
+    id: 'cust-b',
+    phone: '0988777666',
+    fullName: 'Anh Minh',
+  };
+
+  assert.equal(
+    findCustomerForOrderTarget([custA, custB], {
+      customerId: 'cust-a',
+      phone: '0988777666',
+    })?.id,
+    'cust-a',
+  );
+  assert.equal(
+    findCustomerForOrderTarget([custA, custB], {
+      customerId: null,
+      phone: '0916319452',
+    })?.id,
+    'cust-a',
+  );
+
+  const oUnpaid1: OrderRecord = {
+    id: 'ord-u1',
+    orderCode: 'D6C100900 chi Nga',
+    customerId: 'cust-a',
+    customerName: 'Chị Nga',
+    phone: '0916319452',
+    deliveryMethod: 'delivery',
+    address: 'CT2.1111 Green Star',
+    note: '',
+    paymentMethod: 'transfer',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'BUT-01',
+        name: 'Bút bi TL',
+        categoryLabel: 'Bút',
+        unit: 'Cái',
+        variant: 'Xanh',
+        image: 'https://example.com/but.jpg',
+        unitPrice: 5000,
+        quantity: 4,
+      },
+    ],
+    subtotal: 20000,
+    discountAmount: 2000,
+    shippingFee: 5000,
+    paidAmount: 0,
+    total: 23000,
+    createdAt: '10/12/2026 09:00',
+    createdAtIso: '2026-12-10T02:00:00.000Z',
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: false,
+    status: 'shipping',
+  };
+
+  const oUnpaid2: OrderRecord = {
+    id: 'ord-u2',
+    orderCode: 'D6C101000 chi Nga',
+    customerId: null, // tests phone fallback
+    customerName: 'Chị Nga',
+    phone: '0916.319.452',
+    deliveryMethod: 'delivery',
+    address: 'CT2.1111 Green Star',
+    note: 'Giao chiều',
+    paymentMethod: 'cash',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'BUT-01',
+        name: 'Bút bi TL',
+        categoryLabel: 'Bút',
+        unit: 'Cái',
+        variant: 'Xanh',
+        image: 'https://example.com/but.jpg',
+        unitPrice: 5000,
+        quantity: 6,
+      },
+      {
+        productId: 'p2',
+        sku: 'VO-01',
+        name: 'Vở 4 ô ly',
+        categoryLabel: 'Vở',
+        unit: 'Quyển',
+        variant: 'Tiêu chuẩn',
+        image: 'https://example.com/vo.jpg',
+        unitPrice: 12000,
+        quantity: 5,
+      },
+    ],
+    subtotal: 90000,
+    discountAmount: 0,
+    shippingFee: 0,
+    extraFees: [{ label: 'Bọc vở', amount: 10000 }],
+    extraFeeTotal: 10000,
+    paidAmount: 15000,
+    total: 100000,
+    createdAt: '10/12/2026 10:00',
+    createdAtIso: '2026-12-10T03:00:00.000Z',
+    isConfirmed: true,
+    isDelivered: false,
+    isPaid: false,
+    status: 'confirmed',
+  };
+
+  const oPaid: OrderRecord = {
+    ...oUnpaid1,
+    id: 'ord-paid',
+    orderCode: 'D6C090800 chi Nga',
+    isPaid: true,
+    status: 'completed',
+  };
+  const oCancelled: OrderRecord = {
+    ...oUnpaid1,
+    id: 'ord-cancel',
+    orderCode: 'D6C090700 chi Nga',
+    status: 'cancelled',
+  };
+  const oOtherCustomer: OrderRecord = {
+    ...oUnpaid1,
+    id: 'ord-other',
+    customerId: 'cust-b',
+    phone: '0988777666',
+    orderCode: 'D6C101100 anh Minh',
+  };
+
+  assert.equal(doesOrderBelongToCustomer(oUnpaid2, custA), true);
+  assert.equal(doesOrderBelongToCustomer(oOtherCustomer, custA), false);
+
+  const mergeable = getCustomerMergeableUnpaidOrders(
+    [oUnpaid2, oPaid, oCancelled, oOtherCustomer, oUnpaid1],
+    custA,
+  );
+  assert.deepEqual(
+    mergeable.map((o) => o.orderCode),
+    ['D6C100900 chi Nga', 'D6C101000 chi Nga'],
+  );
+
+  const built = buildMergedUnpaidOrder({
+    customer: custA,
+    sourceOrders: mergeable,
+    now: new Date(2026, 11, 10, 15, 20, 0, 0),
+  });
+
+  assert.equal(built.order.note, 'Đơn gộp');
+  assert.equal(built.order.isPaid, false);
+  assert.equal(built.order.isConfirmed, true);
+  assert.equal(built.order.isDelivered, false);
+  assert.equal(built.order.status, 'confirmed');
+  assert.equal(built.order.customerId, 'cust-a');
+  assert.equal(built.order.shippingFee, 0);
+  // 20000 + 90000 = 110000 subtotal; source net products = 18000 + 90000 = 108000 => discount 2000
+  assert.equal(built.order.subtotal, 110000);
+  assert.equal(built.order.discountAmount, 2000);
+  // extraFees: 5000 shippingFee folded + 10000 Bọc vở = 15000
+  assert.equal(built.order.extraFeeTotal, 15000);
+  // total = 110000 - 2000 + 15000 = 123000 = 23000 + 100000
+  assert.equal(built.order.total, 123000);
+  assert.equal(built.paidAmountAlready, 15000);
+  // Combined identical items: 4 + 6 = 10 Bút bi TL
+  assert.equal(built.order.items.length, 2);
+  assert.equal(
+    built.order.items.find((i) => i.productId === 'p1')?.quantity,
+    10,
+  );
+  assert.equal(
+    built.order.orderCode.startsWith('D6B101520'),
+    true,
+  );
+});
+
+
+
 
 
 

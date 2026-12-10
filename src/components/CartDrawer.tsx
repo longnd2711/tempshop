@@ -23,9 +23,9 @@ import {
   clampCartQuantity,
   clearSavedGuestCheckout,
   customerPhoneMatchesQuery,
+  formatDateTime24hWithWeekday,
   formatVnd,
-  generateOrderCode,
-  getNextDailyOrderSequence,
+  generateUniqueOrderCode,
   loadSavedGuestCheckout,
   MAX_ORDER_QUANTITY,
   saveGuestCheckout,
@@ -185,7 +185,10 @@ export function CartDrawer({
   const [confirmedOrder, setConfirmedOrder] = useState<OrderRecord | null>(null);
   const [draftOrderCode, setDraftOrderCode] = useState<string>(() => {
     const now = new Date();
-    return generateOrderCode(now, getNextDailyOrderSequence(orders, now));
+    return generateUniqueOrderCode(
+      now,
+      orders.map((o) => o.orderCode),
+    );
   });
   const [isDownloadingImage, setIsDownloadingImage] = useState(false);
   const [receiptImageNotice, setReceiptImageNotice] = useState<{
@@ -198,7 +201,10 @@ export function CartDrawer({
     if (isOpen && !confirmedOrder) {
       const now = new Date();
       setDraftOrderCode(
-        generateOrderCode(now, getNextDailyOrderSequence(orders, now)),
+        generateUniqueOrderCode(
+          now,
+          orders.map((o) => o.orderCode),
+        ),
       );
     }
   }, [isOpen, confirmedOrder, orders]);
@@ -289,13 +295,7 @@ export function CartDrawer({
     const now = new Date();
     const order: OrderRecord = {
       orderCode: effectiveDraftOrderCode,
-      createdAt: now.toLocaleString('vi-VN', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      }),
+      createdAt: formatDateTime24hWithWeekday(now),
       createdAtIso: now.toISOString(),
       customerName: form.customerName.trim(),
       phone: form.phone.replace(/[\s.-]/g, '').trim(),
@@ -334,7 +334,7 @@ export function CartDrawer({
     setForm(buildInitialCheckoutForm(isAuthenticated));
     setErrors({});
     setDraftOrderCode(
-      generateOrderCode(now, getNextDailyOrderSequence(orders, now, [order.orderCode])),
+      generateUniqueOrderCode(now, [...orders.map((o) => o.orderCode), order.orderCode]),
     );
   };
 
@@ -372,13 +372,7 @@ export function CartDrawer({
       const orderForImage: OrderRecord =
         targetOrder ?? {
           orderCode: effectiveDraftOrderCode,
-          createdAt: now.toLocaleString('vi-VN', {
-            day: '2-digit',
-            month: '2-digit',
-            year: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-          }),
+          createdAt: formatDateTime24hWithWeekday(now),
           createdAtIso: now.toISOString(),
           customerName: form.customerName.trim() || 'Khách đặt hàng',
           phone: form.phone.replace(/[\s.-]/g, '').trim(),

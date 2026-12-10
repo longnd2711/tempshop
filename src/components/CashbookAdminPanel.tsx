@@ -42,8 +42,12 @@ import {
   calculateCustomerDebtMap,
   calculateSupplierDebtMap,
   canManageInventory,
+  canStaffModifyOrder,
+  canViewShopCashbookSummary,
+  filterCashVouchersForRole,
   formatDateTimeLocalInput,
   generateVoucherCode,
+  getAllowedFilterVoucherCategoriesForRole,
   getAllowedVoucherCategoriesForRole,
   getOrderPaidAmount,
   getOrderRemainingDebt,
@@ -66,6 +70,7 @@ interface CashbookAdminPanelProps {
   purchaseOrders: PurchaseOrderRecord[];
   suppliers: SupplierRecord[];
   userRole: UserRole;
+  currentUserEmail?: string;
   isLoading: boolean;
   notice?: string;
   initialDraft?: QuickVoucherDraft | null;
@@ -96,6 +101,7 @@ export function CashbookAdminPanel({
   purchaseOrders,
   suppliers,
   userRole,
+  currentUserEmail,
   isLoading,
   notice,
   initialDraft,
@@ -104,7 +110,22 @@ export function CashbookAdminPanel({
   onViewCustomerOrderHistory,
 }: CashbookAdminPanelProps) {
   const isManagerOrAdmin = canManageInventory(userRole);
+  const showShopSummary = canViewShopCashbookSummary(userRole);
+  const allowedFilterCategories = useMemo(
+    () => getAllowedFilterVoucherCategoriesForRole(userRole),
+    [userRole],
+  );
+  const roleScopedVouchers = useMemo(
+    () => filterCashVouchersForRole(vouchers, userRole, currentUserEmail),
+    [vouchers, userRole, currentUserEmail],
+  );
   const [subTab, setSubTab] = useState<CashbookSubTab>('vouchers');
+
+  useEffect(() => {
+    if (!isManagerOrAdmin && subTab === 'supplier-debt') {
+      setSubTab('vouchers');
+    }
+  }, [isManagerOrAdmin, subTab]);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -115,6 +136,15 @@ export function CashbookAdminPanel({
   const [voucherSortRules, setVoucherSortRules] = useState<SortRule[]>([]);
   const [customerDebtSortRules, setCustomerDebtSortRules] = useState<SortRule[]>([]);
   const [supplierDebtSortRules, setSupplierDebtSortRules] = useState<SortRule[]>([]);
+
+  useEffect(() => {
+    if (
+      categoryFilter !== 'all' &&
+      !allowedFilterCategories.includes(categoryFilter)
+    ) {
+      setCategoryFilter('all');
+    }
+  }, [categoryFilter, allowedFilterCategories]);
 
   // Modal create state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -148,13 +178,13 @@ export function CashbookAdminPanel({
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const existingVoucherCodes = useMemo(
-    () => vouchers.map((v) => v.voucherCode),
-    [vouchers],
+    () => roleScopedVouchers.map((v) => v.voucherCode),
+    [roleScopedVouchers],
   );
 
   const summary = useMemo(
-    () => calculateCashbookSummary(orders, purchaseOrders, vouchers),
-    [orders, purchaseOrders, vouchers],
+    () => calculateCashbookSummary(orders, purchaseOrders, roleScopedVouchers),
+    [orders, purchaseOrders, roleScopedVouchers],
   );
 
   const customerDebtMap = useMemo(
@@ -241,11 +271,14 @@ export function CashbookAdminPanel({
       if (o.status === 'cancelled') return false;
       if (customerId && o.customerId !== customerId) return false;
       if (isCustomerRefundCategory) {
+        if (userRole === 'staff' && !canStaffModifyOrder(userRole, o)) {
+          return false;
+        }
         return getOrderPaidAmount(o) > 0 || o.isPaid;
       }
       return getOrderRemainingDebt(o) > 0;
     });
-  }, [orders, customerId, isCustomerRefundCategory]);
+  }, [orders, customerId, isCustomerRefundCategory, userRole]);
 
   const selectablePosForModal = useMemo(() => {
     return purchaseOrders.filter((po) => {
@@ -262,7 +295,7 @@ export function CashbookAdminPanel({
     const fromMs = dateFrom ? new Date(dateFrom).getTime() : NaN;
     const toMs = dateTo ? new Date(dateTo).getTime() + 59_999 : NaN;
 
-    return vouchers.filter((v) => {
+    return roleScopedVouchers.filter((v) => {
       if (typeFilter !== 'all' && v.voucherType !== typeFilter) return false;
       if (categoryFilter !== 'all' && v.category !== categoryFilter) return false;
       if (Number.isFinite(fromMs) || Number.isFinite(toMs)) {
@@ -277,7 +310,7 @@ export function CashbookAdminPanel({
       );
       return hay.includes(norm);
     });
-  }, [vouchers, searchQuery, typeFilter, categoryFilter, dateFrom, dateTo]);
+  }, [roleScopedVouchers, searchQuery, typeFilter, categoryFilter, dateFrom, dateTo]);
 
   const customerDebtRows = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
@@ -377,6 +410,24 @@ export function CashbookAdminPanel({
     if (amount <= 0) {
       setFormError('Số tiền phiếu phải lớn hơn 0 đ.');
       return;
+    }
+    if (
+      userRole === 'staff' &&
+      !getAllowedVoucherCategoriesForRole('staff', voucherType).includes(category)
+    ) {
+      setFormError(
+        'Nhân viên chỉ được lập phiếu thu/chi gắn khách hàng (Thu tiền bán hàng, Thu nợ khách, Hoàn tiền khách).',
+      );
+      return;
+    }
+    if (userRole === 'staff' && isCustomerRefundCategory && orderId) {
+      const targetOrder = orders.find((o) => o.id === orderId);
+      if (targetOrder && !canStaffModifyOrder('staff', targetOrder)) {
+        setFormError(
+          'Không thể hoàn tiền cho đơn hàng đã hoàn tất, đã hủy hoặc quá 24 giờ. Vui lòng nhờ Quản lý xử lý.',
+        );
+        return;
+      }
     }
 
     setFormError(null);
@@ -543,50 +594,61 @@ export function CashbookAdminPanel({
         </div>
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
-        <div className="p-4 bg-white border border-slate-200 rounded-xl">
-          <p className="text-xs font-medium text-slate-500">Tổng thu (PT)</p>
-          <p className="mt-1 font-display text-lg sm:text-xl font-bold text-emerald-700 tabular-nums">
-            {formatVnd(summary.totalReceipts)}
-          </p>
+      {/* KPI Cards (chỉ hiển thị cho Quản lý / Quản trị viên) */}
+      {showShopSummary ? (
+        <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+          <div className="p-4 bg-white border border-slate-200 rounded-xl">
+            <p className="text-xs font-medium text-slate-500">Tổng thu (PT)</p>
+            <p className="mt-1 font-display text-lg sm:text-xl font-bold text-emerald-700 tabular-nums">
+              {formatVnd(summary.totalReceipts)}
+            </p>
+          </div>
+          <div className="p-4 bg-white border border-slate-200 rounded-xl">
+            <p className="text-xs font-medium text-slate-500">Tổng chi (PC)</p>
+            <p className="mt-1 font-display text-lg sm:text-xl font-bold text-rose-700 tabular-nums">
+              {formatVnd(summary.totalPayments)}
+            </p>
+          </div>
+          <div className="p-4 bg-white border border-slate-200 rounded-xl">
+            <p className="text-xs font-medium text-slate-500">Chênh lệch thu chi</p>
+            <p
+              className={`mt-1 font-display text-lg sm:text-xl font-bold tabular-nums ${
+                summary.netCashflow >= 0 ? 'text-blue-700' : 'text-rose-700'
+              }`}
+            >
+              {summary.netCashflow < 0 ? '-' : ''}
+              {formatVnd(Math.abs(summary.netCashflow))}
+            </p>
+          </div>
+          <div className="p-4 bg-white border border-slate-200 rounded-xl">
+            <p className="text-xs font-medium text-slate-500">Phải thu khách hàng</p>
+            <p className="mt-1 font-display text-lg sm:text-xl font-bold text-amber-700 tabular-nums">
+              {formatVnd(summary.totalReceivable)}
+            </p>
+          </div>
+          <div className="p-4 bg-white border border-slate-200 rounded-xl">
+            <p className="text-xs font-medium text-slate-500">Phải trả NCC</p>
+            <p className="mt-1 font-display text-lg sm:text-xl font-bold text-purple-700 tabular-nums">
+              {formatVnd(summary.totalPayable)}
+            </p>
+          </div>
+          <div className="p-4 bg-white border border-slate-200 rounded-xl">
+            <p className="text-xs font-medium text-slate-500">Chi phí &amp; Phụ phí</p>
+            <p className="mt-1 font-display text-lg sm:text-xl font-bold text-slate-800 tabular-nums">
+              {formatVnd(summary.operatingAndExtraExpenses)}
+            </p>
+          </div>
         </div>
-        <div className="p-4 bg-white border border-slate-200 rounded-xl">
-          <p className="text-xs font-medium text-slate-500">Tổng chi (PC)</p>
-          <p className="mt-1 font-display text-lg sm:text-xl font-bold text-rose-700 tabular-nums">
-            {formatVnd(summary.totalPayments)}
-          </p>
+      ) : (
+        <div
+          data-testid="cashbook-staff-scope-banner"
+          className="px-4 py-3 text-xs sm:text-sm text-blue-950 bg-blue-50/80 border border-blue-200 rounded-xl"
+        >
+          Tài khoản nhân viên chỉ xem các{' '}
+          <strong>phiếu thu/chi khách hàng do chính bạn lập trong 7 ngày gần nhất</strong>{' '}
+          và hỗ trợ thu nợ khách hàng; số liệu tổng quỹ và công nợ nhà cung cấp được ẩn.
         </div>
-        <div className="p-4 bg-white border border-slate-200 rounded-xl">
-          <p className="text-xs font-medium text-slate-500">Chênh lệch thu chi</p>
-          <p
-            className={`mt-1 font-display text-lg sm:text-xl font-bold tabular-nums ${
-              summary.netCashflow >= 0 ? 'text-blue-700' : 'text-rose-700'
-            }`}
-          >
-            {summary.netCashflow < 0 ? '-' : ''}
-            {formatVnd(Math.abs(summary.netCashflow))}
-          </p>
-        </div>
-        <div className="p-4 bg-white border border-slate-200 rounded-xl">
-          <p className="text-xs font-medium text-slate-500">Phải thu khách hàng</p>
-          <p className="mt-1 font-display text-lg sm:text-xl font-bold text-amber-700 tabular-nums">
-            {formatVnd(summary.totalReceivable)}
-          </p>
-        </div>
-        <div className="p-4 bg-white border border-slate-200 rounded-xl">
-          <p className="text-xs font-medium text-slate-500">Phải trả NCC</p>
-          <p className="mt-1 font-display text-lg sm:text-xl font-bold text-purple-700 tabular-nums">
-            {formatVnd(summary.totalPayable)}
-          </p>
-        </div>
-        <div className="p-4 bg-white border border-slate-200 rounded-xl">
-          <p className="text-xs font-medium text-slate-500">Chi phí &amp; Phụ phí</p>
-          <p className="mt-1 font-display text-lg sm:text-xl font-bold text-slate-800 tabular-nums">
-            {formatVnd(summary.operatingAndExtraExpenses)}
-          </p>
-        </div>
-      </div>
+      )}
 
       {(notice || feedback) && (
         <div
@@ -619,7 +681,7 @@ export function CashbookAdminPanel({
           }`}
         >
           <Wallet className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Sổ Thu Chi ({vouchers.length})</span>
+          <span>Sổ Thu Chi ({roleScopedVouchers.length})</span>
         </button>
 
         <button
@@ -695,9 +757,9 @@ export function CashbookAdminPanel({
               className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800"
             >
               <option value="all">Tất cả hạng mục</option>
-              {Object.entries(CASH_VOUCHER_CATEGORY_LABELS).map(([k, label]) => (
-                <option key={k} value={k}>
-                  {label}
+              {allowedFilterCategories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {CASH_VOUCHER_CATEGORY_LABELS[cat] ?? cat}
                 </option>
               ))}
             </select>

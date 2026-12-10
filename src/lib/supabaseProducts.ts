@@ -1,7 +1,10 @@
 import { getSupabaseClient } from './supabaseClient';
 import { PRODUCTS } from '../data/catalog';
 import type { CategoryNode, Product } from '../types/shop';
-import { normalizePurchasePackOptions } from '../utils/adminLogic';
+import {
+  normalizePurchasePackOptions,
+  scrubProductCostPricesForRole,
+} from '../utils/adminLogic';
 import { sortProductsByNewest } from '../utils/shopLogic';
 
 export const CATALOG_CACHE_STORAGE_KEY = 'vpp_huong_long_catalog_cache_v5';
@@ -236,7 +239,7 @@ export function loadCachedCatalog(
       return null;
     }
     return {
-      products: parsed.products,
+      products: scrubProductCostPricesForRole(parsed.products, undefined),
       categories: Array.isArray(parsed.categories) ? parsed.categories : undefined,
       syncedAt: typeof parsed.syncedAt === 'number' ? parsed.syncedAt : Date.now(),
       source: parsed.source === 'supabase' ? 'supabase' : 'demo',
@@ -331,10 +334,13 @@ export async function fetchCatalogFromSupabase(): Promise<CatalogFetchResult> {
       };
     }
 
-    const mappedProducts = sortProductsByNewest(
-      rawProductRows.map((row, idx) =>
-        mapSupabaseRowToProduct(row as Record<string, unknown>, idx),
+    const mappedProducts = scrubProductCostPricesForRole(
+      sortProductsByNewest(
+        rawProductRows.map((row, idx) =>
+          mapSupabaseRowToProduct(row as Record<string, unknown>, idx),
+        ),
       ),
+      undefined,
     );
 
     return {

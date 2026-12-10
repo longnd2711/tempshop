@@ -4,6 +4,7 @@ import { isValidUuid, removeOrdersFromStoredCache } from './supabaseOrders';
 import { mapSupabaseRowToCategory, mapSupabaseRowToProduct } from './supabaseProducts';
 import {
   derivePurchaseOrderStatus,
+  filterCashVouchersForRole,
   generateVoucherCode,
   getPurchaseOrderRemainingDebt,
   normalizeExtraFees,
@@ -11,6 +12,7 @@ import {
 } from '../utils/adminLogic';
 import {
   customerPhoneMatchesQuery,
+  formatDisplayDateTime,
   normalizeCustomerPhoneInput,
   sortProductsByNewest,
 } from '../utils/shopLogic';
@@ -92,16 +94,7 @@ function normalizeRole(value: unknown): UserRole {
 }
 
 function formatDateTimeDisplay(isoString: unknown): string {
-  if (typeof isoString !== 'string' || !isoString) return '';
-  const date = new Date(isoString);
-  if (Number.isNaN(date.getTime())) return isoString;
-  return date.toLocaleString('vi-VN', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatDisplayDateTime(isoString);
 }
 
 async function resolveSessionUser(session: Session | null): Promise<AdminUser | null> {
@@ -2158,7 +2151,10 @@ export function mapSupabaseCashVoucherRow(
   };
 }
 
-export async function fetchCashVouchers(): Promise<{
+export async function fetchCashVouchers(
+  userRole?: UserRole,
+  currentUserEmail?: string | null,
+): Promise<{
   vouchers: CashVoucherRecord[];
   errorMessage?: string;
 }> {
@@ -2184,10 +2180,13 @@ export async function fetchCashVouchers(): Promise<{
       };
     }
 
+    const mapped = (data ?? []).map((row) =>
+      mapSupabaseCashVoucherRow(row as Record<string, unknown>),
+    );
     return {
-      vouchers: (data ?? []).map((row) =>
-        mapSupabaseCashVoucherRow(row as Record<string, unknown>),
-      ),
+      vouchers: userRole
+        ? filterCashVouchersForRole(mapped, userRole, currentUserEmail)
+        : mapped,
     };
   } catch (err) {
     return {

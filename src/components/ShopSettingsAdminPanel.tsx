@@ -56,7 +56,7 @@ interface ShopSettingsAdminPanelProps {
 
 const SAMPLE_PREVIEW_ORDER: OrderRecord = {
   orderCode: 'DH-MAU-001',
-  createdAt: '01/12/2026, 19:45',
+  createdAt: 't12/01 T3 19:45',
   customerName: 'Chị Nguyễn Thu Lan',
   phone: '0987654321',
   address: 'P1204 CT2 Chung cư BCA',

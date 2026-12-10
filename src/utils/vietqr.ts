@@ -26,6 +26,17 @@ export interface VietQrParams {
   accountName?: string;
 }
 
+export function sanitizeVietQrTransferContent(rawOrderId: string): string {
+  return (rawOrderId ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .replace(/[^a-zA-Z0-9-_ ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function buildVietQrImageUrl({
   bankBin = '970441',
   accountNumber,
@@ -35,7 +46,7 @@ export function buildVietQrImageUrl({
 }: VietQrParams): string {
   const roundedAmount = Math.max(0, Math.round(amount));
   const cleanAccount = accountNumber.trim();
-  const cleanOrderId = orderId.trim();
+  const cleanOrderId = sanitizeVietQrTransferContent(orderId);
   const params = new URLSearchParams({
     amount: String(roundedAmount),
     addInfo: cleanOrderId,
@@ -51,10 +62,9 @@ export function buildVietQrPayload({
   orderId,
 }: VietQrParams): string {
   const roundedAmount = Math.max(0, Math.round(amount));
-  const cleanOrderId = orderId
-    .replace(/[^a-zA-Z0-9-_ ]/g, '')
-    .trim()
-    .slice(0, 25);
+  const cleanOrderId = sanitizeVietQrTransferContent(orderId)
+    .slice(0, 25)
+    .trim();
 
   const bankAndAccount = tlv('00', bankBin) + tlv('01', accountNumber.trim());
   const merchantAccountInfo =

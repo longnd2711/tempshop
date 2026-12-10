@@ -140,6 +140,39 @@ export interface OrderRecord {
   priceTierName?: string;
 }
 
+export interface DeletedOrderRecord {
+  id: string;
+  originalOrderId: string;
+  orderCode: string;
+  customerId?: string | null;
+  customerName: string;
+  phone: string;
+  address: string;
+  note: string;
+  deliveryMethod: DeliveryMethod;
+  paymentMethod: PaymentMethod;
+  subtotal: number;
+  discountAmount?: number;
+  shippingFee: number;
+  extraFees?: ExtraFeeItem[];
+  extraFeeTotal?: number;
+  total: number;
+  orderType?: 'retail' | 'wholesale';
+  orderSource?: 'storefront' | 'pos' | 'wholesale';
+  priceTierId?: string | null;
+  priceTierName?: string;
+  originalCreatedAt: string;
+  originalCreatedAtIso?: string;
+  deletedAt: string;
+  deletedAtIso: string;
+  deletedByEmail: string;
+  deleteSource?: string;
+  stockRestored: boolean;
+  deletedVouchersCount: number;
+  items: CartItem[];
+  orderSnapshot?: Record<string, unknown>;
+}
+
 export interface PosDraftTab {
   id: string;
   label: string;
@@ -188,6 +221,14 @@ export interface OrderNavigationRequest {
   deliveryFilter?: 'all' | 'delivered' | 'undelivered';
   payFilter?: 'all' | 'paid' | 'paid_cash' | 'paid_transfer' | 'unpaid';
   resetDates?: boolean;
+  nonce: number;
+}
+
+export interface CustomerEditRequest {
+  customerId?: string | null;
+  customerName?: string;
+  phone?: string;
+  address?: string;
   nonce: number;
 }
 

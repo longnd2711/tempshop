@@ -14,6 +14,7 @@ import {
   parseOrderTimestamp,
 } from './adminLogic';
 import { isCashPaymentMethod } from './posLogic';
+import { formatDateWithWeekday, formatShortMonthDay } from './shopLogic';
 
 export type OverviewPeriodPreset =
   | 'today'
@@ -131,11 +132,11 @@ function pad2(n: number): string {
 }
 
 function formatDateShort(date: Date): string {
-  return `${pad2(date.getDate())}/${pad2(date.getMonth() + 1)}`;
+  return formatShortMonthDay(date);
 }
 
 function formatDateFull(date: Date): string {
-  return `${pad2(date.getDate())}/${pad2(date.getMonth() + 1)}/${date.getFullYear()}`;
+  return formatDateWithWeekday(date);
 }
 
 export function formatIsoDateInput(date: Date): string {
