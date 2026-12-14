@@ -54,6 +54,7 @@ import {
   normalizeVietnameseText,
   searchAndRankProducts,
   sortProductsByNewest,
+  stripOrderCodeCustomerSuffix,
 } from '../utils/shopLogic';
 import { resolveOrderDocumentMode } from '../utils/posLogic';
 import {
@@ -74,10 +75,12 @@ import {
   createNewWholesaleTab,
   DEFAULT_PRICE_TIERS,
   exportWholesaleDraftToExcel,
+  generateWholesaleOrderCode,
   loadWholesaleTabsState,
   resolveTierBaseUnitPrice,
   resolveWholesalePackUnitPrice,
   saveWholesaleTabsState,
+  syncWholesaleTabOrderCodeWithCustomer,
 } from '../utils/wholesaleLogic';
 import { SortableTableHeader } from './SortableTableHeader';
 
@@ -193,6 +196,9 @@ export function WholesaleExportPanel({
     tabs: WholesaleDraftTab[];
     activeTabId: string;
   }>(() => loadWholesaleTabsState(preferredWholesaleTierId));
+  const [isOrderCodeManualByTab, setIsOrderCodeManualByTab] = useState<
+    Record<string, boolean>
+  >({});
 
   const [autoRecalcOnTierChange, setAutoRecalcOnTierChange] = useState(true);
   const [productQuery, setProductQuery] = useState('');
@@ -249,6 +255,43 @@ export function WholesaleExportPanel({
   useEffect(() => {
     saveWholesaleTabsState(tabsState);
   }, [tabsState]);
+
+  // Keep untouched blank wholesale tabs synchronized if loaded orders already use their minute code
+  useEffect(() => {
+    if (orders.length === 0) return;
+    const now = new Date();
+    const takenBaseCodes = new Set(
+      orders
+        .map((o) => stripOrderCodeCustomerSuffix(o.orderCode).toUpperCase())
+        .filter(Boolean),
+    );
+    const orderCodes = orders.map((o) => o.orderCode);
+    setTabsState((prev) => {
+      let changed = false;
+      const updatedTabs = prev.tabs.map((tab, idx) => {
+        const isTabBlank =
+          tab.items.length === 0 &&
+          tab.extraFees.length === 0 &&
+          !tab.customerId &&
+          !tab.customerName.trim() &&
+          !tab.phone.trim() &&
+          !tab.note.trim();
+        if (!isTabBlank || isOrderCodeManualByTab[tab.id]) return tab;
+        const base = stripOrderCodeCustomerSuffix(tab.orderCode).toUpperCase();
+        if (!base || !takenBaseCodes.has(base)) return tab;
+        const siblingCodes = prev.tabs.slice(0, idx).map((t) => t.orderCode);
+        const nextCode = generateWholesaleOrderCode(
+          now,
+          [...orderCodes, ...siblingCodes],
+          tab.customerName,
+        );
+        if (nextCode === tab.orderCode) return tab;
+        changed = true;
+        return { ...tab, orderCode: nextCode };
+      });
+      return changed ? { ...prev, tabs: updatedTabs } : prev;
+    });
+  }, [orders, isOrderCodeManualByTab]);
 
   // Ensure matrixTierId defaults to first non-default tier (e.g. wholesale)
   useEffect(() => {
@@ -357,7 +400,10 @@ export function WholesaleExportPanel({
   };
 
   const handleAddTab = () => {
-    const existingCodes = tabsState.tabs.map((t) => t.orderCode);
+    const existingCodes = [
+      ...orders.map((o) => o.orderCode),
+      ...tabsState.tabs.map((t) => t.orderCode),
+    ];
     const next = createNewWholesaleTab(
       tabsState.tabs.length + 1,
       preferredWholesaleTierId,
@@ -371,9 +417,20 @@ export function WholesaleExportPanel({
   };
 
   const handleCloseTab = (tabId: string) => {
+    setIsOrderCodeManualByTab((prev) => {
+      if (!(tabId in prev)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
+    const savedOrderCodes = orders.map((o) => o.orderCode);
     setTabsState((prev) => {
       if (prev.tabs.length <= 1) {
-        const fresh = createNewWholesaleTab(1, preferredWholesaleTierId);
+        const fresh = createNewWholesaleTab(
+          1,
+          preferredWholesaleTierId,
+          savedOrderCodes,
+        );
         return { tabs: [fresh], activeTabId: fresh.id };
       }
       const remaining = prev.tabs.filter((t) => t.id !== tabId);
@@ -401,12 +458,16 @@ export function WholesaleExportPanel({
               tierPriceMap,
             )
           : tab.items;
+      const nextCustomerName = customer.fullName || customer.phone;
       return {
         ...tab,
         customerId: customer.id,
-        customerName: customer.fullName || customer.phone,
+        customerName: nextCustomerName,
         phone: customer.phone,
         address: customer.defaultAddress || tab.address,
+        orderCode: isOrderCodeManualByTab[tab.id]
+          ? tab.orderCode
+          : syncWholesaleTabOrderCodeWithCustomer(tab.orderCode, nextCustomerName),
         priceTierId: nextTierId,
         items: nextItems,
       };
@@ -1362,9 +1423,15 @@ export function WholesaleExportPanel({
                   id="wholesale-order-code"
                   type="text"
                   value={activeTab.orderCode}
-                  onChange={(e) =>
-                    updateActiveTab((tab) => ({ ...tab, orderCode: e.target.value }))
-                  }
+                  placeholder="S6C140830"
+                  onChange={(e) => {
+                    const nextCode = e.target.value;
+                    setIsOrderCodeManualByTab((prev) => ({
+                      ...prev,
+                      [activeTab.id]: true,
+                    }));
+                    updateActiveTab((tab) => ({ ...tab, orderCode: nextCode }));
+                  }}
                   className="w-full min-h-[40px] px-3 py-1.5 text-sm font-mono font-semibold bg-white border border-slate-300 rounded-lg"
                 />
               </div>
@@ -1378,12 +1445,19 @@ export function WholesaleExportPanel({
                 <input
                   type="text"
                   value={activeTab.customerName}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextName = e.target.value;
                     updateActiveTab((tab) => ({
                       ...tab,
-                      customerName: e.target.value,
-                    }))
-                  }
+                      customerName: nextName,
+                      orderCode: isOrderCodeManualByTab[tab.id]
+                        ? tab.orderCode
+                        : syncWholesaleTabOrderCodeWithCustomer(
+                            tab.orderCode,
+                            nextName,
+                          ),
+                    }));
+                  }}
                   placeholder="Tên công ty / cửa hàng / khách sỉ"
                   className="w-full min-h-[38px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
                 />

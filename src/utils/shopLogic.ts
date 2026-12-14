@@ -1026,13 +1026,24 @@ export function formatOrderCustomerSlug(customerName?: string | null): string {
     .trim();
 }
 
+export function formatCompactTimestamp(now: Date = new Date()): string {
+  const yearDigit = String(now.getFullYear()).slice(-1);
+  const monthCode = encodeOrderMonthCode(now.getMonth() + 1);
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `${yearDigit}${monthCode}${dd}${hh}${mm}`;
+}
+
 export function stripOrderCodeCustomerSuffix(orderCode: string): string {
   const trimmed = (orderCode ?? '').trim();
   const dashIdx = trimmed.indexOf(' - ');
   if (dashIdx >= 0) {
     return trimmed.slice(0, dashIdx).trim();
   }
-  const minuteMatch = trimmed.match(/^(D\d[0-9AB]\d{6}(?:-\d+)?)(?:\s+.*)?$/i);
+  const minuteMatch = trimmed.match(
+    /^([DNSTC]\d[0-9AB]\d{6}(?:-\d+)?)(?:\s+.*)?$/i,
+  );
   if (minuteMatch?.[1]) {
     return minuteMatch[1].toUpperCase();
   }
@@ -1047,6 +1058,69 @@ export function applyCustomerNameToOrderCode(
   if (!base) return '';
   const slug = formatOrderCustomerSlug(customerName);
   return slug ? `${base} ${slug}` : base;
+}
+
+export function generateTimestampCode(
+  prefix: string,
+  now: Date = new Date(),
+  suffix?: string | null,
+): string {
+  const cleanPrefix = prefix.trim().toUpperCase();
+  const base = `${cleanPrefix}${formatCompactTimestamp(now)}`;
+  const cleanSuffix = (suffix ?? '').trim();
+  return cleanSuffix ? `${base} ${cleanSuffix}` : base;
+}
+
+export function generateUniqueTimestampCode(params: {
+  prefix: string;
+  now?: Date;
+  existingCodes?: string[];
+  suffix?: string | null;
+}): string {
+  const now = params.now ?? new Date();
+  const existingCodes = params.existingCodes ?? [];
+  const cleanPrefix = params.prefix.trim().toUpperCase();
+  const cleanSuffix = (params.suffix ?? '').trim();
+
+  const takenFullCodes = new Set<string>();
+  const takenBaseCodes = new Set<string>();
+  for (const raw of existingCodes) {
+    const clean = (raw ?? '').trim().toUpperCase();
+    if (!clean) continue;
+    takenFullCodes.add(clean);
+    const base = stripOrderCodeCustomerSuffix(clean).toUpperCase();
+    if (base) takenBaseCodes.add(base);
+  }
+
+  const baseTime = now.getTime();
+  for (let minuteOffset = 0; minuteOffset < 720; minuteOffset += 1) {
+    const candidateDate = new Date(baseTime + minuteOffset * 60_000);
+    const candidate = generateTimestampCode(cleanPrefix, candidateDate, cleanSuffix);
+    const candidateBase = stripOrderCodeCustomerSuffix(candidate).toUpperCase();
+    if (
+      !takenFullCodes.has(candidate.toUpperCase()) &&
+      !takenBaseCodes.has(candidateBase)
+    ) {
+      return candidate;
+    }
+  }
+
+  const base = generateTimestampCode(cleanPrefix, now);
+  let suffixNum = 2;
+  while (suffixNum < 10000) {
+    const candidateBase = `${base}-${suffixNum}`.toUpperCase();
+    const candidate = cleanSuffix
+      ? `${base}-${suffixNum} ${cleanSuffix}`
+      : `${base}-${suffixNum}`;
+    if (
+      !takenFullCodes.has(candidate.toUpperCase()) &&
+      !takenBaseCodes.has(candidateBase)
+    ) {
+      return candidate;
+    }
+    suffixNum += 1;
+  }
+  return generateTimestampCode(cleanPrefix, now, cleanSuffix);
 }
 
 export function getNextDailyOrderSequence(
@@ -1134,14 +1208,7 @@ export function generateOrderCode(
   _dailySequence: number = 1,
   customerName?: string | null,
 ): string {
-  const yearDigit = String(now.getFullYear()).slice(-1);
-  const monthCode = encodeOrderMonthCode(now.getMonth() + 1);
-  const dd = String(now.getDate()).padStart(2, '0');
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  const base = `D${yearDigit}${monthCode}${dd}${hh}${mm}`;
-  const slug = formatOrderCustomerSlug(customerName);
-  return slug ? `${base} ${slug}` : base;
+  return generateTimestampCode('D', now, formatOrderCustomerSlug(customerName));
 }
 
 export function generateUniqueOrderCode(
@@ -1149,44 +1216,12 @@ export function generateUniqueOrderCode(
   existingOrderCodes: string[] = [],
   customerName?: string | null,
 ): string {
-  const takenFullCodes = new Set<string>();
-  const takenBaseCodes = new Set<string>();
-  for (const raw of existingOrderCodes) {
-    const clean = (raw ?? '').trim().toUpperCase();
-    if (!clean) continue;
-    takenFullCodes.add(clean);
-    const base = stripOrderCodeCustomerSuffix(clean).toUpperCase();
-    if (base) takenBaseCodes.add(base);
-  }
-
-  const baseTime = now.getTime();
-  for (let minuteOffset = 0; minuteOffset < 720; minuteOffset += 1) {
-    const candidateDate = new Date(baseTime + minuteOffset * 60_000);
-    const candidate = generateOrderCode(candidateDate, 1, customerName);
-    const candidateBase = stripOrderCodeCustomerSuffix(candidate).toUpperCase();
-    if (
-      !takenFullCodes.has(candidate.toUpperCase()) &&
-      !takenBaseCodes.has(candidateBase)
-    ) {
-      return candidate;
-    }
-  }
-
-  const base = generateOrderCode(now, 1);
-  const slug = formatOrderCustomerSlug(customerName);
-  let suffix = 2;
-  while (suffix < 10000) {
-    const candidateBase = `${base}-${suffix}`.toUpperCase();
-    const candidate = slug ? `${base}-${suffix} ${slug}` : `${base}-${suffix}`;
-    if (
-      !takenFullCodes.has(candidate.toUpperCase()) &&
-      !takenBaseCodes.has(candidateBase)
-    ) {
-      return candidate;
-    }
-    suffix += 1;
-  }
-  return generateOrderCode(now, 1, customerName);
+  return generateUniqueTimestampCode({
+    prefix: 'D',
+    now,
+    existingCodes: existingOrderCodes,
+    suffix: formatOrderCustomerSlug(customerName),
+  });
 }
 
 export const GUEST_CHECKOUT_STORAGE_KEY = 'vpp_huong_long_guest_checkout_v1';

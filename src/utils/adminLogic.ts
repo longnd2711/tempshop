@@ -29,8 +29,10 @@ import type {
 import {
   formatDateTime24hWithWeekday,
   formatDateWithWeekday,
+  formatOrderCustomerSlug,
   formatShortMonthDay,
   generateUniqueOrderCode,
+  generateUniqueTimestampCode,
   getProductActivityTimestamp,
   normalizeVietnameseText,
   resolveValidDate,
@@ -321,27 +323,35 @@ export function formatSupplierShortCode(
   return ascii || 'NCC';
 }
 
+export function formatPurchaseSupplierSlug(
+  shortName?: string | null,
+  fallbackName?: string | null,
+): string {
+  const raw = (shortName ?? '').trim() || (fallbackName ?? '').trim();
+  if (!raw) return '';
+  const normLower = normalizeVietnameseText(raw);
+  if (
+    !normLower ||
+    normLower === 'ncc' ||
+    normLower === 'nha cung cap' ||
+    normLower === 'nha cung cap le'
+  ) {
+    return '';
+  }
+  return formatOrderCustomerSlug(raw);
+}
+
 export function generatePurchaseCode(
   now: Date = new Date(),
   supplierShortName?: string | null,
   existingPoCodes: string[] = [],
 ): string {
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const shortCode = formatSupplierShortCode(supplierShortName);
-  const baseCode = `NH-${mm}${dd}-${shortCode}`;
-  if (existingPoCodes.length === 0) return baseCode;
-
-  const existingSet = new Set(
-    existingPoCodes.map((c) => c.trim().toUpperCase()).filter(Boolean),
-  );
-  if (!existingSet.has(baseCode.toUpperCase())) return baseCode;
-
-  let suffix = 2;
-  while (existingSet.has(`${baseCode}-${suffix}`.toUpperCase())) {
-    suffix += 1;
-  }
-  return `${baseCode}-${suffix}`;
+  return generateUniqueTimestampCode({
+    prefix: 'N',
+    now,
+    existingCodes: existingPoCodes,
+    suffix: formatPurchaseSupplierSlug(supplierShortName),
+  });
 }
 
 export function syncDiscountFromPercent(
@@ -1631,23 +1641,37 @@ export function getAllowedVoucherCategoriesForRole(
   return CASH_VOUCHER_CATEGORIES_BY_TYPE[voucherType];
 }
 
+export function formatVoucherCounterpartySlug(
+  counterpartyName?: string | null,
+): string {
+  const raw = (counterpartyName ?? '').trim();
+  if (!raw) return '';
+  const normLower = normalizeVietnameseText(raw);
+  if (
+    !normLower ||
+    normLower === 'khach le' ||
+    normLower === 'khach hang' ||
+    normLower === 'nha cung cap' ||
+    normLower === 'nha cung cap le'
+  ) {
+    return '';
+  }
+  return formatOrderCustomerSlug(raw);
+}
+
 export function generateVoucherCode(
   voucherType: CashVoucherType,
   now: Date = new Date(),
   existingCodes: string[] = [],
+  counterpartyName?: string | null,
 ): string {
-  const prefix = voucherType === 'receipt' ? 'PT' : 'PC';
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const dayPrefix = `${prefix}-${mm}${dd}-`;
-  const used = new Set(
-    existingCodes.map((code) => code.trim().toUpperCase()).filter(Boolean),
-  );
-  let seq = 1;
-  while (used.has(`${dayPrefix}${String(seq).padStart(2, '0')}`.toUpperCase())) {
-    seq += 1;
-  }
-  return `${dayPrefix}${String(seq).padStart(2, '0')}`;
+  const prefix = voucherType === 'receipt' ? 'T' : 'C';
+  return generateUniqueTimestampCode({
+    prefix,
+    now,
+    existingCodes,
+    suffix: formatVoucherCounterpartySlug(counterpartyName),
+  });
 }
 
 export function getOrderPaidAmount(order: Pick<OrderRecord, 'total' | 'paidAmount' | 'isPaid'>): number {
@@ -4162,6 +4186,163 @@ export function removePurchaseOrderDraft(
   saveStoredPurchaseDrafts(nextDrafts, storage);
   return nextDrafts;
 }
+
+export interface PurchaseOrderEditHydrationState {
+  poCode: string;
+  selectedSupplierId: string;
+  preservedSupplierName: string;
+  note: string;
+  items: PurchaseOrderItem[];
+  extraFees: ExtraFeeItem[];
+  paidAmountInput: string;
+  isPaidManual: boolean;
+  autoCreatePaymentVoucher: boolean;
+  purchasePaymentMethod: 'cash' | 'transfer';
+}
+
+export function canEditPurchaseOrder(
+  po: Pick<PurchaseOrderRecord, 'id' | 'status'>,
+): { editable: boolean; reason?: string } {
+  if (!po.id || !po.id.trim()) {
+    return {
+      editable: false,
+      reason: 'Phiếu nhập chưa có mã định danh từ máy chủ.',
+    };
+  }
+  if (po.status === 'cancelled') {
+    return {
+      editable: false,
+      reason: 'Không thể sửa phiếu nhập hàng đã hủy.',
+    };
+  }
+  return { editable: true };
+}
+
+export function buildPurchaseEditHydrationState(params: {
+  purchaseOrder: PurchaseOrderRecord;
+  products: Product[];
+  suppliers: SupplierRecord[];
+  cashVouchers?: CashVoucherRecord[];
+}): PurchaseOrderEditHydrationState {
+  const {
+    purchaseOrder,
+    products,
+    suppliers,
+    cashVouchers = [],
+  } = params;
+
+  const productById = new Map<string, Product>();
+  const productBySku = new Map<string, Product>();
+  const productByBarcode = new Map<string, Product>();
+  for (const prod of products) {
+    productById.set(prod.id, prod);
+    if (prod.sku?.trim()) {
+      productBySku.set(prod.sku.trim().toUpperCase(), prod);
+    }
+    if (prod.barcode?.trim()) {
+      productByBarcode.set(prod.barcode.trim().toLowerCase(), prod);
+    }
+  }
+
+  const hydratedItems: PurchaseOrderItem[] = purchaseOrder.items.map((item) => {
+    const cleanSku = (item.sku ?? '').trim().toUpperCase();
+    const cleanBarcode = (item.barcode ?? item.newProductBarcode ?? '').trim();
+    const matchedProd =
+      (item.productId ? productById.get(item.productId) : undefined) ??
+      (cleanSku ? productBySku.get(cleanSku) : undefined) ??
+      (cleanBarcode
+        ? productByBarcode.get(cleanBarcode.toLowerCase())
+        : undefined);
+
+    const resolvedBarcode =
+      cleanBarcode || matchedProd?.barcode?.trim() || '';
+    const resolvedUnitCost = Math.max(0, Math.round(Number(item.unitCost) || 0));
+    const resolvedDiscountAmt = Math.min(
+      resolvedUnitCost,
+      Math.max(0, Math.round(Number(item.discountAmount) || 0)),
+    );
+    const resolvedDiscountPct =
+      Number(item.discountPercent) > 0
+        ? Math.min(100, Math.max(0, Number(item.discountPercent)))
+        : resolvedUnitCost > 0 && resolvedDiscountAmt > 0
+          ? Number(((resolvedDiscountAmt / resolvedUnitCost) * 100).toFixed(2))
+          : 0;
+    const resolvedQty = Math.max(1, Math.round(Number(item.quantity) || 1));
+    const resolvedConv = Math.max(0.01, Number(item.conversionFactor) || 1);
+    const { netUnitCost, lineTotal } = computePurchaseLineTotal(
+      resolvedQty,
+      resolvedUnitCost,
+      resolvedDiscountAmt,
+    );
+    const resolvedName =
+      (item.productName ?? '').trim() || matchedProd?.name || 'Sản phẩm';
+    const nameDiffersFromCatalog = Boolean(
+      matchedProd &&
+        normalizePurchaseNameForCompare(resolvedName) !==
+          normalizePurchaseNameForCompare(matchedProd.name),
+    );
+
+    return {
+      ...item,
+      productId: matchedProd?.id ?? item.productId ?? '',
+      sku: (item.sku ?? '').trim() || matchedProd?.sku || '',
+      barcode: resolvedBarcode,
+      productName: resolvedName,
+      unitLabel:
+        (item.unitLabel ?? '').trim() ||
+        matchedProd?.baseUnit ||
+        matchedProd?.unit ||
+        'Cái',
+      conversionFactor: resolvedConv,
+      quantity: resolvedQty,
+      unitCost: resolvedUnitCost,
+      manualUnitCost: resolvedUnitCost > 0,
+      discountPercent: resolvedDiscountPct,
+      discountAmount: resolvedDiscountAmt,
+      netUnitCost,
+      sellingPrice:
+        item.sellingPrice !== undefined &&
+        Number.isFinite(Number(item.sellingPrice))
+          ? Math.max(0, Math.round(Number(item.sellingPrice)))
+          : matchedProd?.price,
+      lineTotal,
+      isNewProduct: !matchedProd && Boolean((item.sku ?? '').trim()),
+      identityConfirmed: nameDiffersFromCatalog,
+    };
+  });
+
+  const matchedSupplier = purchaseOrder.supplierId
+    ? suppliers.find((s) => s.id === purchaseOrder.supplierId)
+    : undefined;
+
+  const poVouchers = purchaseOrder.id
+    ? cashVouchers.filter(
+        (v) =>
+          v.purchaseOrderId === purchaseOrder.id && v.voucherType === 'payment',
+      )
+    : [];
+  const hasAutoVoucher = poVouchers.some((v) => Boolean(v.isAutoGenerated));
+  const hasManualVoucherOnly = poVouchers.length > 0 && !hasAutoVoucher;
+
+  const resolvedPaid = getPurchaseOrderPaidAmount(purchaseOrder);
+
+  return {
+    poCode: purchaseOrder.poCode,
+    selectedSupplierId: matchedSupplier?.id ?? '',
+    preservedSupplierName: matchedSupplier
+      ? matchedSupplier.name
+      : (purchaseOrder.supplierName ?? '').trim(),
+    note: purchaseOrder.note ?? '',
+    items: hydratedItems,
+    extraFees: normalizeExtraFees(purchaseOrder.extraFees),
+    paidAmountInput: String(Math.max(0, Math.round(resolvedPaid))),
+    isPaidManual: true,
+    autoCreatePaymentVoucher: hasManualVoucherOnly ? false : true,
+    purchasePaymentMethod:
+      purchaseOrder.paymentMethod === 'transfer' ? 'transfer' : 'cash',
+  };
+}
+
 
 
 

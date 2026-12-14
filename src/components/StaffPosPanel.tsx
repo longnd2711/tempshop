@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   CornerDownLeft,
   Filter,
   GitMerge,
@@ -67,16 +68,22 @@ import {
   createNewPosTab,
   filterPosProductsByCategoryAndQuery,
   findExactProductByCode,
+  findExpiredPosTabs,
+  formatPosAutoCloseCountdown,
   formatPosTabDisplayTitle,
   getIncompletePosOrders,
   getPaymentMethodLabel,
+  getPosTabRemainingAutoCloseMs,
   getRecentCompletedPosOrders,
   getRecentDeletedPosOrders,
   isCashPaymentMethod,
+  isPosTabAutoCloseExpired,
   isPosTabBlank,
+  isPosTabEligibleForAutoClose,
   isStorefrontSelfOrder,
   loadPosTabsState,
   openOrderInPosTabs,
+  POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
   rankCustomerMatchesForQuery,
   resolveOrderDocumentMode,
   resolvePosListHighlightIndex,
@@ -91,9 +98,16 @@ import {
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
   syncPosTabOrderCodeWithCustomer,
+  touchPosTabActivity,
   type PosIncompleteOrderFilter,
   type PosPostAddTrigger,
 } from '../utils/posLogic';
+import {
+  closeProcessedPosTabs,
+  formatPosAutoCloseSummaryMessage,
+  processExpiredPosTab,
+  type AutoCloseExpiredPosTabOutcome,
+} from '../utils/posAutoClose';
 import {
   customerPhoneMatchesQuery,
   formatDisplayDateTime,
@@ -156,6 +170,12 @@ interface StaffPosPanelProps {
   onRefreshCustomers?: () => Promise<void> | void;
   onDraftTabCountChange?: (count: number) => void;
   onViewCustomerOrderHistory?: (order: OrderRecord) => void;
+  autoCloseNotice?: {
+    type: 'success' | 'warning';
+    text: string;
+  } | null;
+  onConsumeAutoCloseNotice?: () => void;
+  autoCloseTimeoutMs?: number;
 }
 
 export function StaffPosPanel({
@@ -177,6 +197,9 @@ export function StaffPosPanel({
   onRefreshCustomers,
   onDraftTabCountChange,
   onViewCustomerOrderHistory,
+  autoCloseNotice = null,
+  onConsumeAutoCloseNotice,
+  autoCloseTimeoutMs = POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
 }: StaffPosPanelProps) {
   const initialState = useMemo(() => loadPosTabsState(), []);
   const [tabs, setTabs] = useState<PosDraftTab[]>(initialState.tabs);
@@ -238,6 +261,30 @@ export function StaffPosPanel({
     useState<PosTabUnpaidMergeContext | null>(null);
   const [isMergingPosOrders, setIsMergingPosOrders] = useState(false);
   const [posMergeError, setPosMergeError] = useState<string | null>(null);
+  const [autoCloseNowMs, setAutoCloseNowMs] = useState<number>(() => Date.now());
+  const autoClosingTabIdsRef = useRef<Set<string>>(new Set());
+  const isBusyRef = useRef<boolean>(false);
+  isBusyRef.current =
+    isSubmitting || isExportingImage || isPrintingOnly || isMergingPosOrders;
+
+  const autoCloseContextRef = useRef({
+    orders,
+    customers,
+    userRole,
+    onCreateOrder,
+    onUpdateOrder,
+    onRefreshCustomers,
+    autoCloseTimeoutMs,
+  });
+  autoCloseContextRef.current = {
+    orders,
+    customers,
+    userRole,
+    onCreateOrder,
+    onUpdateOrder,
+    onRefreshCustomers,
+    autoCloseTimeoutMs,
+  };
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRef = useRef<HTMLInputElement>(null);
@@ -255,6 +302,12 @@ export function StaffPosPanel({
     savePosTabsState(tabs, activeTab.id);
     onDraftTabCountChange?.(tabs.length);
   }, [tabs, activeTab.id, onDraftTabCountChange]);
+
+  useEffect(() => {
+    if (!autoCloseNotice) return;
+    setSubmitMessage(autoCloseNotice);
+    onConsumeAutoCloseNotice?.();
+  }, [autoCloseNotice, onConsumeAutoCloseNotice]);
 
   useEffect(() => {
     setErrors({});
@@ -526,9 +579,163 @@ export function StaffPosPanel({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [pendingPosMerge, isMergingPosOrders]);
 
-  const updateActiveTab = (updater: (prev: PosDraftTab) => PosDraftTab) => {
+  const hasEligibleAutoCloseTab = useMemo(
+    () => tabs.some((tab) => isPosTabEligibleForAutoClose(tab)),
+    [tabs],
+  );
+
+  const remainingAutoCloseMs = useMemo(
+    () =>
+      getPosTabRemainingAutoCloseMs(
+        activeTab,
+        autoCloseNowMs,
+        autoCloseTimeoutMs,
+      ),
+    [activeTab, autoCloseNowMs, autoCloseTimeoutMs],
+  );
+
+  useEffect(() => {
+    let isCancelled = false;
+
+    const checkAndAutoCloseExpiredTabs = async () => {
+      const nowMs = Date.now();
+      if (hasEligibleAutoCloseTab) {
+        setAutoCloseNowMs(nowMs);
+      }
+      if (isBusyRef.current) return;
+
+      const ctx = autoCloseContextRef.current;
+      const expired = findExpiredPosTabs(
+        tabsStateRef.current.tabs,
+        nowMs,
+        ctx.autoCloseTimeoutMs,
+      ).filter((tab) => !autoClosingTabIdsRef.current.has(tab.id));
+
+      if (expired.length === 0) return;
+
+      for (const tab of expired) {
+        autoClosingTabIdsRef.current.add(tab.id);
+      }
+
+      const outcomes: AutoCloseExpiredPosTabOutcome[] = [];
+      try {
+        for (const expiredTab of expired) {
+          if (isCancelled) break;
+          const outcome = await processExpiredPosTab({
+            tab: expiredTab,
+            orders: ctx.orders,
+            customers: ctx.customers,
+            userRole: ctx.userRole,
+            onCreateOrder: ctx.onCreateOrder,
+            onUpdateOrder: ctx.onUpdateOrder,
+            onRefreshCustomers: ctx.onRefreshCustomers,
+          });
+          if (outcome) {
+            outcomes.push(outcome);
+          }
+        }
+
+        if (isCancelled || outcomes.length === 0) return;
+
+        const closedIds = outcomes.map((o) => o.tabId);
+        const latestState = tabsStateRef.current;
+        const activeWasClosed = closedIds.includes(latestState.activeTabId);
+        const nextState = closeProcessedPosTabs({
+          tabs: latestState.tabs,
+          activeTabId: latestState.activeTabId,
+          closedTabIds: closedIds,
+          orders: autoCloseContextRef.current.orders,
+          now: new Date(),
+        });
+
+        setTabs(nextState.tabs);
+        setActiveTabId(nextState.activeTabId);
+        if (activeWasClosed) {
+          setPendingProduct(null);
+          setPendingQtyInput('');
+          setProductQuery('');
+          setCategoryFilter('all');
+          setIsMobileFilterOpen(false);
+          setIsMobileQrOpen(false);
+          setPendingPosMerge(null);
+          setPosMergeError(null);
+        }
+
+        const summaryMessage = formatPosAutoCloseSummaryMessage(outcomes);
+        if (summaryMessage) {
+          setSubmitMessage(summaryMessage);
+        }
+      } finally {
+        for (const tab of expired) {
+          autoClosingTabIdsRef.current.delete(tab.id);
+        }
+      }
+    };
+
+    void checkAndAutoCloseExpiredTabs();
+    const timer = window.setInterval(() => {
+      void checkAndAutoCloseExpiredTabs();
+    }, 1000);
+
+    return () => {
+      isCancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasEligibleAutoCloseTab, autoCloseTimeoutMs]);
+
+  const touchActiveTabActivity = () => {
+    const now = new Date();
+    setAutoCloseNowMs(now.getTime());
+    setTabs((prevTabs) => {
+      let changed = false;
+      const updated = prevTabs.map((tab) => {
+        if (tab.id !== activeTab.id || isPosTabBlank(tab)) {
+          return tab;
+        }
+        changed = true;
+        return touchPosTabActivity(tab, now);
+      });
+      return changed ? updated : prevTabs;
+    });
+  };
+
+  const handleExtendActiveTabTimer = () => {
+    const now = new Date();
+    setAutoCloseNowMs(now.getTime());
     setTabs((prevTabs) =>
-      prevTabs.map((tab) => (tab.id === activeTab.id ? updater(tab) : tab)),
+      prevTabs.map((tab) =>
+        tab.id === activeTab.id ? touchPosTabActivity(tab, now) : tab,
+      ),
+    );
+  };
+
+  const handleSelectPosTab = (tabId: string) => {
+    const now = new Date();
+    setAutoCloseNowMs(now.getTime());
+    setActiveTabId(tabId);
+    setTabs((prevTabs) =>
+      prevTabs.map((tab) => {
+        if (
+          tab.id !== tabId ||
+          isPosTabBlank(tab) ||
+          isPosTabAutoCloseExpired(tab, now.getTime(), autoCloseTimeoutMs)
+        ) {
+          return tab;
+        }
+        return touchPosTabActivity(tab, now);
+      }),
+    );
+  };
+
+  const updateActiveTab = (updater: (prev: PosDraftTab) => PosDraftTab) => {
+    const now = new Date();
+    setAutoCloseNowMs(now.getTime());
+    setTabs((prevTabs) =>
+      prevTabs.map((tab) =>
+        tab.id === activeTab.id
+          ? touchPosTabActivity(updater(tab), now)
+          : tab,
+      ),
     );
   };
 
@@ -577,6 +784,7 @@ export function StaffPosPanel({
     nextCategory: string,
     isChildCategory: boolean = false,
   ) => {
+    touchActiveTabActivity();
     setCategoryFilter(nextCategory);
     if (
       isChildCategory ||
@@ -635,6 +843,7 @@ export function StaffPosPanel({
       });
       return;
     }
+    touchActiveTabActivity();
     setPendingProduct(product);
     setPendingVariant(product.variants[0] ?? 'Tiêu chuẩn');
     setPendingQtyInput('');
@@ -731,6 +940,7 @@ export function StaffPosPanel({
 
   const handleQtyChange = (rawValue: string) => {
     if (!pendingProduct) return;
+    touchActiveTabActivity();
 
     // Guard against trailing space inserted by some virtual/IME keyboards
     if (rawValue.endsWith(' ')) {
@@ -1354,6 +1564,7 @@ export function StaffPosPanel({
       return;
     }
 
+    touchActiveTabActivity();
     setIsPrintingOnly(true);
     setSubmitMessage(null);
     try {
@@ -1760,7 +1971,7 @@ export function StaffPosPanel({
                   role="tab"
                   aria-selected={isActive}
                   aria-label={`${tabTitle} (${tabTotals.itemCount} món · ${formatVnd(tabTotals.total)})`}
-                  onClick={() => setActiveTabId(tab.id)}
+                  onClick={() => handleSelectPosTab(tab.id)}
                   className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 min-h-[40px] pl-2.5 md:pl-3 pr-1.5 md:pr-2 py-1.5 text-xs sm:text-sm font-semibold text-left cursor-pointer"
                 >
                   <span
@@ -1873,6 +2084,7 @@ export function StaffPosPanel({
                   type="search"
                   value={productQuery}
                   onChange={(e) => {
+                    touchActiveTabActivity();
                     setProductQuery(e.target.value);
                     setScanFeedback(null);
                   }}
@@ -2317,8 +2529,8 @@ export function StaffPosPanel({
           noValidate
           className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
         >
-          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
-            <div>
+          <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200">
+            <div className="min-w-0">
               <h3 className="font-display text-base sm:text-lg font-bold text-slate-900">
                 {activeTab.sourceOrderCode
                   ? `Xử lý đơn ${activeTab.sourceOrderCode}`
@@ -2327,6 +2539,34 @@ export function StaffPosPanel({
               <p className="text-xs text-slate-500 font-mono tabular-nums">
                 Mã đơn: {activeTab.orderCode}
               </p>
+              {remainingAutoCloseMs !== null && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span
+                    data-testid="pos-order-auto-close-countdown"
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border tabular-nums ${
+                      remainingAutoCloseMs <= 60_000
+                        ? 'bg-amber-50 text-amber-900 border-amber-300'
+                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {isPosOrderLocked ? 'Tự đóng sau ' : 'Tự lưu & đóng sau '}
+                      <strong className="font-mono">
+                        {formatPosAutoCloseCountdown(remainingAutoCloseMs)}
+                      </strong>
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="pos-extend-auto-close-btn"
+                    onClick={handleExtendActiveTabTimer}
+                    className="px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
+                  >
+                    Gia hạn 5p
+                  </button>
+                </div>
+              )}
             </div>
             {activeTab.items.length > 0 && !isPosOrderLocked && (
               <button
@@ -2340,7 +2580,7 @@ export function StaffPosPanel({
                     extraFees: [],
                   }))
                 }
-                className="text-xs font-medium text-rose-600 hover:text-rose-800 cursor-pointer"
+                className="text-xs font-medium text-rose-600 hover:text-rose-800 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Xóa hết món
               </button>

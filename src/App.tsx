@@ -86,6 +86,7 @@ import {
   canPermanentlyDeleteDeletedOrdersForRole,
   canRestoreDeletedOrdersForRole,
   canRoleRunBulkOrderAction,
+  generateVoucherCode,
   getCustomerMergeableUnpaidOrders,
   getOrderPermissionLockReason,
   getOrderStatusTransitionError,
@@ -1526,7 +1527,12 @@ export default function App() {
     ) {
       const sourceCodes = mergeable.map((o) => o.orderCode).join(', ');
       await createCashVoucherInSupabase({
-        voucherCode: `PT-${createdOrder.orderCode}`.slice(0, 40),
+        voucherCode: generateVoucherCode(
+          'receipt',
+          new Date(),
+          cashVouchers.map((v) => v.voucherCode),
+          createdOrder.customerName,
+        ).slice(0, 40),
         voucherType: 'receipt',
         category: 'customer_debt',
         amount: paidAmountAlready,

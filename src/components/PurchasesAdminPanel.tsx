@@ -28,6 +28,7 @@ import {
   createPurchaseOrderInSupabase,
   deleteAdminSupplier,
   updateProductStockBounds,
+  updatePurchaseOrderInSupabase,
   upsertAdminSupplier,
   type CreatePurchaseOrderInput,
 } from '../lib/supabaseAdmin';
@@ -52,8 +53,10 @@ import {
 import {
   analyzePurchaseCompletionSummary,
   buildNeedImportCandidates,
+  buildPurchaseEditHydrationState,
   calculatePurchaseSummary,
   calculateSupplierDebtMap,
+  canEditPurchaseOrder,
   computePurchaseLineTotal,
   evaluatePurchaseDraftConflicts,
   EXTRA_FEE_PRESETS,
@@ -268,6 +271,10 @@ export function PurchasesAdminPanel({
 
   const [isNewProductDrawerOpen, setIsNewProductDrawerOpen] = useState(false);
   const excelInputRef = useRef<HTMLInputElement>(null);
+  const formContainerRef = useRef<HTMLDivElement | null>(null);
+  const [editingPurchaseOrder, setEditingPurchaseOrder] =
+    useState<PurchaseOrderRecord | null>(null);
+  const [preservedEditSupplierName, setPreservedEditSupplierName] = useState('');
 
   // Inline row search & autocomplete dropdown state
   const [rowSearchMap, setRowSearchMap] = useState<Record<number, string>>({});
@@ -845,7 +852,7 @@ export function PurchasesAdminPanel({
     inlineName: string,
     force: boolean = false,
   ) => {
-    if (!force && isPoCodeManual) return;
+    if (!force && (isPoCodeManual || editingPurchaseOrder)) return;
     let shortOrName: string | null = null;
     if (mode === 'existing') {
       const sup = suppliers.find((s) => s.id === supId);
@@ -1678,6 +1685,8 @@ export function PurchasesAdminPanel({
   const openNewPurchaseOrder = (prefilledItems: PurchaseOrderItem[] = []) => {
     setSubTab('receipts');
     setActiveDraftId(null);
+    setEditingPurchaseOrder(null);
+    setPreservedEditSupplierName('');
     const initialMode: SupplierSelectMode =
       suppliers.length > 0 ? 'existing' : 'new';
     setIsPoCodeManual(false);
@@ -1754,9 +1763,18 @@ export function PurchasesAdminPanel({
       .filter(([, enabled]) => Boolean(enabled))
       .map(([idxStr]) => Number(idxStr));
 
+    const draftSupplierName =
+      supplierMode === 'existing'
+        ? suppliers.find((s) => s.id === selectedSupplierId)?.shortName ||
+          suppliers.find((s) => s.id === selectedSupplierId)?.name ||
+          null
+        : newSupShortName.trim() || newSupName.trim() || null;
+
     const { drafts } = upsertPurchaseOrderDraft({
       id: activeDraftId ?? undefined,
-      poCode: poCode.trim() || generatePurchaseCode(new Date(), null, existingPoCodes),
+      poCode:
+        poCode.trim() ||
+        generatePurchaseCode(new Date(), draftSupplierName, existingPoCodes),
       supplierMode,
       selectedSupplierId,
       newSupplier: {
@@ -1798,6 +1816,8 @@ export function PurchasesAdminPanel({
   const handleResumePurchaseDraft = (draft: PurchaseOrderDraft) => {
     setSubTab('receipts');
     setActiveDraftId(draft.id);
+    setEditingPurchaseOrder(null);
+    setPreservedEditSupplierName('');
     setPoCode(draft.poCode);
     setIsPoCodeManual(true);
     setSupplierMode(draft.supplierMode);
@@ -1844,6 +1864,84 @@ export function PurchasesAdminPanel({
     setIsNewProductDrawerOpen(false);
     setFormError(null);
     setIsCreateOpen(true);
+  };
+
+  const handleOpenEditPurchaseOrder = (po: PurchaseOrderRecord) => {
+    const editCheck = canEditPurchaseOrder(po);
+    if (!editCheck.editable) {
+      setFeedback(editCheck.reason ?? 'Không thể chỉnh sửa phiếu nhập hàng này.');
+      return;
+    }
+
+    const hydrated = buildPurchaseEditHydrationState({
+      purchaseOrder: po,
+      products,
+      suppliers,
+      cashVouchers,
+    });
+
+    setSubTab('receipts');
+    setActiveDraftId(null);
+    setEditingPurchaseOrder(po);
+    setPreservedEditSupplierName(hydrated.preservedSupplierName);
+    setPoCode(hydrated.poCode);
+    setIsPoCodeManual(true);
+    setSupplierMode('existing');
+    setSelectedSupplierId(hydrated.selectedSupplierId);
+    setNewSupName('');
+    setNewSupShortName('');
+    setNewSupTaxCode('');
+    setNewSupPhone('');
+    setNewSupAddress('');
+    setNewSupArea('');
+    setNewSupPaymentTerms('');
+    setNewSupBankAccount('');
+    setNewSupBankName('');
+    setNewSupEmail('');
+    setNewSupCategory('');
+    setNewSupNotes('');
+    setNote(hydrated.note);
+    setUpdateCostPrice(true);
+    const initialRows =
+      hydrated.items.length > 0
+        ? hydrated.items
+        : [createEmptyPurchaseDraftRow()];
+    setDraftItems(initialRows);
+    const initialSearchMap: Record<number, string> = {};
+    initialRows.forEach((it, idx) => {
+      if (it.productName) initialSearchMap[idx] = it.productName;
+    });
+    setRowSearchMap(initialSearchMap);
+    setCustomUomRowMap({});
+    setQtyInputMap({});
+    setConversionInputMap({});
+    setDraftExtraFees(hydrated.extraFees);
+    setCustomFeeLabel('');
+    setCustomFeeAmount('');
+    setPaidAmountInput(hydrated.paidAmountInput);
+    setIsPaidManual(hydrated.isPaidManual);
+    setAutoCreatePaymentVoucher(hydrated.autoCreatePaymentVoucher);
+    setPurchasePaymentMethod(hydrated.purchasePaymentMethod);
+    setActiveSearchRowIdx(null);
+    setPendingCompletionSummary(null);
+    setIsConflictModalOpen(false);
+    setIsNewProductDrawerOpen(false);
+    setFormError(null);
+    setDraftQty('1');
+    setDraftUnitCost('0');
+    setDraftDiscountPercent('0');
+    setDraftDiscountAmount('0');
+    setDiscountDriver('percent');
+    setDraftSellingPrice('0');
+    setNewVatPercent('');
+    setNewImageUrlsText('');
+    setIsCreateOpen(true);
+    requestAnimationFrame(() => {
+      formContainerRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
   };
 
   const handleDeletePurchaseDraft = (draftId: string) => {
@@ -1948,8 +2046,19 @@ export function PurchasesAdminPanel({
   };
 
   const proceedToCompletionSummary = () => {
-    if (!poCode.trim()) {
+    const cleanCode = poCode.trim();
+    if (!cleanCode) {
       setFormError('Vui lòng nhập Mã phiếu nhập.');
+      return;
+    }
+    if (
+      purchaseOrders.some(
+        (existing) =>
+          existing.id !== editingPurchaseOrder?.id &&
+          existing.poCode.trim().toUpperCase() === cleanCode.toUpperCase(),
+      )
+    ) {
+      setFormError(`Mã đơn nhập "${cleanCode}" đã tồn tại ở phiếu khác.`);
       return;
     }
     if (supplierMode === 'new' && !newSupName.trim()) {
@@ -2021,7 +2130,10 @@ export function PurchasesAdminPanel({
     const resolvedSupplierLabel =
       supplierMode === 'new'
         ? newSupName.trim()
-        : selectedSupplier?.name ?? 'Chưa chọn NCC';
+        : selectedSupplier?.name ??
+          (editingPurchaseOrder && preservedEditSupplierName
+            ? preservedEditSupplierName
+            : 'Chưa chọn NCC');
 
     setFormError(null);
     setActiveSearchRowIdx(null);
@@ -2076,9 +2188,68 @@ export function PurchasesAdminPanel({
       } else if (selectedSupplier) {
         resolvedSupplierId = selectedSupplier.id;
         resolvedSupplierName = selectedSupplier.name;
+      } else if (editingPurchaseOrder && preservedEditSupplierName.trim()) {
+        resolvedSupplierId = null;
+        resolvedSupplierName = preservedEditSupplierName.trim();
       }
 
       const normalizedFees = normalizeExtraFees(draftExtraFees);
+
+      if (editingPurchaseOrder) {
+        const updateRes = await updatePurchaseOrderInSupabase({
+          poId: editingPurchaseOrder.id ?? '',
+          poCode,
+          supplierId: resolvedSupplierId,
+          supplierName: resolvedSupplierName,
+          note,
+          updateCostPrice,
+          items: summary.consolidatedItems,
+          extraFees: normalizedFees,
+          paidAmount: resolvedPaidAmount,
+          autoCreateVoucher: autoCreatePaymentVoucher,
+          paymentMethod: purchasePaymentMethod,
+        });
+
+        if (!updateRes.ok) {
+          setPendingCompletionSummary(null);
+          setFormError(
+            updateRes.errorMessage ?? 'Không thể cập nhật đơn nhập hàng.',
+          );
+          return;
+        }
+
+        const stockReconcileSuffix =
+          editingPurchaseOrder.stockAdded === false
+            ? ' (phiếu chưa nhập kho nên tồn kho chưa thay đổi)'
+            : ', đã tự động đối soát tồn kho';
+        const voucherUpdateSuffix =
+          autoCreatePaymentVoucher && updateRes.voucherCode
+            ? ` và cập nhật phiếu chi ${updateRes.voucherCode} (${formatVnd(resolvedPaidAmount)})`
+            : '';
+
+        setPendingCompletionSummary(null);
+        setIsConflictModalOpen(false);
+        setIsCreateOpen(false);
+        setEditingPurchaseOrder(null);
+        setPreservedEditSupplierName('');
+        setDraftItems([createEmptyPurchaseDraftRow()]);
+        setRowSearchMap({});
+        setCustomUomRowMap({});
+        setQtyInputMap({});
+        setConversionInputMap({});
+        setDraftExtraFees([]);
+        setFeedback(
+          `Đã cập nhật đơn nhập hàng ${poCode.trim()}${stockReconcileSuffix}${voucherUpdateSuffix}.`,
+        );
+        await Promise.all([
+          onRefresh(),
+          onRefreshProducts?.(),
+          onRefreshCashbook?.(),
+          supplierMode === 'new' ? onRefreshSuppliers() : Promise.resolve(),
+        ]);
+        return;
+      }
+
       const res = await createPurchaseOrderInSupabase({
         poCode,
         supplierId: resolvedSupplierId,
@@ -2110,6 +2281,7 @@ export function PurchasesAdminPanel({
             'payment',
             new Date(),
             cashVouchers.map((v) => v.voucherCode),
+            resolvedSupplierName,
           );
           const voucherRes = await createCashVoucherInSupabase({
             voucherCode: autoVoucherCode,
@@ -2571,13 +2743,26 @@ export function PurchasesAdminPanel({
           )}
 
           {isCreateOpen && (
-            <div className="bg-white border border-blue-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5">
+            <div
+              ref={formContainerRef}
+              data-testid="purchase-order-editor"
+              className="bg-white border border-blue-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5"
+            >
               <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <h3 className="font-display text-lg font-bold text-slate-900">
-                    {activeDraftId ? 'Tiếp tục phiếu nhập lưu tạm' : 'Phiếu nhập hàng mới'}
+                    {editingPurchaseOrder
+                      ? `Chỉnh sửa phiếu nhập ${editingPurchaseOrder.poCode}`
+                      : activeDraftId
+                        ? 'Tiếp tục phiếu nhập lưu tạm'
+                        : 'Phiếu nhập hàng mới'}
                   </h3>
-                  {activeDraftId && (
+                  {editingPurchaseOrder && (
+                    <span className="px-2 py-0.5 text-[11px] font-semibold text-blue-900 bg-blue-100 border border-blue-300 rounded">
+                      Đang sửa phiếu đã lưu
+                    </span>
+                  )}
+                  {!editingPurchaseOrder && activeDraftId && (
                     <span className="px-2 py-0.5 text-[11px] font-semibold text-amber-900 bg-amber-100 border border-amber-300 rounded">
                       Đang sửa bản tạm
                     </span>
@@ -2588,6 +2773,8 @@ export function PurchasesAdminPanel({
                   onClick={() => {
                     setIsConflictModalOpen(false);
                     setIsCreateOpen(false);
+                    setEditingPurchaseOrder(null);
+                    setPreservedEditSupplierName('');
                   }}
                   aria-label="Đóng phiếu nhập hàng"
                   className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
@@ -2595,6 +2782,21 @@ export function PurchasesAdminPanel({
                   <X className="w-5 h-5" />
                 </button>
               </div>
+
+              {editingPurchaseOrder && (
+                <div
+                  role="status"
+                  className={`px-3.5 py-2.5 rounded-xl border text-xs ${
+                    editingPurchaseOrder.stockAdded === false
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : 'bg-blue-50/80 border-blue-200 text-blue-950'
+                  }`}
+                >
+                  {editingPurchaseOrder.stockAdded === false
+                    ? 'Phiếu này đang ở trạng thái chưa nhập kho — chỉnh sửa sẽ cập nhật thông tin phiếu, công nợ và mặt hàng, tồn kho chưa thay đổi cho tới khi xác nhận nhận hàng.'
+                    : 'Khi xác nhận lưu sửa, hệ thống tự động đối soát chênh lệch số lượng vào tồn kho, cập nhật giá vốn/giá bán (nếu bật) và đồng bộ phiếu chi tự động tương ứng.'}
+                </div>
+              )}
 
               <form
                 noValidate
@@ -2614,7 +2816,7 @@ export function PurchasesAdminPanel({
                         setPoCode(e.target.value);
                         setIsPoCodeManual(true);
                       }}
-                      placeholder="NH-1128-SHORTNAME"
+                      placeholder="N6C140830"
                       className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                     />
                   </div>
@@ -2711,6 +2913,24 @@ export function PurchasesAdminPanel({
                           </option>
                         ))}
                       </select>
+
+                      {editingPurchaseOrder &&
+                        !selectedSupplier &&
+                        preservedEditSupplierName && (
+                          <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              NCC hiện lưu trên phiếu:{' '}
+                              <strong>{preservedEditSupplierName}</strong> (sẽ giữ nguyên tên này nếu bạn không chọn lại NCC từ danh bạ)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setPreservedEditSupplierName('')}
+                              className="text-[11px] font-semibold text-amber-900 hover:underline cursor-pointer"
+                            >
+                              Bỏ tên NCC cũ
+                            </button>
+                          </div>
+                        )}
 
                       {selectedSupplier && (
                         <div className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
@@ -4118,7 +4338,7 @@ export function PurchasesAdminPanel({
                           className="w-4 h-4 rounded border-slate-300 text-blue-700"
                         />
                         <span>
-                          Tự động lập Phiếu chi (PC) cho số tiền đã thanh toán ngay
+                          Tự động lập Phiếu chi (C) cho số tiền đã thanh toán ngay
                         </span>
                       </label>
 
@@ -4183,29 +4403,40 @@ export function PurchasesAdminPanel({
                       setPendingCompletionSummary(null);
                       setIsConflictModalOpen(false);
                       setIsCreateOpen(false);
+                      setEditingPurchaseOrder(null);
+                      setPreservedEditSupplierName('');
                     }}
                     className="min-h-[40px] px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
                   >
                     Hủy
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleSavePurchaseDraft}
-                    disabled={isSubmitting}
-                    data-testid="save-purchase-draft-btn"
-                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer disabled:opacity-60"
-                  >
-                    <Save className="w-4 h-4" aria-hidden="true" />
-                    <span>Lưu tạm</span>
-                  </button>
+                  {!editingPurchaseOrder && (
+                    <button
+                      type="button"
+                      onClick={handleSavePurchaseDraft}
+                      disabled={isSubmitting}
+                      data-testid="save-purchase-draft-btn"
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer disabled:opacity-60"
+                    >
+                      <Save className="w-4 h-4" aria-hidden="true" />
+                      <span>Lưu tạm</span>
+                    </button>
+                  )}
                   <button
                     type="submit"
                     disabled={isSubmitting}
+                    data-testid="submit-purchase-order-btn"
                     className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-60"
                   >
                     <Check className="w-4 h-4" aria-hidden="true" />
                     <span>
-                      {isSubmitting ? 'Đang lưu phiếu...' : 'Hoàn tất nhập hàng'}
+                      {editingPurchaseOrder
+                        ? isSubmitting
+                          ? 'Đang cập nhật phiếu...'
+                          : 'Lưu thay đổi phiếu nhập'
+                        : isSubmitting
+                          ? 'Đang lưu phiếu...'
+                          : 'Hoàn tất nhập hàng'}
                     </span>
                   </button>
                 </div>
@@ -4517,7 +4748,9 @@ export function PurchasesAdminPanel({
                       id="purchase-completion-summary-title"
                       className="font-display text-lg font-bold text-slate-900"
                     >
-                      Tóm tắt cuối phiếu trước khi lưu
+                      {editingPurchaseOrder
+                        ? `Xem lại thay đổi phiếu nhập ${editingPurchaseOrder.poCode}`
+                        : 'Tóm tắt cuối phiếu trước khi lưu'}
                     </h3>
                     <p className="text-xs text-slate-600 mt-0.5">
                       Phiếu <strong className="font-mono">{pendingCompletionSummary.poCode}</strong>
@@ -4903,10 +5136,16 @@ export function PurchasesAdminPanel({
                     <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>
                       {isSubmitting
-                        ? 'Đang lưu phiếu...'
+                        ? editingPurchaseOrder
+                          ? 'Đang cập nhật phiếu...'
+                          : 'Đang lưu phiếu...'
                         : pendingCompletionSummary.summary.mergedDuplicateGroupsCount > 0
-                          ? 'Xác nhận gộp & hoàn tất'
-                          : 'Xác nhận hoàn tất'}
+                          ? editingPurchaseOrder
+                            ? 'Xác nhận gộp & lưu sửa'
+                            : 'Xác nhận gộp & hoàn tất'
+                          : editingPurchaseOrder
+                            ? 'Xác nhận lưu sửa phiếu'
+                            : 'Xác nhận hoàn tất'}
                     </span>
                   </button>
                 </div>
@@ -5162,6 +5401,16 @@ export function PurchasesAdminPanel({
                               <p className="text-xs text-slate-500 tabular-nums">
                                 {po.importedAt || 'Vừa tạo'}
                               </p>
+                              {po.status === 'cancelled' && (
+                                <span className="mt-1 inline-block px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded">
+                                  Đã hủy
+                                </span>
+                              )}
+                              {po.status === 'pending' && (
+                                <span className="mt-1 inline-block px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded">
+                                  Chờ nhập kho
+                                </span>
+                              )}
                             </td>
                             <td className="py-3.5 px-4 font-medium text-slate-800">
                               <p>{po.supplierName || 'Chưa ghi tên NCC'}</p>
@@ -5221,21 +5470,39 @@ export function PurchasesAdminPanel({
                                 </span>
                               )}
                             </td>
-                            <td className="py-3.5 px-4 text-right">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedPoId(isExpanded ? null : rowKey)
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                              >
-                                <span>{isExpanded ? 'Thu gọn' : 'Xem dòng'}</span>
-                                {isExpanded ? (
-                                  <ChevronUp className="w-3.5 h-3.5" />
-                                ) : (
-                                  <ChevronDown className="w-3.5 h-3.5" />
-                                )}
-                              </button>
+                            <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {(() => {
+                                  const editCheck = canEditPurchaseOrder(po);
+                                  return (
+                                    <button
+                                      type="button"
+                                      disabled={!editCheck.editable || isBulkPoSubmitting}
+                                      title={editCheck.reason ?? `Sửa đơn nhập ${po.poCode}`}
+                                      aria-label={`Sửa đơn nhập ${po.poCode}`}
+                                      onClick={() => handleOpenEditPurchaseOrder(po)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>Sửa</span>
+                                    </button>
+                                  );
+                                })()}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedPoId(isExpanded ? null : rowKey)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                                >
+                                  <span>{isExpanded ? 'Thu gọn' : 'Xem dòng'}</span>
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
                             </td>
                           </tr>
                           {isExpanded && (

@@ -194,6 +194,8 @@ export interface PosDraftTab {
   isDelivered?: boolean;
   isPaid?: boolean;
   createdAtIso: string;
+  openedAtIso?: string;
+  lastActivityAtIso?: string;
 }
 
 export type UserRole = 'staff' | 'manager' | 'admin';

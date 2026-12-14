@@ -46,6 +46,7 @@ import {
   canViewShopCashbookSummary,
   filterCashVouchersForRole,
   formatDateTimeLocalInput,
+  formatVoucherCounterpartySlug,
   generateVoucherCode,
   getAllowedFilterVoucherCategoriesForRole,
   getAllowedVoucherCategoriesForRole,
@@ -54,7 +55,12 @@ import {
   getPurchaseOrderPaidAmount,
   getPurchaseOrderRemainingDebt,
 } from '../utils/adminLogic';
-import { formatVnNumber, formatVnd, normalizeVietnameseText } from '../utils/shopLogic';
+import {
+  applyCustomerNameToOrderCode,
+  formatVnNumber,
+  formatVnd,
+  normalizeVietnameseText,
+} from '../utils/shopLogic';
 import {
   sortRowsByMultiColumns,
   toggleMultiSort,
@@ -209,7 +215,12 @@ export function CashbookAdminPanel({
     setCategory(nextCategory);
     setIsCodeManual(false);
     setVoucherCode(
-      generateVoucherCode(nextType, new Date(), existingVoucherCodes),
+      generateVoucherCode(
+        nextType,
+        new Date(),
+        existingVoucherCodes,
+        draft?.counterpartyName,
+      ),
     );
     setAmountInput(
       draft?.amount !== undefined && draft.amount > 0
@@ -237,13 +248,31 @@ export function CashbookAdminPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialDraft]);
 
+  const syncVoucherCodeWithCounterparty = (nextCounterparty: string) => {
+    if (isCodeManual) return;
+    setVoucherCode((prev) => {
+      if (!/^[TC]\d[0-9AB]\d{6}(?:-\d+)?(?:\s+.*)?$/i.test(prev.trim())) {
+        return prev;
+      }
+      return applyCustomerNameToOrderCode(
+        prev,
+        formatVoucherCounterpartySlug(nextCounterparty),
+      );
+    });
+  };
+
   const handleVoucherTypeChange = (nextType: CashVoucherType) => {
     setVoucherType(nextType);
     const allowed = getAllowedVoucherCategoriesForRole(userRole, nextType);
     setCategory(allowed[0]);
     if (!isCodeManual) {
       setVoucherCode(
-        generateVoucherCode(nextType, new Date(), existingVoucherCodes),
+        generateVoucherCode(
+          nextType,
+          new Date(),
+          existingVoucherCodes,
+          counterpartyName,
+        ),
       );
     }
     setOrderId('');
@@ -598,13 +627,13 @@ export function CashbookAdminPanel({
       {showShopSummary ? (
         <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
           <div className="p-4 bg-white border border-slate-200 rounded-xl">
-            <p className="text-xs font-medium text-slate-500">Tổng thu (PT)</p>
+            <p className="text-xs font-medium text-slate-500">Tổng thu (T)</p>
             <p className="mt-1 font-display text-lg sm:text-xl font-bold text-emerald-700 tabular-nums">
               {formatVnd(summary.totalReceipts)}
             </p>
           </div>
           <div className="p-4 bg-white border border-slate-200 rounded-xl">
-            <p className="text-xs font-medium text-slate-500">Tổng chi (PC)</p>
+            <p className="text-xs font-medium text-slate-500">Tổng chi (C)</p>
             <p className="mt-1 font-display text-lg sm:text-xl font-bold text-rose-700 tabular-nums">
               {formatVnd(summary.totalPayments)}
             </p>
@@ -744,8 +773,8 @@ export function CashbookAdminPanel({
               className="min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-800"
             >
               <option value="all">Tất cả loại phiếu</option>
-              <option value="receipt">Phiếu thu (PT)</option>
-              <option value="payment">Phiếu chi (PC)</option>
+              <option value="receipt">Phiếu thu (T)</option>
+              <option value="payment">Phiếu chi (C)</option>
             </select>
 
             <select
@@ -1395,8 +1424,8 @@ export function CashbookAdminPanel({
                 className="font-display text-lg font-bold text-slate-900"
               >
                 {voucherType === 'receipt'
-                  ? 'Lập phiếu thu mới (PT)'
-                  : 'Lập phiếu chi mới (PC)'}
+                  ? 'Lập phiếu thu mới (T)'
+                  : 'Lập phiếu chi mới (C)'}
               </h3>
               <button
                 type="button"
@@ -1450,6 +1479,7 @@ export function CashbookAdminPanel({
                     type="text"
                     required
                     value={voucherCode}
+                    placeholder={voucherType === 'receipt' ? 'T6C140830' : 'C6C140830'}
                     onChange={(e) => {
                       setVoucherCode(e.target.value);
                       setIsCodeManual(true);
@@ -1545,7 +1575,9 @@ export function CashbookAdminPanel({
                         setOrderId('');
                         const c = customers.find((item) => item.id === nextId);
                         if (c) {
-                          setCounterpartyName(c.fullName || c.phone);
+                          const nextName = c.fullName || c.phone;
+                          setCounterpartyName(nextName);
+                          syncVoucherCodeWithCounterparty(nextName);
                           if (!isCustomerRefundCategory) {
                             const debt =
                               customerDebtMap.get(c.id)?.debtAmount ?? 0;
@@ -1596,7 +1628,9 @@ export function CashbookAdminPanel({
                               setAmountInput(String(targetAmount));
                             }
                             if (!counterpartyName) {
-                              setCounterpartyName(ord.customerName || ord.phone);
+                              const nextName = ord.customerName || ord.phone;
+                              setCounterpartyName(nextName);
+                              syncVoucherCodeWithCounterparty(nextName);
                             }
                           }
                         }}
@@ -1641,6 +1675,7 @@ export function CashbookAdminPanel({
                         const s = suppliers.find((item) => item.id === nextId);
                         if (s) {
                           setCounterpartyName(s.name);
+                          syncVoucherCodeWithCounterparty(s.name);
                           if (!isSupplierRefundCategory) {
                             const debt =
                               supplierDebtMap.get(s.id)?.debtAmount ?? 0;
@@ -1692,6 +1727,7 @@ export function CashbookAdminPanel({
                             }
                             if (!counterpartyName) {
                               setCounterpartyName(po.supplierName);
+                              syncVoucherCodeWithCounterparty(po.supplierName);
                             }
                           }
                         }}
@@ -1747,7 +1783,11 @@ export function CashbookAdminPanel({
                     id="voucher-counterparty-input"
                     type="text"
                     value={counterpartyName}
-                    onChange={(e) => setCounterpartyName(e.target.value)}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setCounterpartyName(nextName);
+                      syncVoucherCodeWithCounterparty(nextName);
+                    }}
                     placeholder="VD: Chị Lan / Shipper / Điện lực..."
                     className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   />

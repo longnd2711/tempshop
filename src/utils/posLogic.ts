@@ -256,6 +256,7 @@ export function createNewPosTab(
   _dailySequence: number = indexNumber,
   existingOrderCodes: string[] = [],
 ): PosDraftTab {
+  const nowIso = now.toISOString();
   return {
     id: createPosTabId(now.getTime()),
     label: `Đơn ${indexNumber}`,
@@ -276,7 +277,9 @@ export function createNewPosTab(
     isConfirmed: false,
     isDelivered: false,
     isPaid: false,
-    createdAtIso: now.toISOString(),
+    createdAtIso: nowIso,
+    openedAtIso: nowIso,
+    lastActivityAtIso: nowIso,
   };
 }
 
@@ -302,6 +305,7 @@ export function openOrderInPosTabs(
   tabs: PosDraftTab[];
   activeTabId: string;
 } {
+  const nowIso = now.toISOString();
   const existing = tabs.find(
     (t) =>
       (t.sourceOrderCode && t.sourceOrderCode === order.orderCode) ||
@@ -309,7 +313,15 @@ export function openOrderInPosTabs(
   );
   if (existing) {
     return {
-      tabs,
+      tabs: tabs.map((t) =>
+        t.id === existing.id
+          ? {
+              ...t,
+              openedAtIso: t.openedAtIso || nowIso,
+              lastActivityAtIso: nowIso,
+            }
+          : t,
+      ),
       activeTabId: existing.id,
     };
   }
@@ -350,7 +362,9 @@ export function openOrderInPosTabs(
     isConfirmed: order.isConfirmed,
     isDelivered: order.isDelivered,
     isPaid: order.isPaid,
-    createdAtIso: order.createdAtIso || now.toISOString(),
+    createdAtIso: order.createdAtIso || nowIso,
+    openedAtIso: nowIso,
+    lastActivityAtIso: nowIso,
   };
 
   if (blankActive) {
@@ -1007,6 +1021,17 @@ export function normalizePosDraftTab(
   const rawAddress =
     typeof raw.address === 'string' ? raw.address : fallback.address;
 
+  const nowIso = new Date().toISOString();
+  const validOpenedAtIso =
+    typeof raw.openedAtIso === 'string' && !Number.isNaN(Date.parse(raw.openedAtIso))
+      ? raw.openedAtIso
+      : nowIso;
+  const validLastActivityAtIso =
+    typeof raw.lastActivityAtIso === 'string' &&
+    !Number.isNaN(Date.parse(raw.lastActivityAtIso))
+      ? raw.lastActivityAtIso
+      : validOpenedAtIso;
+
   return {
     id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : fallback.id,
     label:
@@ -1043,6 +1068,8 @@ export function normalizePosDraftTab(
       typeof raw.createdAtIso === 'string' && raw.createdAtIso
         ? raw.createdAtIso
         : fallback.createdAtIso,
+    openedAtIso: validOpenedAtIso,
+    lastActivityAtIso: validLastActivityAtIso,
   };
 }
 
@@ -1097,3 +1124,212 @@ export function savePosTabsState(
     // Ignore storage quota errors
   }
 }
+
+export const POS_ORDER_AUTO_CLOSE_TIMEOUT_MS = 5 * 60 * 1000;
+
+export function getPosTabLastActivityTimestamp(
+  tab: Pick<PosDraftTab, 'lastActivityAtIso' | 'openedAtIso' | 'createdAtIso' | 'sourceOrderCode'>,
+): number | null {
+  const candidates = tab.sourceOrderCode
+    ? [tab.lastActivityAtIso, tab.openedAtIso]
+    : [tab.lastActivityAtIso, tab.openedAtIso, tab.createdAtIso];
+  for (const iso of candidates) {
+    if (typeof iso === 'string' && iso.trim()) {
+      const parsed = Date.parse(iso);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+export function touchPosTabActivity(
+  tab: PosDraftTab,
+  now: Date = new Date(),
+): PosDraftTab {
+  const nowIso = now.toISOString();
+  return {
+    ...tab,
+    openedAtIso: tab.openedAtIso || nowIso,
+    lastActivityAtIso: nowIso,
+  };
+}
+
+export function isPosTabEligibleForAutoClose(tab: PosDraftTab): boolean {
+  return !isPosTabBlank(tab);
+}
+
+export function getPosTabRemainingAutoCloseMs(
+  tab: PosDraftTab,
+  nowMs: number = Date.now(),
+  timeoutMs: number = POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+): number | null {
+  if (!isPosTabEligibleForAutoClose(tab)) {
+    return null;
+  }
+  const safeTimeout = Math.max(1000, Math.round(timeoutMs));
+  const lastTs = getPosTabLastActivityTimestamp(tab);
+  if (lastTs === null) {
+    return safeTimeout;
+  }
+  const elapsed = Math.max(0, nowMs - lastTs);
+  return Math.max(0, safeTimeout - elapsed);
+}
+
+export function isPosTabAutoCloseExpired(
+  tab: PosDraftTab,
+  nowMs: number = Date.now(),
+  timeoutMs: number = POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+): boolean {
+  if (!isPosTabEligibleForAutoClose(tab)) {
+    return false;
+  }
+  const lastTs = getPosTabLastActivityTimestamp(tab);
+  if (lastTs === null) {
+    return false;
+  }
+  const safeTimeout = Math.max(1000, Math.round(timeoutMs));
+  return nowMs - lastTs >= safeTimeout;
+}
+
+export function findExpiredPosTabs(
+  tabs: PosDraftTab[],
+  nowMs: number = Date.now(),
+  timeoutMs: number = POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+): PosDraftTab[] {
+  return tabs.filter((tab) =>
+    isPosTabAutoCloseExpired(tab, nowMs, timeoutMs),
+  );
+}
+
+export function formatPosAutoCloseCountdown(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+export function hasPosTabUnsavedChanges(
+  tab: PosDraftTab,
+  sourceOrder: OrderRecord | null | undefined,
+): boolean {
+  if (!tab.sourceOrderCode && !tab.sourceOrderId) {
+    return !isPosTabBlank(tab);
+  }
+  if (!sourceOrder) {
+    return true;
+  }
+
+  if (
+    Boolean(tab.isConfirmed) !== Boolean(sourceOrder.isConfirmed) ||
+    Boolean(tab.isDelivered) !== Boolean(sourceOrder.isDelivered) ||
+    Boolean(tab.isPaid) !== Boolean(sourceOrder.isPaid)
+  ) {
+    return true;
+  }
+
+  if (
+    normalizePaymentMethod(tab.paymentMethod) !==
+    normalizePaymentMethod(sourceOrder.paymentMethod)
+  ) {
+    return true;
+  }
+
+  if (
+    Math.round(Number(tab.discountAmount) || 0) !==
+    Math.round(Number(sourceOrder.discountAmount) || 0)
+  ) {
+    return true;
+  }
+
+  const tabCustomer = tab.customerName.trim() || 'Khách lẻ';
+  const sourceCustomer = (sourceOrder.customerName || '').trim() || 'Khách lẻ';
+  if (tabCustomer !== sourceCustomer) {
+    return true;
+  }
+
+  const tabPhone = tab.phone.replace(/[\s.-]/g, '').trim();
+  const sourcePhone = (sourceOrder.phone || '').replace(/[\s.-]/g, '').trim();
+  if (tabPhone !== sourcePhone) {
+    return true;
+  }
+
+  const tabAddr = tab.address.trim();
+  const sourceAddr =
+    sourceOrder.address === 'Tại quầy' ? '' : (sourceOrder.address || '').trim();
+  if (tabAddr !== sourceAddr) {
+    return true;
+  }
+
+  if (tab.note.trim() !== (sourceOrder.note || '').trim()) {
+    return true;
+  }
+
+  const tabFees = normalizeExtraFees(tab.extraFees);
+  const sourceFees = normalizeExtraFees(sourceOrder.extraFees);
+  if (tabFees.length !== sourceFees.length) {
+    return true;
+  }
+  for (let i = 0; i < tabFees.length; i += 1) {
+    if (
+      tabFees[i].label !== sourceFees[i].label ||
+      tabFees[i].amount !== sourceFees[i].amount
+    ) {
+      return true;
+    }
+  }
+
+  if (tab.items.length !== sourceOrder.items.length) {
+    return true;
+  }
+  for (let i = 0; i < tab.items.length; i += 1) {
+    const a = tab.items[i];
+    const b = sourceOrder.items[i];
+    if (
+      a.productId !== b.productId ||
+      (a.variant || 'Tiêu chuẩn') !== (b.variant || 'Tiêu chuẩn') ||
+      Number(a.quantity) !== Number(b.quantity) ||
+      Math.round(Number(a.unitPrice) || 0) !==
+        Math.round(Number(b.unitPrice) || 0) ||
+      (a.unit || '') !== (b.unit || '')
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export type PosTabAutoCloseAction =
+  | 'skip'
+  | 'close_readonly'
+  | 'close_empty_draft'
+  | 'close_unchanged'
+  | 'save_and_close';
+
+export function resolvePosTabAutoCloseAction(params: {
+  tab: PosDraftTab;
+  sourceOrder?: OrderRecord | null;
+  isLocked: boolean;
+}): PosTabAutoCloseAction {
+  const { tab, sourceOrder, isLocked } = params;
+  if (isPosTabBlank(tab)) {
+    return 'skip';
+  }
+  if (isLocked) {
+    return 'close_readonly';
+  }
+  if (tab.items.length === 0) {
+    return 'close_empty_draft';
+  }
+  if (
+    (tab.sourceOrderCode || tab.sourceOrderId) &&
+    sourceOrder &&
+    !hasPosTabUnsavedChanges(tab, sourceOrder)
+  ) {
+    return 'close_unchanged';
+  }
+  return 'save_and_close';
+}
+

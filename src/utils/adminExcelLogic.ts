@@ -1218,7 +1218,7 @@ export const PURCHASE_EXCEL_HEADERS = [
 export function buildPurchaseOrdersSampleRows(): Record<string, unknown>[] {
   return [
     {
-      'Mã phiếu nhập': 'NH-MAU-01',
+      'Mã phiếu nhập': 'N6C010900 Hong Ha',
       'Nhà cung cấp': 'VPP Hồng Hà',
       'Ngày nhập': '01/12/2026 09:00',
       'Mã hàng (SKU)': 'BUT-TL-027',
@@ -1236,7 +1236,7 @@ export function buildPurchaseOrdersSampleRows(): Record<string, unknown>[] {
       'Ghi chú': 'Nhập bổ sung đầu tháng',
     },
     {
-      'Mã phiếu nhập': 'NH-MAU-02',
+      'Mã phiếu nhập': 'N6C011430',
       'Nhà cung cấp': 'Tổng kho Văn phòng phẩm Ba Đình',
       'Ngày nhập': '01/12/2026 14:30',
       'Mã hàng (SKU)': 'VO-HH-48T',
@@ -1543,7 +1543,7 @@ export const CASHBOOK_EXCEL_HEADERS = [
 export function buildCashbookSampleRows(): Record<string, unknown>[] {
   return [
     {
-      'Mã phiếu': 'PT-MAU-01',
+      'Mã phiếu': 'T6C012015',
       'Loại phiếu (Thu/Chi)': 'Thu',
       'Hạng mục': 'Thu nợ khách hàng',
       'Số tiền': 250000,
@@ -1554,7 +1554,7 @@ export function buildCashbookSampleRows(): Record<string, unknown>[] {
       'Ghi chú': 'Khách chuyển khoản VIB phần tiền còn lại',
     },
     {
-      'Mã phiếu': 'PC-MAU-01',
+      'Mã phiếu': 'C6C012100',
       'Loại phiếu (Thu/Chi)': 'Chi',
       'Hạng mục': 'Chi phí giao hàng / vận chuyển / gửi xe',
       'Số tiền': 35000,
@@ -1724,8 +1724,12 @@ export function parseCashbookImportWorkbook(
     }
 
     const typeNorm = normalizeVietnameseText(rawType);
+    const upperCode = rawCode.trim().toUpperCase();
     const voucherType: CashVoucherType =
-      typeNorm.includes('chi') || typeNorm === 'payment' || rawCode.toUpperCase().startsWith('PC-')
+      typeNorm.includes('chi') ||
+      typeNorm === 'payment' ||
+      upperCode.startsWith('PC-') ||
+      /^C\d/.test(upperCode)
         ? 'payment'
         : 'receipt';
 
@@ -1749,7 +1753,8 @@ export function parseCashbookImportWorkbook(
       : undefined;
 
     const voucherCode =
-      rawCode.trim() || generateVoucherCode(voucherType, new Date(), existingCodes);
+      rawCode.trim() ||
+      generateVoucherCode(voucherType, new Date(), existingCodes, counterpartyName);
     existingCodes.push(voucherCode);
 
     rows.push({

@@ -11,7 +11,12 @@ import type {
 } from '../types/shop';
 import { normalizeExtraFees, sumExtraFees } from './adminLogic';
 import { deriveOrderLifecycleStatus } from './posLogic';
-import { formatDateTime24hWithWeekday } from './shopLogic';
+import {
+  applyCustomerNameToOrderCode,
+  formatDateTime24hWithWeekday,
+  formatOrderCustomerSlug,
+  generateUniqueTimestampCode,
+} from './shopLogic';
 
 export const WHOLESALE_TABS_STORAGE_KEY = 'vpp_huong_long_wholesale_tabs_v1';
 
@@ -228,18 +233,28 @@ export function applyPriceTierToWholesaleItems(
 export function generateWholesaleOrderCode(
   now: Date = new Date(),
   existingCodes: string[] = [],
+  customerName?: string | null,
 ): string {
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const prefix = `XB-${mm}${dd}-`;
-  const used = new Set(
-    existingCodes.map((c) => c.trim().toUpperCase()).filter(Boolean),
-  );
-  let seq = 1;
-  while (used.has(`${prefix}${String(seq).padStart(2, '0')}`.toUpperCase())) {
-    seq += 1;
+  return generateUniqueTimestampCode({
+    prefix: 'S',
+    now,
+    existingCodes,
+    suffix: formatOrderCustomerSlug(customerName),
+  });
+}
+
+export function syncWholesaleTabOrderCodeWithCustomer(
+  orderCode: string,
+  customerName: string,
+): string {
+  const trimmed = (orderCode ?? '').trim();
+  if (!trimmed) {
+    return generateWholesaleOrderCode(new Date(), [], customerName);
   }
-  return `${prefix}${String(seq).padStart(2, '0')}`;
+  if (/^S\d[0-9AB]\d{6}(?:-\d+)?(?:\s+.*)?$/i.test(trimmed)) {
+    return applyCustomerNameToOrderCode(trimmed, customerName);
+  }
+  return orderCode;
 }
 
 export function createNewWholesaleTab(
@@ -376,7 +391,9 @@ export function buildOrderRecordFromWholesaleTab(
 
   const isoNow = now.toISOString();
   return {
-    orderCode: tab.orderCode,
+    orderCode:
+      tab.orderCode.trim() ||
+      generateWholesaleOrderCode(now, [], tab.customerName),
     customerId: tab.customerId ?? null,
     createdAt: formatDateTime24hWithWeekday(now),
     createdAtIso: isoNow,

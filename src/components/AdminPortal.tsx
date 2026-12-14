@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   BarChart3,
@@ -54,7 +54,18 @@ import {
   canManageWholesale,
   resolveAllowedAdminTab,
 } from '../utils/adminLogic';
-import { loadPosTabsState } from '../utils/posLogic';
+import {
+  findExpiredPosTabs,
+  loadPosTabsState,
+  POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+  savePosTabsState,
+} from '../utils/posLogic';
+import {
+  closeProcessedPosTabs,
+  formatPosAutoCloseSummaryMessage,
+  processExpiredPosTab,
+  type AutoCloseExpiredPosTabOutcome,
+} from '../utils/posAutoClose';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 import { CashbookAdminPanel } from './CashbookAdminPanel';
 import { CustomersAdminPanel } from './CustomersAdminPanel';
@@ -302,6 +313,98 @@ export function AdminPortal({
   } | null>(null);
   const [pendingCustomerToEdit, setPendingCustomerToEdit] =
     useState<CustomerEditRequest | null>(null);
+  const [pendingPosAutoCloseNotice, setPendingPosAutoCloseNotice] = useState<{
+    type: 'success' | 'warning';
+    text: string;
+  } | null>(null);
+
+  const currentAdminTab = adminUser
+    ? resolveAllowedAdminTab(adminUser.role, requestedTab)
+    : null;
+
+  const backgroundAutoCloseRef = useRef({
+    orders,
+    customers,
+    adminUser,
+    onCreateOrder,
+    onUpdateOrder,
+    onRefreshCustomers,
+  });
+  backgroundAutoCloseRef.current = {
+    orders,
+    customers,
+    adminUser,
+    onCreateOrder,
+    onUpdateOrder,
+    onRefreshCustomers,
+  };
+  const isRunningBackgroundPosAutoCloseRef = useRef(false);
+
+  useEffect(() => {
+    if (!adminUser || currentAdminTab === 'pos') return;
+    let isCancelled = false;
+
+    const checkBackgroundPosTabs = async () => {
+      if (isRunningBackgroundPosAutoCloseRef.current) return;
+      const stored = loadPosTabsState();
+      const expired = findExpiredPosTabs(
+        stored.tabs,
+        Date.now(),
+        POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+      );
+      if (expired.length === 0) return;
+
+      isRunningBackgroundPosAutoCloseRef.current = true;
+      try {
+        const ctx = backgroundAutoCloseRef.current;
+        const outcomes: AutoCloseExpiredPosTabOutcome[] = [];
+        for (const tab of expired) {
+          if (isCancelled) break;
+          const outcome = await processExpiredPosTab({
+            tab,
+            orders: ctx.orders,
+            customers: ctx.customers,
+            userRole: ctx.adminUser?.role,
+            onCreateOrder: ctx.onCreateOrder,
+            onUpdateOrder: ctx.onUpdateOrder,
+            onRefreshCustomers: ctx.onRefreshCustomers,
+          });
+          if (outcome) {
+            outcomes.push(outcome);
+          }
+        }
+        if (isCancelled || outcomes.length === 0) return;
+
+        const latestStored = loadPosTabsState();
+        const nextState = closeProcessedPosTabs({
+          tabs: latestStored.tabs,
+          activeTabId: latestStored.activeTabId,
+          closedTabIds: outcomes.map((o) => o.tabId),
+          orders: backgroundAutoCloseRef.current.orders,
+          now: new Date(),
+        });
+        savePosTabsState(nextState.tabs, nextState.activeTabId);
+        setPosDraftTabCount(nextState.tabs.length);
+
+        const summary = formatPosAutoCloseSummaryMessage(outcomes);
+        if (summary) {
+          setPendingPosAutoCloseNotice(summary);
+        }
+      } finally {
+        isRunningBackgroundPosAutoCloseRef.current = false;
+      }
+    };
+
+    void checkBackgroundPosTabs();
+    const interval = window.setInterval(() => {
+      void checkBackgroundPosTabs();
+    }, 5000);
+
+    return () => {
+      isCancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [adminUser, currentAdminTab]);
 
   const handleOpenOrderInPos = (order: OrderRecord) => {
     setPendingOrderToLoadForPos((prev) => ({
@@ -701,6 +804,8 @@ export function AdminPortal({
               onViewCustomerOrderHistory={(order) =>
                 handleViewCustomerOrderHistory(order)
               }
+              autoCloseNotice={pendingPosAutoCloseNotice}
+              onConsumeAutoCloseNotice={() => setPendingPosAutoCloseNotice(null)}
             />
           </div>
         )}

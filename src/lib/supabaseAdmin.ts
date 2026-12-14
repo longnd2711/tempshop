@@ -1900,6 +1900,150 @@ export async function createPurchaseOrderInSupabase(
   }
 }
 
+export interface UpdatePurchaseOrderInput {
+  poId: string;
+  poCode: string;
+  supplierId?: string | null;
+  supplierName: string;
+  note: string;
+  updateCostPrice: boolean;
+  items: PurchaseOrderItem[];
+  extraFees?: ExtraFeeItem[];
+  paidAmount?: number | null;
+  autoCreateVoucher?: boolean;
+  paymentMethod?: CashVoucherPaymentMethod;
+}
+
+export async function updatePurchaseOrderInSupabase(
+  input: UpdatePurchaseOrderInput,
+): Promise<{
+  ok: boolean;
+  poId?: string;
+  poCode?: string;
+  voucherCode?: string;
+  status?: PurchaseOrderStatus;
+  totalAmount?: number;
+  paidAmount?: number;
+  errorMessage?: string;
+}> {
+  const { supabaseUrl, supabaseAnonKey } = getAdminConfig();
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { ok: false, errorMessage: 'Chưa cấu hình Supabase.' };
+  }
+  if (!input.poId || !isValidUuid(input.poId)) {
+    return {
+      ok: false,
+      errorMessage: 'Phiếu nhập hàng chưa đồng bộ UUID hợp lệ từ Supabase.',
+    };
+  }
+  if (!input.poCode.trim()) {
+    return { ok: false, errorMessage: 'Thiếu mã đơn nhập hàng.' };
+  }
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    return { ok: false, errorMessage: 'Đơn nhập hàng phải có ít nhất 1 mặt hàng.' };
+  }
+
+  try {
+    const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
+    const itemPayloads = input.items.map((item) => ({
+      product_id: item.productId || null,
+      sku: item.sku,
+      product_name: item.productName,
+      unit_label: item.unitLabel,
+      conversion_factor: item.conversionFactor,
+      quantity: item.quantity,
+      unit_cost: item.unitCost,
+      discount_percent: item.discountPercent,
+      discount_amount: item.discountAmount,
+      selling_price:
+        item.sellingPrice !== undefined && Number.isFinite(item.sellingPrice)
+          ? Math.max(0, Number(item.sellingPrice))
+          : null,
+      is_new_product: Boolean(item.isNewProduct),
+      category_id: item.newProductCategoryId || null,
+      barcode: (item.barcode ?? item.newProductBarcode ?? '').trim() || null,
+      brand: item.newProductBrand || null,
+      base_unit: item.newProductBaseUnit || item.unitLabel,
+      unit: item.newProductUnit || item.unitLabel,
+      conversion_rate: item.newProductConversionRate || item.conversionFactor || 1,
+      image_urls: item.newProductImageUrls ?? [],
+      vat_percent:
+        item.newProductVatPercent !== null &&
+        item.newProductVatPercent !== undefined &&
+        Number.isFinite(Number(item.newProductVatPercent))
+          ? Math.min(100, Math.max(0, Number(item.newProductVatPercent)))
+          : null,
+    }));
+
+    const normalizedFees = normalizeExtraFees(input.extraFees);
+    const hasPaidParam =
+      input.paidAmount !== null &&
+      input.paidAmount !== undefined &&
+      Number.isFinite(Number(input.paidAmount));
+    const normalizedPaymentMethod =
+      input.paymentMethod === 'transfer' ? 'transfer' : 'cash';
+
+    const rpcRes = await supabase.rpc('update_purchase_order', {
+      p_po_id: input.poId,
+      p_po_code: input.poCode.trim(),
+      p_supplier_name: input.supplierName.trim(),
+      p_note: input.note.trim(),
+      p_update_cost_price: input.updateCostPrice,
+      p_items: itemPayloads,
+      p_supplier_id: input.supplierId || null,
+      p_extra_fees: normalizedFees,
+      p_paid_amount: hasPaidParam ? Math.max(0, Number(input.paidAmount)) : null,
+      p_auto_create_voucher: input.autoCreateVoucher ?? true,
+      p_payment_method: normalizedPaymentMethod,
+    });
+
+    if (rpcRes.error) {
+      if (
+        /function|update_purchase_order|does not exist|schema cache/i.test(
+          rpcRes.error.message,
+        )
+      ) {
+        return {
+          ok: false,
+          errorMessage:
+            'Cơ sở dữ liệu chưa có hàm sửa đơn nhập hàng (update_purchase_order). Vui lòng chạy db_creat/upgrade_schema_24.sql trong Supabase SQL Editor.',
+        };
+      }
+      return { ok: false, errorMessage: rpcRes.error.message };
+    }
+
+    const resObj = (rpcRes.data ?? {}) as Record<string, unknown>;
+    const voucherCode =
+      typeof resObj.voucher_code === 'string' && resObj.voucher_code.trim()
+        ? resObj.voucher_code.trim()
+        : undefined;
+    return {
+      ok: true,
+      poId: typeof resObj.id === 'string' ? resObj.id : input.poId,
+      poCode: typeof resObj.po_code === 'string' ? resObj.po_code : input.poCode.trim(),
+      voucherCode,
+      status:
+        typeof resObj.status === 'string'
+          ? (resObj.status as PurchaseOrderStatus)
+          : undefined,
+      totalAmount:
+        resObj.total_amount !== undefined && resObj.total_amount !== null
+          ? Number(resObj.total_amount)
+          : undefined,
+      paidAmount:
+        resObj.paid_amount !== undefined && resObj.paid_amount !== null
+          ? Number(resObj.paid_amount)
+          : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage:
+        err instanceof Error ? err.message : 'Lỗi cập nhật đơn nhập hàng',
+    };
+  }
+}
+
 export interface UpdatePurchaseOrderStatusPatch {
   isConfirmed?: boolean;
   isDelivered?: boolean;
@@ -3199,7 +3343,7 @@ export async function bulkSettlePurchaseOrdersPaid(
   for (const po of purchaseOrders) {
     const debt = getPurchaseOrderRemainingDebt(po);
     if (debt <= 0) continue;
-    const code = generateVoucherCode('payment', now, usedCodes);
+    const code = generateVoucherCode('payment', now, usedCodes, po.supplierName);
     usedCodes.push(code);
     const res = await createCashVoucherInSupabase({
       voucherCode: code,

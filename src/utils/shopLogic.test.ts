@@ -93,6 +93,7 @@ import {
   buildMergedUnpaidOrder,
   buildNeedImportCandidates,
   buildOrderCustomerMergeLookup,
+  buildPurchaseEditHydrationState,
   buildRevenueChartData,
   calculateCashbookSummary,
   calculateCustomerDebtMap,
@@ -104,6 +105,7 @@ import {
   canAccessAdminTab,
   canBulkManageShop,
   canDeleteOrdersForRole,
+  canEditPurchaseOrder,
   canManageInventory,
   canManageShopSettings,
   canManageUsers,
@@ -213,10 +215,12 @@ import {
   calculateWholesaleOrderTotals,
   createNewWholesaleTab,
   DEFAULT_PRICE_TIERS,
+  generateWholesaleOrderCode,
   loadWholesaleTabsState,
   resolveTierBaseUnitPrice,
   resolveWholesalePackUnitPrice,
   saveWholesaleTabsState,
+  syncWholesaleTabOrderCodeWithCustomer,
 } from './wholesaleLogic';
 import {
   addPosItemToDraft,
@@ -252,6 +256,13 @@ import {
   resolvePosQtyInputCommit,
   resolvePosScannedProduct,
   resolvePosSearchEnterAction,
+  findExpiredPosTabs,
+  formatPosAutoCloseCountdown,
+  getPosTabRemainingAutoCloseMs,
+  hasPosTabUnsavedChanges,
+  isPosTabAutoCloseExpired,
+  POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+  resolvePosTabAutoCloseAction,
   savePosTabsState,
   searchPosProducts,
   setPosItemQuantity,
@@ -260,7 +271,13 @@ import {
   syncOrderDiscountFromAmount,
   syncOrderDiscountFromPercent,
   syncPosTabOrderCodeWithCustomer,
+  touchPosTabActivity,
 } from './posLogic';
+import {
+  closeProcessedPosTabs,
+  formatPosAutoCloseSummaryMessage,
+  processExpiredPosTab,
+} from './posAutoClose';
 import {
   buildCashbookExportRows,
   buildCashbookSampleRows,
@@ -297,6 +314,7 @@ import type {
   CustomerRecord,
   DeletedOrderRecord,
   OrderRecord,
+  PosDraftTab,
   Product,
   PurchaseOrderRecord,
   SupplierRecord,
@@ -2450,13 +2468,18 @@ test('encodeRfc4648Base32, generateOrderCode, getNextDailyOrderSequence, and gen
     5,
   );
 
-  // Purchase order code NH-[MM][DD]-[SHORTNAME]
-  assert.equal(generatePurchaseCode(nov28, 'Hồng Hà', []), 'NH-1128-HONGHA');
-  assert.equal(generatePurchaseCode(nov28, 'HH', []), 'NH-1128-HH');
-  assert.equal(generatePurchaseCode(nov28, null, []), 'NH-1128-NCC');
+  // Purchase order code N<Y><M><DD><HH><MM> [SUPPLIER]
+  assert.equal(generatePurchaseCode(nov28, 'Hồng Hà', []), 'N6A280905 Hong Ha');
+  assert.equal(generatePurchaseCode(nov28, 'HH', []), 'N6A280905 HH');
+  assert.equal(generatePurchaseCode(nov28, null, []), 'N6A280905');
+  assert.equal(generatePurchaseCode(nov28, 'Nhà cung cấp lẻ', []), 'N6A280905');
   assert.equal(
-    generatePurchaseCode(nov28, 'HH', ['NH-1128-HH']),
-    'NH-1128-HH-2',
+    generatePurchaseCode(nov28, 'HH', ['N6A280905 HH']),
+    'N6A280906 HH',
+  );
+  assert.equal(
+    generatePurchaseCode(nov28, 'HH', ['N6A280905']),
+    'N6A280906 HH',
   );
 });
 
@@ -2958,8 +2981,16 @@ test('customer merge preview, debt maps, cashbook summary, voucher codes, and ro
   assert.equal(summary.operatingAndExtraExpenses, 80000); // 50k operating + 30k PO extra fee
 
   const now = new Date(2026, 10, 28, 10, 0, 0);
-  assert.equal(generateVoucherCode('receipt', now, ['PT-1128-01']), 'PT-1128-02');
-  assert.equal(generateVoucherCode('payment', now, []), 'PC-1128-01');
+  assert.equal(generateVoucherCode('receipt', now, ['T6A281000']), 'T6A281001');
+  assert.equal(generateVoucherCode('payment', now, []), 'C6A281000');
+  assert.equal(
+    generateVoucherCode('receipt', now, [], 'Chị Lan'),
+    'T6A281000 Chi Lan',
+  );
+  assert.equal(
+    generateVoucherCode('payment', now, ['C6A281000'], 'Hồng Hà'),
+    'C6A281001 Hong Ha',
+  );
   assert.deepEqual(
     getAllowedVoucherCategoriesForRole('staff', 'payment'),
     ['customer_refund'],
@@ -7987,5 +8018,543 @@ test('PurchaseOrderDraft localStorage save, update, load, and delete lifecycle',
   assert.deepEqual(loadStoredPurchaseDrafts(mockStorage), []);
 });
 
+test('POS auto-save and 5-minute auto-close tracks activity, skips blank tabs, and detects expiration accurately', () => {
+  assert.equal(POS_ORDER_AUTO_CLOSE_TIMEOUT_MS, 5 * 60 * 1000);
+  assert.equal(formatPosAutoCloseCountdown(5 * 60 * 1000), '05:00');
+  assert.equal(formatPosAutoCloseCountdown(299_100), '05:00');
+  assert.equal(formatPosAutoCloseCountdown(299_000), '04:59');
+  assert.equal(formatPosAutoCloseCountdown(45_000), '00:45');
+  assert.equal(formatPosAutoCloseCountdown(0), '00:00');
 
+  const t0 = new Date('2026-12-14T08:00:00.000Z');
+  const blankTab = createNewPosTab(1, t0, 1, []);
+  assert.equal(blankTab.openedAtIso, t0.toISOString());
+  assert.equal(blankTab.lastActivityAtIso, t0.toISOString());
+
+  // Blank tabs never expire or show countdown even well past 5 minutes
+  const tAfter10Min = t0.getTime() + 10 * 60 * 1000;
+  assert.equal(getPosTabRemainingAutoCloseMs(blankTab, tAfter10Min), null);
+  assert.equal(isPosTabAutoCloseExpired(blankTab, tAfter10Min), false);
+
+  // Opening an old existing order from yesterday starts a fresh 5-minute open timer
+  const oldSourceOrder: OrderRecord = {
+    id: 'ord-old-1',
+    orderCode: 'D1213-0800-01',
+    createdAt: 'CN 13/12 08:00',
+    createdAtIso: '2026-12-13T08:00:00.000Z',
+    customerName: 'Chị Lan',
+    phone: '0901234567',
+    address: 'P1201',
+    note: '',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'transfer',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'SKU-1',
+        name: 'Bút bi Thiên Long',
+        categoryLabel: 'Bút',
+        unit: 'Cái',
+        variant: 'Xanh',
+        unitPrice: 5000,
+        quantity: 2,
+        image: '',
+      },
+    ],
+    subtotal: 10000,
+    shippingFee: 0,
+    total: 10000,
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+  };
+
+  const openedState = openOrderInPosTabs([blankTab], blankTab.id, oldSourceOrder, t0);
+  const openedTab = openedState.tabs[0];
+  assert.equal(openedTab.openedAtIso, t0.toISOString());
+  assert.equal(openedTab.lastActivityAtIso, t0.toISOString());
+  assert.equal(
+    isPosTabAutoCloseExpired(openedTab, t0.getTime() + 4 * 60 * 1000 + 59_000),
+    false,
+  );
+  assert.equal(
+    getPosTabRemainingAutoCloseMs(openedTab, t0.getTime() + 4 * 60 * 1000),
+    60_000,
+  );
+  assert.equal(
+    isPosTabAutoCloseExpired(openedTab, t0.getTime() + 5 * 60 * 1000),
+    true,
+  );
+
+  // Activity reset pushes expiration forward by another 5 minutes
+  const t2Min = new Date(t0.getTime() + 2 * 60 * 1000);
+  const touchedTab = touchPosTabActivity(openedTab, t2Min);
+  assert.equal(
+    isPosTabAutoCloseExpired(touchedTab, t0.getTime() + 5 * 60 * 1000),
+    false,
+  );
+  assert.equal(
+    isPosTabAutoCloseExpired(touchedTab, t2Min.getTime() + 5 * 60 * 1000),
+    true,
+  );
+
+  // Re-focusing via openOrderInPosTabs also refreshes activity timestamp
+  const t4Min = new Date(t0.getTime() + 4 * 60 * 1000);
+  const reopened = openOrderInPosTabs([openedTab], openedTab.id, oldSourceOrder, t4Min);
+  assert.equal(reopened.tabs[0].lastActivityAtIso, t4Min.toISOString());
+});
+
+test('POS auto-close action resolution distinguishes modified, unchanged, locked, and empty drafts', () => {
+  const t0 = new Date('2026-12-14T08:00:00.000Z');
+  const sourceOrder: OrderRecord = {
+    id: 'ord-1',
+    orderCode: 'D1214-0800-01',
+    createdAt: '08:00',
+    createdAtIso: t0.toISOString(),
+    customerName: 'Anh Minh',
+    phone: '0912345678',
+    address: 'CT1',
+    note: 'Giao giờ hành chính',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'transfer',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'SKU-1',
+        name: 'Giấy A4 Double A',
+        categoryLabel: 'Giấy',
+        unit: 'Ram',
+        variant: 'Tiêu chuẩn',
+        unitPrice: 75000,
+        quantity: 2,
+        image: '',
+      },
+    ],
+    subtotal: 150000,
+    shippingFee: 0,
+    total: 150000,
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+  };
+
+  const blank = createNewPosTab(1, t0, 1, []);
+  assert.equal(
+    resolvePosTabAutoCloseAction({ tab: blank, isLocked: false }),
+    'skip',
+  );
+
+  const opened = openOrderInPosTabs([blank], blank.id, sourceOrder, t0).tabs[0];
+  assert.equal(hasPosTabUnsavedChanges(opened, sourceOrder), false);
+  assert.equal(
+    resolvePosTabAutoCloseAction({
+      tab: opened,
+      sourceOrder,
+      isLocked: false,
+    }),
+    'close_unchanged',
+  );
+
+  const modifiedStatus = { ...opened, isConfirmed: true };
+  assert.equal(hasPosTabUnsavedChanges(modifiedStatus, sourceOrder), true);
+  assert.equal(
+    resolvePosTabAutoCloseAction({
+      tab: modifiedStatus,
+      sourceOrder,
+      isLocked: false,
+    }),
+    'save_and_close',
+  );
+
+  assert.equal(
+    resolvePosTabAutoCloseAction({
+      tab: modifiedStatus,
+      sourceOrder,
+      isLocked: true,
+    }),
+    'close_readonly',
+  );
+
+  const emptyCustomerDraft: PosDraftTab = {
+    ...blank,
+    customerName: 'Khách mới chưa thêm hàng',
+  };
+  assert.equal(
+    resolvePosTabAutoCloseAction({
+      tab: emptyCustomerDraft,
+      isLocked: false,
+    }),
+    'close_empty_draft',
+  );
+});
+
+test('processExpiredPosTab and closeProcessedPosTabs auto-save modified orders and safely close expired tabs', async () => {
+  const t0 = new Date('2026-12-14T08:00:00.000Z');
+  const tExpired = new Date(t0.getTime() + 6 * 60 * 1000);
+
+  const sourceOrder: OrderRecord = {
+    id: 'ord-pos-9',
+    orderCode: 'D1214-0800-09',
+    createdAt: '08:00',
+    createdAtIso: t0.toISOString(),
+    customerName: 'Khách lẻ',
+    phone: '',
+    address: '',
+    note: '',
+    deliveryMethod: 'delivery',
+    paymentMethod: 'cash',
+    items: [
+      {
+        productId: 'p1',
+        sku: 'SKU-1',
+        name: 'Bút dạ quang',
+        categoryLabel: 'Bút',
+        unit: 'Cây',
+        variant: 'Vàng',
+        unitPrice: 10000,
+        quantity: 3,
+        image: '',
+      },
+    ],
+    subtotal: 30000,
+    shippingFee: 0,
+    total: 30000,
+    paidAmount: 10000,
+    isConfirmed: false,
+    isDelivered: false,
+    isPaid: false,
+  };
+
+  const blankInit = createNewPosTab(1, t0, 1, []);
+  const tab1Base = openOrderInPosTabs(
+    [blankInit],
+    blankInit.id,
+    sourceOrder,
+    t0,
+  ).tabs[0];
+  const expiredModifiedTab: PosDraftTab = {
+    ...tab1Base,
+    id: 'tab-expired',
+    isConfirmed: true,
+    lastActivityAtIso: t0.toISOString(),
+  };
+
+  const activeFreshTab: PosDraftTab = {
+    ...createNewPosTab(2, tExpired, 2, ['D1214-0800-09']),
+    id: 'tab-fresh',
+    customerName: 'Khách đang mua',
+    items: sourceOrder.items,
+    lastActivityAtIso: tExpired.toISOString(),
+  };
+
+  const expiredList = findExpiredPosTabs(
+    [expiredModifiedTab, activeFreshTab],
+    tExpired.getTime(),
+  );
+  assert.deepEqual(
+    expiredList.map((t) => t.id),
+    ['tab-expired'],
+  );
+
+  const updatedOrders: OrderRecord[] = [];
+  const outcome = await processExpiredPosTab({
+    tab: expiredModifiedTab,
+    orders: [sourceOrder],
+    customers: [],
+    userRole: 'admin',
+    onCreateOrder: async (order) => ({ synced: true, order }),
+    onUpdateOrder: async (order) => {
+      updatedOrders.push(order);
+      return { synced: true, order };
+    },
+  });
+
+  assert.ok(outcome);
+  assert.equal(outcome.action, 'save_and_close');
+  assert.equal(outcome.synced, true);
+  assert.equal(updatedOrders.length, 1);
+  assert.equal(updatedOrders[0].isConfirmed, true);
+  assert.equal(updatedOrders[0].paidAmount, 10000);
+
+  // Locked completed order is closed without mutating DB
+  const completedSource: OrderRecord = {
+    ...sourceOrder,
+    id: 'ord-done',
+    orderCode: 'D1214-0700-01',
+    status: 'completed',
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: true,
+    paidAmount: 30000,
+  };
+  const lockedTab: PosDraftTab = {
+    ...expiredModifiedTab,
+    id: 'tab-locked',
+    sourceOrderId: completedSource.id,
+    sourceOrderCode: completedSource.orderCode,
+    orderCode: completedSource.orderCode,
+    isConfirmed: true,
+    isDelivered: true,
+    isPaid: true,
+  };
+  let updateCalledForLocked = false;
+  const lockedOutcome = await processExpiredPosTab({
+    tab: lockedTab,
+    orders: [completedSource],
+    customers: [],
+    userRole: 'staff',
+    onCreateOrder: async (order) => ({ synced: true, order }),
+    onUpdateOrder: async (order) => {
+      updateCalledForLocked = true;
+      return { synced: true, order };
+    },
+  });
+  assert.equal(updateCalledForLocked, false);
+  assert.equal(lockedOutcome?.action, 'close_readonly');
+
+  const closedMulti = closeProcessedPosTabs({
+    tabs: [expiredModifiedTab, activeFreshTab],
+    activeTabId: expiredModifiedTab.id,
+    closedTabIds: [expiredModifiedTab.id],
+    orders: [sourceOrder],
+    now: tExpired,
+  });
+  assert.equal(closedMulti.tabs.length, 1);
+  assert.equal(closedMulti.activeTabId, activeFreshTab.id);
+
+  const closedLast = closeProcessedPosTabs({
+    tabs: [expiredModifiedTab],
+    activeTabId: expiredModifiedTab.id,
+    closedTabIds: [expiredModifiedTab.id],
+    orders: [sourceOrder],
+    now: tExpired,
+  });
+  assert.equal(closedLast.tabs.length, 1);
+  assert.notEqual(closedLast.tabs[0].id, expiredModifiedTab.id);
+  assert.equal(closedLast.tabs[0].items.length, 0);
+
+  const summary = formatPosAutoCloseSummaryMessage([outcome]);
+  assert.equal(summary?.type, 'success');
+  assert.match(summary?.text ?? '', /D1214-0800-09/);
+  assert.match(summary?.text ?? '', /5 phút/);
+});
+
+test('canEditPurchaseOrder and buildPurchaseEditHydrationState preserve barcodes, costs, debt, and supplier metadata safely', () => {
+  assert.deepEqual(
+    canEditPurchaseOrder({
+      id: '550e8400-e29b-41d4-a716-446655440001',
+      status: 'completed',
+    }),
+    { editable: true },
+  );
+  assert.equal(
+    canEditPurchaseOrder({
+      id: '550e8400-e29b-41d4-a716-446655440002',
+      status: 'cancelled',
+    }).editable,
+    false,
+  );
+  assert.equal(
+    canEditPurchaseOrder({
+      id: '',
+      status: 'confirmed',
+    }).editable,
+    false,
+  );
+
+  const catalogProducts: Product[] = [
+    {
+      id: 'prod-a',
+      sku: 'BUT-XANH',
+      barcode: '8930000001',
+      name: 'Bút bi Thiên Long TL027 (mẫu mới)',
+      category: 'Bút',
+      categoryLabel: 'Bút',
+      price: 5500,
+      costPrice: 3000,
+      unit: 'Hộp',
+      baseUnit: 'Cây',
+      stock: 40,
+      popularRank: 1,
+      variants: ['Xanh'],
+      image: '',
+      description: '',
+    },
+  ];
+  const suppliers: SupplierRecord[] = [
+    {
+      id: 'sup-active',
+      name: 'NPP Thiên Long',
+      phone: '0901234567',
+      address: 'Hà Nội',
+      notes: '',
+    },
+  ];
+
+  // Case 1: Active supplier, missing barcode in purchase_order_items, catalog name changed slightly, partial debt & manual voucher
+  const hydratedPartial = buildPurchaseEditHydrationState({
+    purchaseOrder: {
+      id: '550e8400-e29b-41d4-a716-446655440010',
+      poCode: 'NH-1214-TL',
+      supplierId: 'sup-active',
+      supplierName: 'NPP Thiên Long',
+      note: 'Giao đợt 1',
+      extraFees: [{ label: 'Phí ship', amount: 25000 }],
+      extraFeeTotal: 25000,
+      paidAmount: 100000,
+      isPaid: false,
+      status: 'confirmed',
+      isConfirmed: true,
+      isDelivered: true,
+      stockAdded: true,
+      paymentMethod: 'transfer',
+      totalAmount: 205000,
+      itemCount: 1,
+      createdByEmail: 'admin@shop.vn',
+      importedAt: '14/12/2026, 09:00',
+      items: [
+        {
+          id: 'item-1',
+          productId: 'prod-a',
+          sku: 'BUT-XANH',
+          productName: 'Bút bi Thiên Long TL027', // old name on saved PO
+          unitLabel: 'Hộp',
+          conversionFactor: 10,
+          quantity: 6,
+          unitCost: 30000,
+          discountPercent: 0,
+          discountAmount: 0,
+          netUnitCost: 30000,
+          lineTotal: 180000,
+        },
+      ],
+    },
+    products: catalogProducts,
+    suppliers,
+    cashVouchers: [
+      {
+        id: 'vc-1',
+        voucherCode: 'PC-1214-01',
+        voucherType: 'payment',
+        category: 'supplier_debt',
+        amount: 100000,
+        paymentMethod: 'transfer',
+        supplierId: 'sup-active',
+        purchaseOrderId: '550e8400-e29b-41d4-a716-446655440010',
+        relatedCode: 'NH-1214-TL',
+        counterpartyName: 'NPP Thiên Long',
+        note: 'Chi trả nợ tay',
+        voucherDate: '14/12/2026',
+        voucherDateIso: '2026-12-14T09:00:00',
+        createdByEmail: 'admin@vpphuonglong.vn',
+        isAutoGenerated: false,
+      },
+    ],
+  });
+
+  assert.equal(hydratedPartial.poCode, 'NH-1214-TL');
+  assert.equal(hydratedPartial.selectedSupplierId, 'sup-active');
+  assert.equal(hydratedPartial.paidAmountInput, '100000');
+  assert.equal(hydratedPartial.isPaidManual, true);
+  assert.equal(hydratedPartial.purchasePaymentMethod, 'transfer');
+  assert.equal(hydratedPartial.autoCreatePaymentVoucher, false);
+  assert.equal(hydratedPartial.items[0].barcode, '8930000001');
+  assert.equal(hydratedPartial.items[0].manualUnitCost, true);
+  assert.equal(hydratedPartial.items[0].sellingPrice, 5500);
+  assert.equal(hydratedPartial.items[0].identityConfirmed, true);
+  // Should NOT produce spurious catalog conflict on open
+  assert.equal(
+    evaluatePurchaseDraftConflicts(hydratedPartial.items, catalogProducts).length,
+    0,
+  );
+
+  // Case 2: Deleted supplier preserves fallback supplier name & auto voucher defaults true
+  const hydratedDeletedSup = buildPurchaseEditHydrationState({
+    purchaseOrder: {
+      id: '550e8400-e29b-41d4-a716-446655440011',
+      poCode: 'NH-1214-OLD',
+      supplierId: 'sup-deleted',
+      supplierName: 'NCC Đã Xóa',
+      note: '',
+      totalAmount: 150000,
+      paidAmount: 150000,
+      isPaid: true,
+      status: 'completed',
+      itemCount: 1,
+      createdByEmail: 'admin@shop.vn',
+      importedAt: '14/12/2026, 10:00',
+      items: [],
+    },
+    products: catalogProducts,
+    suppliers,
+  });
+
+  assert.equal(hydratedDeletedSup.selectedSupplierId, '');
+  assert.equal(hydratedDeletedSup.preservedSupplierName, 'NCC Đã Xóa');
+  assert.equal(hydratedDeletedSup.paidAmountInput, '150000');
+  assert.equal(hydratedDeletedSup.autoCreatePaymentVoucher, true);
+  assert.equal(hydratedDeletedSup.purchasePaymentMethod, 'cash');
+});
+
+test('standardized S wholesale codes, customer suffix sync, and C-prefixed cashbook import detection', () => {
+  const dec14 = new Date(2026, 11, 14, 8, 30, 0);
+  assert.equal(generateWholesaleOrderCode(dec14, []), 'S6B140830');
+  assert.equal(
+    generateWholesaleOrderCode(dec14, ['S6B140830'], 'Công ty Ánh Dương'),
+    'S6B140831 Cong ty Anh Duong',
+  );
+  assert.equal(
+    generateWholesaleOrderCode(dec14, ['S6B140830 Cong ty A'], 'Công ty B'),
+    'S6B140831 Cong ty B',
+  );
+
+  // Sync wholesale code with customer name only for S compact codes
+  assert.equal(
+    syncWholesaleTabOrderCodeWithCustomer('S6B140830', 'Đại lý Minh Anh'),
+    'S6B140830 Dai ly Minh Anh',
+  );
+  assert.equal(
+    syncWholesaleTabOrderCodeWithCustomer('S6B140830 Dai ly Minh Anh', 'Khách lẻ'),
+    'S6B140830',
+  );
+  assert.equal(
+    syncWholesaleTabOrderCodeWithCustomer('XB-1214-01', 'Đại lý Minh Anh'),
+    'XB-1214-01',
+  );
+
+  // Cashbook Excel import recognizes C-prefixed voucher codes as payment when type is omitted
+  const ws = XLSX.utils.json_to_sheet([
+    {
+      'Mã phiếu': 'C6B140830',
+      'Loại phiếu (Thu/Chi)': '',
+      'Hạng mục': '',
+      'Số tiền': 120000,
+      'Phương thức': 'Tiền mặt',
+      'Đối tượng': 'Shipper',
+      'Ghi chú': 'Tiền gửi xe',
+    },
+    {
+      'Mã phiếu': 'T6B140835',
+      'Loại phiếu (Thu/Chi)': '',
+      'Hạng mục': '',
+      'Số tiền': 250000,
+      'Phương thức': 'Chuyển khoản',
+      'Đối tượng': 'Chị Lan',
+      'Ghi chú': 'Thu nợ',
+    },
+  ]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'ThuChi');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+  const parsed = parseCashbookImportWorkbook(buf, 'cashbook.xlsx', {
+    existingVouchers: [],
+    orders: [],
+    purchaseOrders: [],
+    customers: [],
+    suppliers: [],
+  });
+  assert.equal(parsed.rows.length, 2);
+  assert.equal(parsed.rows[0].voucherType, 'payment');
+  assert.equal(parsed.rows[1].voucherType, 'receipt');
+});
 
