@@ -1924,10 +1924,12 @@ export default function App() {
         onSignOut={() => void handleAdminSignOut()}
       />
 
-      <FloatingContactButtons
-        hasMobileCartBar={hasMobileCartBar}
-        shopSettings={shopSettings}
-      />
+      {!isAuthenticated && (
+        <FloatingContactButtons
+          hasMobileCartBar={hasMobileCartBar}
+          shopSettings={shopSettings}
+        />
+      )}
 
       {hasMobileCartBar && (
         <div className="md:hidden fixed bottom-3 inset-x-4 z-30">

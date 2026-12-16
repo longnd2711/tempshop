@@ -65,6 +65,7 @@ import {
   buildPosMainCategoryGroups,
   calculatePosOrderTotals,
   closePosTab,
+  computePosSectionScrollTarget,
   createNewPosTab,
   filterPosProductsByCategoryAndQuery,
   findExactProductByCode,
@@ -290,6 +291,10 @@ export function StaffPosPanel({
   const qtyInputRef = useRef<HTMLInputElement>(null);
   const customerNameInputRef = useRef<HTMLInputElement>(null);
   const customerComboboxRef = useRef<HTMLDivElement>(null);
+  const productSectionRef = useRef<HTMLDivElement>(null);
+  const customerSectionRef = useRef<HTMLDivElement>(null);
+  const actionBarRef = useRef<HTMLDivElement>(null);
+  const suppressSearchAutoScrollRef = useRef(false);
   const productRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const customerOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -739,10 +744,61 @@ export function StaffPosPanel({
     );
   };
 
-  const focusSearchInput = () => {
+  const alignPosSection = (mode: 'product-top' | 'customer-focus') => {
+    if (typeof window === 'undefined') return;
     window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
+      const targetEl =
+        mode === 'product-top'
+          ? productSectionRef.current
+          : customerSectionRef.current;
+      if (!targetEl) return;
+      const rect = targetEl.getBoundingClientRect();
+      const headerEl = document.querySelector('header');
+      const headerHeight = headerEl
+        ? Math.round(headerEl.getBoundingClientRect().height)
+        : window.innerWidth >= 768
+          ? 64
+          : 56;
+      const actionBarHeight = actionBarRef.current
+        ? Math.round(actionBarRef.current.getBoundingClientRect().height) + 20
+        : window.innerWidth >= 1024
+          ? 88
+          : 128;
+      const targetScrollY = computePosSectionScrollTarget({
+        sectionTop: rect.top,
+        sectionBottom: rect.bottom,
+        currentScrollY: window.scrollY,
+        viewportHeight: window.innerHeight,
+        headerHeight,
+        bottomBarReserve: actionBarHeight,
+        mode,
+      });
+      if (targetScrollY !== null) {
+        window.scrollTo({ top: targetScrollY, behavior: 'smooth' });
+      }
     });
+  };
+
+  const focusSearchInput = () => {
+    suppressSearchAutoScrollRef.current = true;
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus({ preventScroll: true });
+      window.setTimeout(() => {
+        suppressSearchAutoScrollRef.current = false;
+      }, 60);
+    });
+  };
+
+  const handleProductSearchFocus = () => {
+    if (suppressSearchAutoScrollRef.current) {
+      suppressSearchAutoScrollRef.current = false;
+      return;
+    }
+    alignPosSection('product-top');
+  };
+
+  const handleProductSearchClick = () => {
+    alignPosSection('product-top');
   };
 
   const focusQtyInput = () => {
@@ -1184,6 +1240,8 @@ export function StaffPosPanel({
     setErrors({});
     if (shouldFocusSearchAfterSelect) {
       focusSearchInput();
+    } else {
+      alignPosSection('customer-focus');
     }
   };
 
@@ -1303,6 +1361,11 @@ export function StaffPosPanel({
 
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
+      if (validationErrors.phone || validationErrors.address) {
+        alignPosSection('customer-focus');
+      } else if (validationErrors.customerName) {
+        customerNameInputRef.current?.focus({ preventScroll: true });
+      }
       return;
     }
 
@@ -1464,6 +1527,11 @@ export function StaffPosPanel({
 
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
+      if (validationErrors.phone || validationErrors.address) {
+        alignPosSection('customer-focus');
+      } else if (validationErrors.customerName) {
+        customerNameInputRef.current?.focus({ preventScroll: true });
+      }
       return;
     }
 
@@ -1912,10 +1980,15 @@ export function StaffPosPanel({
   });
 
   shortcutActionsRef.current = {
-    focusSearch: focusSearchInput,
+    focusSearch: () => {
+      suppressSearchAutoScrollRef.current = false;
+      searchInputRef.current?.focus({ preventScroll: true });
+      alignPosSection('product-top');
+    },
     focusCustomer: () => {
-      customerNameInputRef.current?.focus();
-      setShowCustomerDropdown(true);
+      customerNameInputRef.current?.focus({ preventScroll: true });
+      if (!isPosOrderLocked) setShowCustomerDropdown(true);
+      alignPosSection('customer-focus');
     },
     save: () => {
       void handleCompleteOrSaveOrder('save');
@@ -1939,6 +2012,22 @@ export function StaffPosPanel({
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [isCameraScannerOpen, pendingPosMerge]);
+
+  const cleanCustomer = activeTab.customerName.trim();
+  const cleanPhone = activeTab.phone.trim();
+  const cleanAddress = activeTab.address.trim();
+  const cleanNote = activeTab.note.trim();
+  const hasCustomAddress =
+    Boolean(cleanAddress) && cleanAddress !== cleanCustomer;
+  const hasContactDetails = Boolean(
+    cleanPhone ||
+      hasCustomAddress ||
+      cleanNote ||
+      savedCustomerAddresses.length > 1,
+  );
+  const isCustomerDetailsOpen =
+    Boolean(showCustomerDetailsByTab[activeTab.id]) ||
+    Boolean(errors.phone || errors.address);
 
   return (
     <div id="staff-pos-workspace" className="space-y-4">
@@ -2064,7 +2153,11 @@ export function StaffPosPanel({
       {/* 2-column POS workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left column: Search / Barcode scan + Quick Quantity + Product grid */}
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+        <div
+          ref={productSectionRef}
+          data-testid="pos-product-section"
+          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4 scroll-mt-16 md:scroll-mt-20"
+        >
           <div
             data-testid="pos-sticky-toolbar"
             className="sticky top-14 md:top-16 z-20 bg-white/95 backdrop-blur-xs pt-1 pb-2.5 -mx-1 px-1 border-b border-slate-100 space-y-2.5"
@@ -2083,6 +2176,8 @@ export function StaffPosPanel({
                   ref={searchInputRef}
                   type="search"
                   value={productQuery}
+                  onFocus={handleProductSearchFocus}
+                  onClick={handleProductSearchClick}
                   onChange={(e) => {
                     touchActiveTabActivity();
                     setProductQuery(e.target.value);
@@ -2945,8 +3040,12 @@ export function StaffPosPanel({
             );
           })()}
 
-          {/* Merged Customer Name Combobox + Phone + Delivery Address + Payment */}
-          <div className="space-y-3">
+          {/* Customer Info Details, QR & Order Processing Status */}
+          <div
+            ref={customerSectionRef}
+            data-testid="pos-customer-info-section"
+            className="space-y-3 scroll-mt-16 md:scroll-mt-20"
+          >
             {(selectedCustomerRecord ||
               activeTabMergeContext ||
               (onViewCustomerOrderHistory &&
@@ -3034,378 +3133,189 @@ export function StaffPosPanel({
               </div>
             )}
 
-            {(() => {
-              const cleanCustomer = activeTab.customerName.trim();
-              const cleanPhone = activeTab.phone.trim();
-              const cleanAddress = activeTab.address.trim();
-              const cleanNote = activeTab.note.trim();
-              const hasCustomAddress =
-                Boolean(cleanAddress) && cleanAddress !== cleanCustomer;
-              const hasContactDetails = Boolean(
-                cleanPhone || hasCustomAddress || cleanNote || savedCustomerAddresses.length > 1,
-              );
-              const isCustomerDetailsOpen =
-                Boolean(showCustomerDetailsByTab[activeTab.id]) ||
-                Boolean(errors.phone || errors.address);
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-800 truncate">
+                  Khách hàng: {cleanCustomer || 'Khách lẻ'}
+                </p>
+                {hasContactDetails ? (
+                  <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+                    {[
+                      cleanPhone ? `SĐT: ${cleanPhone}` : '',
+                      hasCustomAddress ? `ĐC: ${cleanAddress}` : '',
+                      cleanNote ? `Ghi chú: ${cleanNote}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                ) : (
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Nhập tên khách ở thanh dưới cùng hoặc bổ sung SĐT, địa chỉ
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-expanded={isCustomerDetailsOpen}
+                onClick={() =>
+                  setShowCustomerDetailsByTab((prev) => ({
+                    ...prev,
+                    [activeTab.id]: !isCustomerDetailsOpen,
+                  }))
+                }
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span>
+                  {isCustomerDetailsOpen
+                    ? 'Ẩn SĐT, địa chỉ'
+                    : hasContactDetails
+                      ? 'Sửa SĐT, địa chỉ'
+                      : '+ SĐT, địa chỉ'}
+                </span>
+                {isCustomerDetailsOpen ? (
+                  <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                )}
+              </button>
+            </div>
 
-              return (
-                <>
-                  <div ref={customerComboboxRef} className="relative">
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <label
-                        htmlFor="pos-customer-name"
-                        className="block text-xs font-medium text-slate-700"
-                      >
-                        Tên khách hàng
-                      </label>
-                      <button
-                        type="button"
-                        data-testid="pos-toggle-customer-details"
-                        aria-expanded={isCustomerDetailsOpen}
-                        onClick={() =>
-                          setShowCustomerDetailsByTab((prev) => ({
-                            ...prev,
-                            [activeTab.id]: !isCustomerDetailsOpen,
-                          }))
-                        }
-                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
-                      >
-                        <span>
-                          {isCustomerDetailsOpen
-                            ? 'Ẩn SĐT, địa chỉ, ghi chú'
-                            : hasContactDetails
-                              ? '+ SĐT, địa chỉ, ghi chú (đã có)'
-                              : '+ SĐT, địa chỉ, ghi chú'}
-                        </span>
-                        {isCustomerDetailsOpen ? (
-                          <ChevronUp className="w-3 h-3" aria-hidden="true" />
-                        ) : (
-                          <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                        )}
-                      </button>
-                    </div>
-                    <div className="relative">
-                      <input
-                        id="pos-customer-name"
-                        ref={customerNameInputRef}
-                        type="text"
-                        autoComplete="off"
-                        disabled={isPosOrderLocked}
-                        role="combobox"
-                        aria-expanded={showCustomerDropdown}
-                        aria-autocomplete="list"
-                        value={activeTab.customerName}
-                        onFocus={() => {
-                          if (!isPosOrderLocked) setShowCustomerDropdown(true);
-                        }}
-                        onChange={(e) => {
-                          if (isPosOrderLocked) return;
-                          const nextName = e.target.value;
-                          const tabId = activeTab.id;
-                          const isAddrEdited = Boolean(
-                            addressManuallyEditedByTab[tabId],
-                          );
-                          updateActiveTab((tab) => ({
-                            ...tab,
-                            customerId: null,
-                            customerName: nextName,
-                            orderCode: syncPosTabOrderCodeWithCustomer(tab, nextName),
-                            address:
-                              !isAddrEdited && !tab.sourceOrderCode
-                                ? nextName
-                                : tab.address,
-                          }));
-                          setShowCustomerDropdown(true);
-                          setErrors((prev) => ({
-                            ...prev,
-                            customerName: undefined,
-                            address: undefined,
-                          }));
-                        }}
-                        onKeyDown={(e) => {
-                          if (isPosOrderLocked) return;
-                          if (e.key === 'ArrowDown') {
-                            e.preventDefault();
-                            setShowCustomerDropdown(true);
-                            setHighlightedCustomerIdx((prev) =>
-                              resolvePosListHighlightIndex(
-                                prev,
-                                matchingCustomers.length,
-                                'down',
-                                true,
-                              ),
-                            );
-                            return;
-                          }
-                          if (e.key === 'ArrowUp') {
-                            e.preventDefault();
-                            setShowCustomerDropdown(true);
-                            setHighlightedCustomerIdx((prev) =>
-                              resolvePosListHighlightIndex(
-                                prev,
-                                matchingCustomers.length,
-                                'up',
-                                true,
-                              ),
-                            );
-                            return;
-                          }
-                          if (
-                            e.key === 'Enter' &&
-                            showCustomerDropdown &&
-                            highlightedCustomerIdx >= 0 &&
-                            matchingCustomers[highlightedCustomerIdx]
-                          ) {
-                            e.preventDefault();
-                            handleSelectCustomer(
-                              matchingCustomers[highlightedCustomerIdx],
-                            );
-                            return;
-                          }
-                          if (e.key === 'Escape') {
-                            setShowCustomerDropdown(false);
-                            setHighlightedCustomerIdx(-1);
-                          }
-                        }}
-                        placeholder="Gõ tên khách cũ hoặc khách mới..."
-                        className={`w-full min-h-[40px] px-3 pr-8 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 ${
-                          errors.customerName ? 'border-rose-500' : 'border-slate-300'
-                        }`}
-                      />
-                      {showCustomerDropdown && (
-                        <button
-                          type="button"
-                          onClick={() => setShowCustomerDropdown(false)}
-                          aria-label="Đóng danh sách gợi ý khách hàng"
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
+            {isCustomerDetailsOpen && (
+              <div
+                data-testid="pos-customer-details-fields"
+                className="space-y-3 pt-2 border-t border-slate-100"
+              >
+                <div>
+                  <label
+                    htmlFor="pos-customer-phone"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Số điện thoại
+                  </label>
+                  <input
+                    id="pos-customer-phone"
+                    type="tel"
+                    disabled={isPosOrderLocked}
+                    value={activeTab.phone}
+                    onChange={(e) => {
+                      if (isPosOrderLocked) return;
+                      updateActiveTab((tab) => ({
+                        ...tab,
+                        phone: e.target.value,
+                        customerId: null,
+                      }));
+                      setErrors((prev) => ({ ...prev, phone: undefined }));
+                    }}
+                    placeholder="Nhập số điện thoại..."
+                    className={`w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 ${
+                      errors.phone ? 'border-rose-500' : 'border-slate-300'
+                    }`}
+                  />
+                  {errors.phone && (
+                    <p className="mt-1 text-xs text-rose-600">{errors.phone}</p>
+                  )}
+                </div>
 
-                    {showCustomerDropdown && !isPosOrderLocked && (
-                      <div
-                        data-testid="pos-customer-suggestions"
-                        role="listbox"
-                        className="absolute z-20 mt-1 w-full bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100"
-                      >
-                        {matchingCustomers.length > 0 ? (
-                          matchingCustomers.map((customer, idx) => {
-                            const isCustHighlighted = idx === highlightedCustomerIdx;
-                            return (
-                              <button
-                                key={customer.id}
-                                ref={(el) => {
-                                  customerOptionRefs.current[idx] = el;
-                                }}
-                                type="button"
-                                role="option"
-                                aria-selected={isCustHighlighted}
-                                data-highlighted={isCustHighlighted ? 'true' : 'false'}
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  handleSelectCustomer(customer);
-                                }}
-                                className={`w-full px-3 py-2 text-left transition-colors cursor-pointer ${
-                                  isCustHighlighted
-                                    ? 'bg-blue-100/80 ring-2 ring-inset ring-blue-500'
-                                    : 'hover:bg-blue-50'
-                                }`}
-                              >
-                                <p className="text-xs font-semibold text-slate-900">
-                                  {customer.fullName || 'Khách hàng'}
-                                  {customer.phone ? (
-                                    <>
-                                      {' · '}
-                                      <span className="font-mono text-blue-700">
-                                        {customer.phone}
-                                      </span>
-                                    </>
-                                  ) : null}
-                                </p>
-                                {customer.defaultAddress && (
-                                  <p className="text-[11px] text-slate-500 truncate">
-                                    {customer.defaultAddress}
-                                  </p>
-                                )}
-                                {customer.notes && (
-                                  <p className="text-[11px] text-amber-700 truncate">
-                                    Lưu ý: {customer.notes}
-                                  </p>
-                                )}
-                              </button>
-                            );
-                          })
-                        ) : activeTab.customerName.trim() ? (
-                          <div className="px-3 py-2 text-xs text-slate-600">
-                            Chưa có trong danh sách — sẽ tạo khách mới:{' '}
-                            <strong className="text-slate-900">
-                              {activeTab.customerName.trim()}
-                            </strong>
-                          </div>
-                        ) : null}
-                      </div>
-                    )}
-
-                    {!isCustomerDetailsOpen && hasContactDetails && (
-                      <p className="mt-1 text-[11px] text-slate-500 truncate">
-                        {[
-                          cleanPhone ? `SĐT: ${cleanPhone}` : '',
-                          hasCustomAddress ? `ĐC: ${cleanAddress}` : '',
-                          cleanNote ? `Ghi chú: ${cleanNote}` : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </p>
-                    )}
-
-                    {errors.customerName && (
-                      <p className="mt-1 text-xs text-rose-600">
-                        {errors.customerName}
-                      </p>
-                    )}
-                  </div>
-
-                  {isCustomerDetailsOpen && (
+                <div>
+                  <label
+                    htmlFor="pos-customer-address"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Địa chỉ giao hàng
+                  </label>
+                  <input
+                    id="pos-customer-address"
+                    type="text"
+                    disabled={isPosOrderLocked}
+                    value={activeTab.address}
+                    onChange={(e) => {
+                      if (isPosOrderLocked) return;
+                      const nextAddress = e.target.value;
+                      setAddressManuallyEditedByTab((prev) => ({
+                        ...prev,
+                        [activeTab.id]: Boolean(nextAddress.trim()),
+                      }));
+                      updateActiveTab((tab) => ({
+                        ...tab,
+                        deliveryMethod: 'delivery',
+                        address: nextAddress,
+                      }));
+                      setErrors((prev) => ({ ...prev, address: undefined }));
+                    }}
+                    placeholder="Ví dụ: CT2.1111 Green Star"
+                    className={`w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 ${
+                      errors.address ? 'border-rose-500' : 'border-slate-300'
+                    }`}
+                  />
+                  {savedCustomerAddresses.length > 1 && (
                     <div
-                      data-testid="pos-customer-details-fields"
-                      className="space-y-3 pt-2 border-t border-slate-100"
+                      data-testid="pos-customer-address-choices"
+                      className="mt-1.5 flex flex-wrap items-center gap-1.5"
                     >
-                      <div>
-                        <label
-                          htmlFor="pos-customer-phone"
-                          className="block text-xs font-medium text-slate-700 mb-1"
-                        >
-                          Số điện thoại
-                        </label>
-                        <input
-                          id="pos-customer-phone"
-                          type="tel"
-                          disabled={isPosOrderLocked}
-                          value={activeTab.phone}
-                          onChange={(e) => {
-                            if (isPosOrderLocked) return;
-                            updateActiveTab((tab) => ({
-                              ...tab,
-                              phone: e.target.value,
-                              customerId: null,
-                            }));
-                            setErrors((prev) => ({ ...prev, phone: undefined }));
-                          }}
-                          placeholder="Nhập số điện thoại..."
-                          className={`w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 ${
-                            errors.phone ? 'border-rose-500' : 'border-slate-300'
-                          }`}
-                        />
-                        {errors.phone && (
-                          <p className="mt-1 text-xs text-rose-600">{errors.phone}</p>
-                        )}
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="pos-customer-address"
-                          className="block text-xs font-medium text-slate-700 mb-1"
-                        >
-                          Địa chỉ giao hàng
-                        </label>
-                        <input
-                          id="pos-customer-address"
-                          type="text"
-                          disabled={isPosOrderLocked}
-                          value={activeTab.address}
-                          onChange={(e) => {
-                            if (isPosOrderLocked) return;
-                            const nextAddress = e.target.value;
-                            setAddressManuallyEditedByTab((prev) => ({
-                              ...prev,
-                              [activeTab.id]: Boolean(nextAddress.trim()),
-                            }));
-                            updateActiveTab((tab) => ({
-                              ...tab,
-                              deliveryMethod: 'delivery',
-                              address: nextAddress,
-                            }));
-                            setErrors((prev) => ({ ...prev, address: undefined }));
-                          }}
-                          placeholder="Ví dụ: CT2.1111 Green Star"
-                          className={`w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 ${
-                            errors.address ? 'border-rose-500' : 'border-slate-300'
-                          }`}
-                        />
-                        {savedCustomerAddresses.length > 1 && (
-                          <div
-                            data-testid="pos-customer-address-choices"
-                            className="mt-1.5 flex flex-wrap items-center gap-1.5"
+                      <span className="text-[11px] font-medium text-slate-500">
+                        Địa chỉ đã lưu:
+                      </span>
+                      {savedCustomerAddresses.map((addr) => {
+                        const isSelectedAddr = activeTab.address.trim() === addr;
+                        return (
+                          <button
+                            key={addr}
+                            type="button"
+                            disabled={isPosOrderLocked}
+                            onClick={() => {
+                              if (isPosOrderLocked) return;
+                              setAddressManuallyEditedByTab((prev) => ({
+                                ...prev,
+                                [activeTab.id]: true,
+                              }));
+                              updateActiveTab((tab) => ({
+                                ...tab,
+                                address: addr,
+                              }));
+                              setErrors((prev) => ({ ...prev, address: undefined }));
+                            }}
+                            className={`px-2 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                              isSelectedAddr
+                                ? 'bg-blue-700 text-white border-blue-700'
+                                : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-blue-50 hover:text-blue-700'
+                            }`}
                           >
-                            <span className="text-[11px] font-medium text-slate-500">
-                              Địa chỉ đã lưu:
-                            </span>
-                            {savedCustomerAddresses.map((addr) => {
-                              const isSelectedAddr = activeTab.address.trim() === addr;
-                              return (
-                                <button
-                                  key={addr}
-                                  type="button"
-                                  disabled={isPosOrderLocked}
-                                  onClick={() => {
-                                    if (isPosOrderLocked) return;
-                                    setAddressManuallyEditedByTab((prev) => ({
-                                      ...prev,
-                                      [activeTab.id]: true,
-                                    }));
-                                    updateActiveTab((tab) => ({
-                                      ...tab,
-                                      address: addr,
-                                    }));
-                                    setErrors((prev) => ({ ...prev, address: undefined }));
-                                  }}
-                                  className={`px-2 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                                    isSelectedAddr
-                                      ? 'bg-blue-700 text-white border-blue-700'
-                                      : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-blue-50 hover:text-blue-700'
-                                  }`}
-                                >
-                                  {addr}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                        {errors.address && (
-                          <p className="mt-1 text-xs text-rose-600">{errors.address}</p>
-                        )}
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="pos-order-note"
-                          className="block text-xs font-medium text-slate-700 mb-1"
-                        >
-                          Ghi chú đơn hàng
-                        </label>
-                        <input
-                          id="pos-order-note"
-                          type="text"
-                          disabled={isPosOrderLocked}
-                          value={activeTab.note}
-                          onChange={(e) => {
-                            if (isPosOrderLocked) return;
-                            updateActiveTab((tab) => ({
-                              ...tab,
-                              note: e.target.value,
-                            }));
-                          }}
-                          placeholder="Ghi chú giao giờ nào, bọc quà..."
-                          className="w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
-                        />
-                      </div>
+                            {addr}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
-                </>
-              );
-            })()}
+                  {errors.address && (
+                    <p className="mt-1 text-xs text-rose-600">{errors.address}</p>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="pos-order-note"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Ghi chú đơn hàng
+                  </label>
+                  <input
+                    id="pos-order-note"
+                    type="text"
+                    disabled={isPosOrderLocked}
+                    value={activeTab.note}
+                    onChange={(e) => {
+                      if (isPosOrderLocked) return;
+                      updateActiveTab((tab) => ({
+                        ...tab,
+                        note: e.target.value,
+                      }));
+                    }}
+                    placeholder="Ghi chú giao giờ nào, bọc quà..."
+                    className="w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Large receipt-style QR (collapsible on mobile, always expanded on md+) */}
             <div className="pt-1 space-y-2">
@@ -3635,64 +3545,6 @@ export function StaffPosPanel({
             })()}
           </div>
 
-          {/* 3 Action Buttons: Tải ảnh, In & Lưu đơn (sticky on mobile, in-flow on desktop) */}
-          <div
-            data-testid="pos-action-bar"
-            className="sticky bottom-2 z-30 lg:static bg-white/95 backdrop-blur-xs lg:bg-transparent border border-slate-200 lg:border-0 lg:border-t lg:border-slate-200 rounded-xl lg:rounded-none p-2.5 lg:p-0 lg:pt-2.5 shadow-lg lg:shadow-none grid grid-cols-3 gap-2"
-          >
-            <button
-              type="button"
-              disabled={
-                isSubmitting ||
-                isExportingImage ||
-                isPrintingOnly ||
-                activeTab.items.length === 0
-              }
-              onClick={() => void handleSaveAndDownloadImageAndClose()}
-              title="Lưu đơn hàng, tải ảnh hóa đơn & chuyển sang đơn mới"
-              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              <ImageDown className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{isExportingImage ? 'Đang tải ảnh...' : 'Tải ảnh'}</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="pos-print-only-button"
-              disabled={
-                isPrintingOnly ||
-                isSubmitting ||
-                isExportingImage ||
-                activeTab.items.length === 0
-              }
-              onClick={() => void handlePrintActiveTabOnly()}
-              title="Chỉ in hóa đơn đang thao tác (không lưu đơn, không đóng tab)"
-              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{isPrintingOnly ? 'Đang in...' : 'In'}</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="pos-save-and-print-button"
-              disabled={
-                isSubmitting ||
-                isExportingImage ||
-                isPrintingOnly ||
-                activeTab.items.length === 0
-              }
-              onClick={() => void handleCompleteOrSaveOrder('save')}
-              title="Lưu đơn theo tình trạng hiện tại & chuyển sang đơn mới (F8)"
-              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{isSubmitting ? 'Đang lưu...' : 'Lưu đơn'}</span>
-              <span className="hidden md:inline text-[10px] font-mono text-blue-100">
-                (F8)
-              </span>
-            </button>
-          </div>
         </form>
 
         {/* Recent orders queue: 1) Incomplete + 2) Last 5 completed + 3) Last 5 deleted */}
@@ -4180,6 +4032,299 @@ export function StaffPosPanel({
         </section>
         </div>
       </div>
+
+      {/* Always-visible Merged Bottom Bar: Customer Name Input + 3 Action Buttons (Tải ảnh, In, Lưu đơn) */}
+      <div
+        ref={actionBarRef}
+        data-testid="pos-action-bar"
+        className="sticky bottom-2 z-30 bg-white/95 backdrop-blur-sm border border-slate-300 rounded-xl p-2.5 sm:p-3 shadow-xl space-y-2 lg:space-y-0 lg:flex lg:items-center lg:gap-3"
+      >
+        <div ref={customerComboboxRef} className="relative flex-1 min-w-0">
+          {showCustomerDropdown && !isPosOrderLocked && (
+            <div
+              data-testid="pos-customer-suggestions"
+              role="listbox"
+              className="absolute bottom-full left-0 right-0 z-40 mb-1.5 bg-white border border-slate-200 rounded-xl shadow-xl max-h-56 overflow-y-auto divide-y divide-slate-100"
+            >
+              {matchingCustomers.length > 0 ? (
+                matchingCustomers.map((customer, idx) => {
+                  const isCustHighlighted = idx === highlightedCustomerIdx;
+                  return (
+                    <button
+                      key={customer.id}
+                      ref={(el) => {
+                        customerOptionRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isCustHighlighted}
+                      data-highlighted={isCustHighlighted ? 'true' : 'false'}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectCustomer(customer);
+                      }}
+                      className={`w-full px-3 py-2 text-left transition-colors cursor-pointer ${
+                        isCustHighlighted
+                          ? 'bg-blue-100/80 ring-2 ring-inset ring-blue-500'
+                          : 'hover:bg-blue-50'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold text-slate-900">
+                        {customer.fullName || 'Khách hàng'}
+                        {customer.phone ? (
+                          <>
+                            {' · '}
+                            <span className="font-mono text-blue-700">
+                              {customer.phone}
+                            </span>
+                          </>
+                        ) : null}
+                      </p>
+                      {customer.defaultAddress && (
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {customer.defaultAddress}
+                        </p>
+                      )}
+                      {customer.notes && (
+                        <p className="text-[11px] text-amber-700 truncate">
+                          Lưu ý: {customer.notes}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })
+              ) : activeTab.customerName.trim() ? (
+                <div className="px-3 py-2 text-xs text-slate-600">
+                  Chưa có trong danh sách — sẽ tạo khách mới:{' '}
+                  <strong className="text-slate-900">
+                    {activeTab.customerName.trim()}
+                  </strong>
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          {errors.customerName && (
+            <p className="mb-1 text-xs text-rose-600">{errors.customerName}</p>
+          )}
+
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="pos-customer-name"
+              className="hidden sm:inline-flex items-center text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0"
+            >
+              Khách hàng:
+            </label>
+            <div className="relative flex-1 min-w-0">
+              <input
+                id="pos-customer-name"
+                ref={customerNameInputRef}
+                type="text"
+                autoComplete="off"
+                disabled={isPosOrderLocked}
+                role="combobox"
+                aria-label="Tên khách hàng"
+                aria-expanded={showCustomerDropdown}
+                aria-autocomplete="list"
+                value={activeTab.customerName}
+                onFocus={() => {
+                  if (!isPosOrderLocked) setShowCustomerDropdown(true);
+                  alignPosSection('customer-focus');
+                }}
+                onClick={() => {
+                  if (!isPosOrderLocked) setShowCustomerDropdown(true);
+                  alignPosSection('customer-focus');
+                }}
+                onChange={(e) => {
+                  if (isPosOrderLocked) return;
+                  const nextName = e.target.value;
+                  const tabId = activeTab.id;
+                  const isAddrEdited = Boolean(
+                    addressManuallyEditedByTab[tabId],
+                  );
+                  const hadCustomerName = activeTab.customerName.trim().length > 0;
+                  updateActiveTab((tab) => ({
+                    ...tab,
+                    customerId: null,
+                    customerName: nextName,
+                    orderCode: syncPosTabOrderCodeWithCustomer(tab, nextName),
+                    address:
+                      !isAddrEdited && !tab.sourceOrderCode
+                        ? nextName
+                        : tab.address,
+                  }));
+                  setShowCustomerDropdown(true);
+                  setErrors((prev) => ({
+                    ...prev,
+                    customerName: undefined,
+                    address: undefined,
+                  }));
+                  if (!hadCustomerName && nextName.trim().length > 0) {
+                    alignPosSection('customer-focus');
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (isPosOrderLocked) return;
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setShowCustomerDropdown(true);
+                    setHighlightedCustomerIdx((prev) =>
+                      resolvePosListHighlightIndex(
+                        prev,
+                        matchingCustomers.length,
+                        'down',
+                        true,
+                      ),
+                    );
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setShowCustomerDropdown(true);
+                    setHighlightedCustomerIdx((prev) =>
+                      resolvePosListHighlightIndex(
+                        prev,
+                        matchingCustomers.length,
+                        'up',
+                        true,
+                      ),
+                    );
+                    return;
+                  }
+                  if (
+                    e.key === 'Enter' &&
+                    showCustomerDropdown &&
+                    highlightedCustomerIdx >= 0 &&
+                    matchingCustomers[highlightedCustomerIdx]
+                  ) {
+                    e.preventDefault();
+                    handleSelectCustomer(
+                      matchingCustomers[highlightedCustomerIdx],
+                    );
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    setShowCustomerDropdown(false);
+                    setHighlightedCustomerIdx(-1);
+                  }
+                }}
+                placeholder="Gõ tên khách cũ hoặc khách mới..."
+                className={`w-full min-h-[40px] px-3 pr-8 py-1.5 text-sm bg-white border rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 ${
+                  errors.customerName ? 'border-rose-500' : 'border-slate-300'
+                }`}
+              />
+              {showCustomerDropdown && (
+                <button
+                  type="button"
+                  onClick={() => setShowCustomerDropdown(false)}
+                  aria-label="Đóng danh sách gợi ý khách hàng"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              data-testid="pos-toggle-customer-details"
+              aria-expanded={isCustomerDetailsOpen}
+              onClick={() => {
+                const nextOpen = !isCustomerDetailsOpen;
+                setShowCustomerDetailsByTab((prev) => ({
+                  ...prev,
+                  [activeTab.id]: nextOpen,
+                }));
+                if (nextOpen) {
+                  alignPosSection('customer-focus');
+                }
+              }}
+              title={
+                isCustomerDetailsOpen
+                  ? 'Ẩn SĐT, địa chỉ, ghi chú'
+                  : 'Mở SĐT, địa chỉ, ghi chú'
+              }
+              className={`inline-flex items-center justify-center gap-1 min-h-[40px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isCustomerDetailsOpen || hasContactDetails
+                  ? 'text-blue-800 bg-blue-50 hover:bg-blue-100 border-blue-200'
+                  : 'text-slate-700 bg-slate-50 hover:bg-slate-100 border-slate-300'
+              }`}
+            >
+              <span>{hasContactDetails ? 'SĐT/ĐC •' : '+ SĐT/ĐC'}</span>
+              {isCustomerDetailsOpen ? (
+                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+
+            <div className="hidden xl:flex flex-col items-end shrink-0 pl-2 border-l border-slate-200 tabular-nums">
+              <span className="text-[10px] font-medium text-slate-500 leading-tight">
+                Tổng đơn
+              </span>
+              <span className="text-sm font-bold text-blue-700 leading-tight">
+                {formatVnd(totals.total)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2 lg:w-[330px] xl:w-[350px] shrink-0">
+          <button
+            type="button"
+            disabled={
+              isSubmitting ||
+              isExportingImage ||
+              isPrintingOnly ||
+              activeTab.items.length === 0
+            }
+            onClick={() => void handleSaveAndDownloadImageAndClose()}
+            title="Lưu đơn hàng, tải ảnh hóa đơn & chuyển sang đơn mới"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+          >
+            <ImageDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{isExportingImage ? 'Đang tải...' : 'Tải ảnh'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="pos-print-only-button"
+            disabled={
+              isPrintingOnly ||
+              isSubmitting ||
+              isExportingImage ||
+              activeTab.items.length === 0
+            }
+            onClick={() => void handlePrintActiveTabOnly()}
+            title="Chỉ in hóa đơn đang thao tác (không lưu đơn, không đóng tab)"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+          >
+            <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{isPrintingOnly ? 'Đang in...' : 'In'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="pos-save-and-print-button"
+            disabled={
+              isSubmitting ||
+              isExportingImage ||
+              isPrintingOnly ||
+              activeTab.items.length === 0
+            }
+            onClick={() => void handleCompleteOrSaveOrder('save')}
+            title="Lưu đơn theo tình trạng hiện tại & chuyển sang đơn mới (F8)"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2 sm:px-3 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{isSubmitting ? 'Đang lưu...' : 'Lưu đơn'}</span>
+            <span className="hidden md:inline text-[10px] font-mono text-blue-100">
+              (F8)
+            </span>
+          </button>
+        </div>
+      </div>
+
       <PosCameraScannerModal
         isOpen={isCameraScannerOpen}
         onClose={() => setIsCameraScannerOpen(false)}

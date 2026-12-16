@@ -230,6 +230,7 @@ import {
   buildPosMainCategoryGroups,
   calculatePosOrderTotals,
   closePosTab,
+  computePosSectionScrollTarget,
   createNewPosTab,
   deriveOrderLifecycleStatus,
   filterPosProductsByCategoryAndQuery,
@@ -8558,3 +8559,88 @@ test('standardized S wholesale codes, customer suffix sync, and C-prefixed cashb
   assert.equal(parsed.rows[1].voucherType, 'receipt');
 });
 
+test('computePosSectionScrollTarget frames product search at top and customer section above bottom bar', () => {
+  // Product section already framed right under sticky header -> no scroll
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: 72,
+      sectionBottom: 600,
+      currentScrollY: 120,
+      viewportHeight: 900,
+      headerHeight: 64,
+      bottomBarReserve: 84,
+      mode: 'product-top',
+    }),
+    null,
+  );
+
+  // Clicking search when page is at top (sectionTop below header) -> aligns under header
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: 220,
+      sectionBottom: 900,
+      currentScrollY: 0,
+      viewportHeight: 900,
+      headerHeight: 64,
+      bottomBarReserve: 84,
+      mode: 'product-top',
+    }),
+    148,
+  );
+
+  // Clicking search after scrolling down into product list / recent orders -> scrolls back up cleanly
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: -400,
+      sectionBottom: 420,
+      currentScrollY: 620,
+      viewportHeight: 900,
+      headerHeight: 64,
+      bottomBarReserve: 84,
+      mode: 'product-top',
+    }),
+    148,
+  );
+
+  // Customer section already cleanly framed between header and sticky bottom bar -> no scroll
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: 180,
+      sectionBottom: 680,
+      currentScrollY: 100,
+      viewportHeight: 900,
+      headerHeight: 64,
+      bottomBarReserve: 84,
+      mode: 'customer-focus',
+    }),
+    null,
+  );
+
+  // Customer section completely below viewport on mobile -> aligns top below header
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: 1050,
+      sectionBottom: 1470,
+      currentScrollY: 0,
+      viewportHeight: 844,
+      headerHeight: 56,
+      bottomBarReserve: 120,
+      mode: 'customer-focus',
+    }),
+    986,
+  );
+
+  // Customer section partially clipped by sticky bottom bar -> shifts just enough to fit above bottom bar
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: 520,
+      sectionBottom: 910,
+      currentScrollY: 0,
+      viewportHeight: 900,
+      headerHeight: 64,
+      bottomBarReserve: 84,
+      mode: 'customer-focus',
+    }),
+    106,
+  );
+});

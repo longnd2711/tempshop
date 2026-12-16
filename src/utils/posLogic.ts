@@ -1333,3 +1333,75 @@ export function resolvePosTabAutoCloseAction(params: {
   return 'save_and_close';
 }
 
+export interface PosViewportScrollParams {
+  sectionTop: number;
+  sectionBottom: number;
+  currentScrollY: number;
+  viewportHeight: number;
+  headerHeight: number;
+  bottomBarReserve: number;
+  mode: 'product-top' | 'customer-focus';
+}
+
+export function computePosSectionScrollTarget(
+  params: PosViewportScrollParams,
+): number | null {
+  const {
+    sectionTop,
+    sectionBottom,
+    currentScrollY,
+    viewportHeight,
+    headerHeight,
+    bottomBarReserve,
+    mode,
+  } = params;
+
+  if (
+    !Number.isFinite(sectionTop) ||
+    !Number.isFinite(sectionBottom) ||
+    !Number.isFinite(currentScrollY) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportHeight <= 0
+  ) {
+    return null;
+  }
+
+  const safeHeader = Math.max(0, headerHeight);
+  const topLimit = safeHeader + 8;
+
+  if (mode === 'product-top') {
+    if (sectionTop >= safeHeader - 8 && sectionTop <= safeHeader + 36) {
+      return null;
+    }
+    return Math.max(0, Math.round(currentScrollY + sectionTop - topLimit));
+  }
+
+  const bottomLimit = Math.max(topLimit + 120, viewportHeight - Math.max(0, bottomBarReserve));
+  const usableHeight = bottomLimit - topLimit;
+  const sectionHeight = Math.max(0, sectionBottom - sectionTop);
+
+  if (
+    sectionTop >= topLimit &&
+    (sectionHeight <= usableHeight
+      ? sectionBottom <= bottomLimit
+      : sectionTop <= topLimit + 36)
+  ) {
+    return null;
+  }
+
+  if (
+    sectionTop < topLimit ||
+    sectionTop >= bottomLimit ||
+    sectionHeight > usableHeight
+  ) {
+    return Math.max(0, Math.round(currentScrollY + sectionTop - topLimit));
+  }
+
+  const maxUpwardShift = Math.max(0, sectionTop - topLimit);
+  const neededShift = sectionBottom - (bottomLimit - 12);
+  const delta = Math.min(maxUpwardShift, neededShift);
+  if (delta <= 4) {
+    return null;
+  }
+  return Math.max(0, Math.round(currentScrollY + delta));
+}
