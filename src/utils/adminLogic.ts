@@ -1269,7 +1269,16 @@ export function normalizePurchasePackOptions(
     const key = `${label.toLowerCase()}__${roundedFactor}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    result.push({ label, factor: roundedFactor });
+    const rawSp = rec.sellingPrice ?? rec.selling_price;
+    const parsedSp =
+      rawSp !== null && rawSp !== undefined && rawSp !== '' ? Number(rawSp) : NaN;
+    const sellingPrice =
+      Number.isFinite(parsedSp) && parsedSp > 0 ? Math.round(parsedSp) : undefined;
+    result.push(
+      sellingPrice !== undefined
+        ? { label, factor: roundedFactor, sellingPrice }
+        : { label, factor: roundedFactor },
+    );
   }
   return result.sort((a, b) => a.factor - b.factor || a.label.localeCompare(b.label, 'vi'));
 }

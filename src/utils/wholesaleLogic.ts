@@ -9,13 +9,19 @@ import type {
   WholesaleDraftTab,
   WholesaleOrderItemDraft,
 } from '../types/shop';
-import { normalizeExtraFees, sumExtraFees } from './adminLogic';
+import {
+  getEffectivePurchasePackOptions,
+  normalizeExtraFees,
+  sumExtraFees,
+} from './adminLogic';
 import { deriveOrderLifecycleStatus } from './posLogic';
 import {
   applyCustomerNameToOrderCode,
+  calculateVndFromPercent,
   formatDateTime24hWithWeekday,
   formatOrderCustomerSlug,
   generateUniqueTimestampCode,
+  parseClampedPercent,
 } from './shopLogic';
 
 export const WHOLESALE_TABS_STORAGE_KEY = 'vpp_huong_long_wholesale_tabs_v1';
@@ -129,11 +135,45 @@ export function resolveTierBaseUnitPrice(
 export function resolveWholesalePackUnitPrice(
   product: Pick<Product, 'id' | 'price'>,
   tier: PriceTierRecord | undefined,
-  conversionFactor: number,
+  packOrFactor: number | { factor: number; sellingPrice?: number | null },
   tierPriceMap: Map<string, number>,
 ): number {
+  const factor =
+    typeof packOrFactor === 'number'
+      ? packOrFactor
+      : Number(packOrFactor?.factor ?? 1);
+  const safeConv = Math.max(0.01, Number(factor) || 1);
+
+  if (tier) {
+    const customKey = `${product.id}::${tier.id}`;
+    if (tierPriceMap.has(customKey)) {
+      const customBasePrice = Math.max(0, Math.round(tierPriceMap.get(customKey) ?? 0));
+      return Math.max(0, Math.round(customBasePrice * safeConv));
+    }
+  }
+
+  const rawPackPrice =
+    typeof packOrFactor === 'object' && packOrFactor !== null
+      ? packOrFactor.sellingPrice
+      : undefined;
+  if (
+    rawPackPrice !== null &&
+    rawPackPrice !== undefined &&
+    Number.isFinite(Number(rawPackPrice)) &&
+    Number(rawPackPrice) > 0
+  ) {
+    const cleanPackPrice = Math.round(Number(rawPackPrice));
+    const pct = tier ? parseClampedPercent(tier.discountPercent) : 0;
+    if (pct > 0) {
+      return Math.max(
+        0,
+        cleanPackPrice - calculateVndFromPercent(cleanPackPrice, pct),
+      );
+    }
+    return cleanPackPrice;
+  }
+
   const { unitPrice } = resolveTierBaseUnitPrice(product, tier, tierPriceMap);
-  const safeConv = Math.max(0.01, Number(conversionFactor) || 1);
   return Math.max(0, Math.round(unitPrice * safeConv));
 }
 
@@ -220,10 +260,19 @@ export function applyPriceTierToWholesaleItems(
   return items.map((item) => {
     const product = productsById.get(item.productId);
     if (!product) return item;
+    const packOptions = getEffectivePurchasePackOptions(product);
+    const matchedPack =
+      packOptions.find(
+        (opt) =>
+          opt.label.trim().toLowerCase() === item.unitLabel.trim().toLowerCase(),
+      ) ??
+      packOptions.find(
+        (opt) => Math.abs(opt.factor - Number(item.conversionFactor)) < 0.01,
+      );
     const nextPrice = resolveWholesalePackUnitPrice(
       product,
       tier,
-      item.conversionFactor,
+      matchedPack ?? item.conversionFactor,
       tierPriceMap,
     );
     const nextDiscountPct = Math.min(100, Math.max(0, Number(item.discountPercent) || 0));

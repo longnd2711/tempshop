@@ -33,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CartItem,
   CategoryNode,
   CheckoutErrors,
   CustomerRecord,
@@ -64,6 +65,7 @@ import {
   buildOrderRecordFromPosTab,
   buildPosMainCategoryGroups,
   calculatePosOrderTotals,
+  changePosItemPack,
   closePosTab,
   computePosSectionScrollTarget,
   createNewPosTab,
@@ -115,14 +117,17 @@ import {
   formatVnNumber,
   formatVnd,
   generateUniqueOrderCode,
+  getEffectiveSellingPackOptions,
   normalizeCategoryKey,
   normalizeCustomerPhoneInput,
   parseClampedPercent,
+  resolveSellingPackOption,
   sanitizeDecimalDraftInput,
   sanitizeIntegerVndInput,
   sanitizePercentDraftInput,
   stripOrderCodeCustomerSuffix,
   validateCheckoutForm,
+  type EffectiveSellingPackOption,
 } from '../utils/shopLogic';
 import { executeSmartOrderPrint } from '../utils/lanPrinter';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
@@ -229,6 +234,7 @@ export function StaffPosPanel({
   const [incompleteOrderQuery, setIncompleteOrderQuery] = useState('');
   const [pendingProduct, setPendingProduct] = useState<Product | null>(null);
   const [pendingVariant, setPendingVariant] = useState<string>('Tiêu chuẩn');
+  const [pendingUnit, setPendingUnit] = useState<string>('');
   const [pendingQtyInput, setPendingQtyInput] = useState<string>('');
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
   const [completingOrderCode, setCompletingOrderCode] = useState<string | null>(
@@ -865,6 +871,7 @@ export function StaffPosPanel({
     variant: string,
     quantity: number,
     trigger: PosPostAddTrigger = 'quick-add',
+    packOption?: EffectiveSellingPackOption,
   ) => {
     if (isPosOrderLocked) {
       setSubmitMessage({
@@ -874,12 +881,14 @@ export function StaffPosPanel({
       return;
     }
     const resolvedVariant = variant.trim() || product.variants[0] || 'Tiêu chuẩn';
+    const resolvedPack = packOption ?? resolveSellingPackOption(product);
     updateActiveTab((tab) => {
       const nextItems = addPosItemToDraft(
         tab.items,
         product,
         resolvedVariant,
         quantity,
+        resolvedPack,
       );
       const nextTotals = calculatePosOrderTotals(
         nextItems,
@@ -912,6 +921,7 @@ export function StaffPosPanel({
     touchActiveTabActivity();
     setPendingProduct(product);
     setPendingVariant(product.variants[0] ?? 'Tiêu chuẩn');
+    setPendingUnit(resolveSellingPackOption(product).label);
     setPendingQtyInput('');
     setScanFeedback(null);
     focusQtyInput();
@@ -977,36 +987,45 @@ export function StaffPosPanel({
 
     // Cách A: Đang highlight / tìm kiếm bằng bàn phím -> Enter thêm +1 ngay và giữ focus ở ô tìm kiếm
     setPendingProduct(null);
+    setPendingUnit('');
     setPendingQtyInput('');
+    const enterPack = resolveSellingPackOption(action.product);
     commitProductToActiveTab(
       action.product,
       action.product.variants[0] ?? 'Tiêu chuẩn',
       1,
       'quick-add',
+      enterPack,
     );
-    setScanFeedback(`Đã thêm nhanh 1 × ${action.product.name} vào đơn.`);
+    setScanFeedback(
+      `Đã thêm nhanh 1 ${enterPack.label} × ${action.product.name} vào đơn.`,
+    );
     setHasArrowNavigatedProducts(false);
     setHighlightedProductIdx(0);
   };
 
   const commitPendingAndClear = (quantity: number) => {
     if (!pendingProduct) return;
+    const activePack = resolveSellingPackOption(pendingProduct, pendingUnit);
     commitProductToActiveTab(
       pendingProduct,
       pendingVariant,
       quantity,
       'commit-pending',
+      activePack,
     );
     setScanFeedback(
-      `Đã thêm ${quantity} × ${pendingProduct.name} vào đơn.`,
+      `Đã thêm ${formatVnNumber(quantity, { maximumFractionDigits: 2 })} ${activePack.label} × ${pendingProduct.name} vào đơn.`,
     );
     setPendingProduct(null);
+    setPendingUnit('');
     setPendingQtyInput('');
   };
 
   const handleQtyChange = (rawValue: string) => {
     if (!pendingProduct) return;
     touchActiveTabActivity();
+    const activePendingPack = resolveSellingPackOption(pendingProduct, pendingUnit);
 
     // Guard against trailing space inserted by some virtual/IME keyboards
     if (rawValue.endsWith(' ')) {
@@ -1018,6 +1037,7 @@ export function StaffPosPanel({
           pendingVariant,
           1,
           'chained-barcode-scan',
+          activePendingPack,
         );
         stageProductForQuantity(analysisBeforeSpace.product);
         return;
@@ -1034,12 +1054,14 @@ export function StaffPosPanel({
         pendingVariant,
         1,
         'chained-barcode-scan',
+        activePendingPack,
       );
       setScanFeedback(
-        `Đã thêm 1 × ${pendingProduct.name} · Đang chờ số lượng cho ${analysis.product.name}`,
+        `Đã thêm 1 ${activePendingPack.label} × ${pendingProduct.name} · Đang chờ số lượng cho ${analysis.product.name}`,
       );
       setPendingProduct(analysis.product);
       setPendingVariant(analysis.product.variants[0] ?? 'Tiêu chuẩn');
+      setPendingUnit(resolveSellingPackOption(analysis.product).label);
       setPendingQtyInput('');
       focusQtyInput();
       return;
@@ -1051,11 +1073,13 @@ export function StaffPosPanel({
         pendingVariant,
         1,
         'switch-to-search',
+        activePendingPack,
       );
       setScanFeedback(
-        `Đã thêm 1 × ${pendingProduct.name} và chuyển sang tìm "${analysis.query.trim()}".`,
+        `Đã thêm 1 ${activePendingPack.label} × ${pendingProduct.name} và chuyển sang tìm "${analysis.query.trim()}".`,
       );
       setPendingProduct(null);
+      setPendingUnit('');
       setPendingQtyInput('');
       setProductQuery(analysis.query);
       return;
@@ -1070,6 +1094,7 @@ export function StaffPosPanel({
     if (e.key === 'Escape') {
       e.preventDefault();
       setPendingProduct(null);
+      setPendingUnit('');
       setPendingQtyInput('');
       focusSearchInput();
       return;
@@ -1079,17 +1104,23 @@ export function StaffPosPanel({
       e.preventDefault();
       const analysis = analyzePosQtyInputChange(pendingQtyInput, products);
       if (analysis.kind === 'barcode-scan') {
+        const activePendingPack = resolveSellingPackOption(
+          pendingProduct,
+          pendingUnit,
+        );
         commitProductToActiveTab(
           pendingProduct,
           pendingVariant,
           1,
           'chained-barcode-scan',
+          activePendingPack,
         );
         setScanFeedback(
-          `Đã thêm 1 × ${pendingProduct.name} · Đang chờ số lượng cho ${analysis.product.name}`,
+          `Đã thêm 1 ${activePendingPack.label} × ${pendingProduct.name} · Đang chờ số lượng cho ${analysis.product.name}`,
         );
         setPendingProduct(analysis.product);
         setPendingVariant(analysis.product.variants[0] ?? 'Tiêu chuẩn');
+        setPendingUnit(resolveSellingPackOption(analysis.product).label);
         setPendingQtyInput('');
         focusQtyInput();
         return;
@@ -1108,6 +1139,7 @@ export function StaffPosPanel({
     productId: string,
     variant: string,
     nextQuantity: number,
+    unit?: string,
   ) => {
     if (isPosOrderLocked) return;
     updateActiveTab((tab) => {
@@ -1116,6 +1148,36 @@ export function StaffPosPanel({
         productId,
         variant,
         nextQuantity,
+        unit,
+      );
+      const nextTotals = calculatePosOrderTotals(
+        nextItems,
+        tab.discountAmount,
+        tab.extraFees,
+      );
+      return {
+        ...tab,
+        items: nextItems,
+        discountAmount: nextTotals.discountAmount,
+        discountPercent: nextTotals.discountPercent,
+      };
+    });
+  };
+
+  const handleChangeLinePack = (item: CartItem, nextUnitLabel: string) => {
+    if (isPosOrderLocked) return;
+    const product = products.find((p) => p.id === item.productId);
+    if (!product) return;
+    updateActiveTab((tab) => {
+      const nextItems = changePosItemPack(
+        tab.items,
+        product,
+        {
+          productId: item.productId,
+          variant: item.variant,
+          unit: item.unit,
+        },
+        nextUnitLabel,
       );
       const nextTotals = calculatePosOrderTotals(
         nextItems,
@@ -2412,7 +2474,14 @@ export function StaffPosPanel({
           </div>
 
           {/* Pending Product -> Fast Quantity / Space / Enter / Next Scan Bar */}
-          {pendingProduct && (
+          {pendingProduct && (() => {
+            const pendingPackOptions = getEffectiveSellingPackOptions(pendingProduct);
+            const activePendingPack = resolveSellingPackOption(
+              pendingProduct,
+              pendingUnit,
+            );
+            const baseUnitLabel = pendingProduct.baseUnit || pendingProduct.unit || 'Cái';
+            return (
             <div
               data-testid="pos-qty-bar"
               className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-2.5"
@@ -2436,15 +2505,22 @@ export function StaffPosPanel({
                     ) : null}{' '}
                     · Giá bán:{' '}
                     <strong className="text-slate-900">
-                      {formatVnd(pendingProduct.price)}
+                      {formatVnd(activePendingPack.sellingPrice)}
                     </strong>
-                    /{pendingProduct.unit}
+                    /{activePendingPack.label}
+                    {activePendingPack.factor !== 1 && (
+                      <span className="text-slate-500">
+                        {' '}
+                        (x{formatVnNumber(activePendingPack.factor, { maximumFractionDigits: 2 })} {baseUnitLabel})
+                      </span>
+                    )}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
                     setPendingProduct(null);
+                    setPendingUnit('');
                     setPendingQtyInput('');
                     focusSearchInput();
                   }}
@@ -2470,6 +2546,30 @@ export function StaffPosPanel({
                       {pendingProduct.variants.map((variant) => (
                         <option key={variant} value={variant}>
                           {variant}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {pendingPackOptions.length > 1 && (
+                  <div className="min-w-[160px]">
+                    <label htmlFor="pos-pending-unit" className="sr-only">
+                      Chọn quy cách bán
+                    </label>
+                    <select
+                      id="pos-pending-unit"
+                      value={activePendingPack.label}
+                      onChange={(e) => setPendingUnit(e.target.value)}
+                      className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-blue-200 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+                    >
+                      {pendingPackOptions.map((opt) => (
+                        <option key={opt.label} value={opt.label}>
+                          {opt.label}
+                          {opt.factor !== 1
+                            ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                            : ''}
+                          {` · ${formatVnd(opt.sellingPrice)}`}
                         </option>
                       ))}
                     </select>
@@ -2516,7 +2616,8 @@ export function StaffPosPanel({
                 </button>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {scanFeedback && (
             <p className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
@@ -2546,6 +2647,9 @@ export function StaffPosPanel({
                   const isKeyboardHighlighted =
                     (productQuery.trim() !== '' || hasArrowNavigatedProducts) &&
                     idx === highlightedProductIdx;
+                  const packOptions = getEffectiveSellingPackOptions(product);
+                  const defaultPack = packOptions[0];
+                  const baseUnitLabel = product.baseUnit || product.unit || 'Cái';
                   return (
                     <div
                       key={product.id}
@@ -2581,7 +2685,8 @@ export function StaffPosPanel({
                               {product.name}
                             </p>
                             <p className="text-[11px] font-mono tabular-nums text-slate-500">
-                              Tồn: {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {product.unit}
+                              Tồn: {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {baseUnitLabel}
+                              {packOptions.length > 1 ? ` · ${packOptions.length} quy cách` : ''}
                             </p>
                           </div>
                           <div className="hidden md:block">
@@ -2592,16 +2697,17 @@ export function StaffPosPanel({
                               <span className="font-mono">{product.sku}</span>
                               {product.barcode ? ` · ${product.barcode}` : ''}
                               {' · '}
-                              Tồn: {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {product.unit}
+                              Tồn: {formatVnNumber(product.stock, { maximumFractionDigits: 2 })} {baseUnitLabel}
+                              {packOptions.length > 1 ? ` · ${packOptions.length} quy cách` : ''}
                             </p>
                           </div>
                         </div>
                         <div className="text-right shrink-0">
                           <p className="text-xs sm:text-sm font-bold text-blue-700 tabular-nums leading-tight">
-                            {formatVnd(product.price)}
+                            {formatVnd(defaultPack.sellingPrice)}
                           </p>
                           <p className="text-[10px] text-slate-500 leading-tight">
-                            /{product.unit}
+                            /{defaultPack.label}
                           </p>
                         </div>
                       </button>
@@ -2612,14 +2718,18 @@ export function StaffPosPanel({
                         onClick={() => {
                           if (isPosOrderLocked) return;
                           setPendingProduct(null);
+                          setPendingUnit('');
                           setPendingQtyInput('');
                           commitProductToActiveTab(
                             product,
                             product.variants[0] ?? 'Tiêu chuẩn',
                             1,
                             'quick-add',
+                            defaultPack,
                           );
-                          setScanFeedback(`Đã thêm nhanh 1 × ${product.name}.`);
+                          setScanFeedback(
+                            `Đã thêm nhanh 1 ${defaultPack.label} × ${product.name}.`,
+                          );
                         }}
                         aria-label={`Thêm nhanh 1 ${product.name}`}
                         title={posEditLockReason ?? 'Thêm nhanh +1'}
@@ -2731,9 +2841,18 @@ export function StaffPosPanel({
               data-testid="pos-cart-items"
               className="divide-y divide-slate-200 max-h-[260px] overflow-y-auto border border-slate-200 rounded-xl"
             >
-              {activeTab.items.map((item) => (
+              {activeTab.items.map((item) => {
+                const matchedProduct = products.find((p) => p.id === item.productId);
+                const packOptions = matchedProduct
+                  ? getEffectiveSellingPackOptions(matchedProduct)
+                  : [];
+                const baseUnitLabel =
+                  matchedProduct?.baseUnit || matchedProduct?.unit || item.unit;
+                const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
+                const qtyDraftKey = `${activeTab.id}::${item.productId}::${item.variant}::${item.unit}`;
+                return (
                 <li
-                  key={`${item.productId}-${item.variant}`}
+                  key={`${item.productId}-${item.variant}-${item.unit}`}
                   className="p-3 flex items-start justify-between gap-2.5"
                 >
                   <div className="min-w-0 flex-1">
@@ -2745,9 +2864,15 @@ export function StaffPosPanel({
                         ? `${item.variant} · `
                         : ''}
                       {formatVnd(item.unitPrice)}/{item.unit}
+                      {conv > 1 && (
+                        <span className="text-slate-400">
+                          {' '}
+                          (x{formatVnNumber(conv, { maximumFractionDigits: 2 })} {baseUnitLabel})
+                        </span>
+                      )}
                     </p>
 
-                    <div className="mt-2 flex items-center gap-1.5">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         disabled={isPosOrderLocked}
@@ -2756,58 +2881,55 @@ export function StaffPosPanel({
                             item.productId,
                             item.variant,
                             item.quantity - 1,
+                            item.unit,
                           )
                         }
-                        aria-label={`Giảm số lượng ${item.name}`}
+                        aria-label={`Giảm số lượng ${item.name} (${item.unit})`}
                         className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <Minus className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
 
-                      {(() => {
-                        const qtyDraftKey = `${activeTab.id}::${item.productId}::${item.variant}`;
-                        return (
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            disabled={isPosOrderLocked}
-                            aria-label={`Số lượng ${item.name}`}
-                            value={lineQtyDraftMap[qtyDraftKey] ?? String(item.quantity)}
-                            onFocus={(e) => e.currentTarget.select()}
-                            onChange={(e) => {
-                              const sanitized = sanitizeDecimalDraftInput(
-                                e.target.value,
-                                { maxDecimals: 2 },
-                              );
-                              setLineQtyDraftMap((prev) => ({
-                                ...prev,
-                                [qtyDraftKey]: sanitized,
-                              }));
-                              const parsed = Number(sanitized);
-                              if (
-                                sanitized !== '' &&
-                                Number.isFinite(parsed) &&
-                                parsed > 0
-                              ) {
-                                handleUpdateLineQty(
-                                  item.productId,
-                                  item.variant,
-                                  parsed,
-                                );
-                              }
-                            }}
-                            onBlur={() => {
-                              setLineQtyDraftMap((prev) => {
-                                if (prev[qtyDraftKey] === undefined) return prev;
-                                const next = { ...prev };
-                                delete next[qtyDraftKey];
-                                return next;
-                              });
-                            }}
-                            className="w-16 h-8 px-2 text-center text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
-                          />
-                        );
-                      })()}
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        disabled={isPosOrderLocked}
+                        aria-label={`Số lượng ${item.name} (${item.unit})`}
+                        value={lineQtyDraftMap[qtyDraftKey] ?? String(item.quantity)}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onChange={(e) => {
+                          const sanitized = sanitizeDecimalDraftInput(
+                            e.target.value,
+                            { maxDecimals: 2 },
+                          );
+                          setLineQtyDraftMap((prev) => ({
+                            ...prev,
+                            [qtyDraftKey]: sanitized,
+                          }));
+                          const parsed = Number(sanitized);
+                          if (
+                            sanitized !== '' &&
+                            Number.isFinite(parsed) &&
+                            parsed > 0
+                          ) {
+                            handleUpdateLineQty(
+                              item.productId,
+                              item.variant,
+                              parsed,
+                              item.unit,
+                            );
+                          }
+                        }}
+                        onBlur={() => {
+                          setLineQtyDraftMap((prev) => {
+                            if (prev[qtyDraftKey] === undefined) return prev;
+                            const next = { ...prev };
+                            delete next[qtyDraftKey];
+                            return next;
+                          });
+                        }}
+                        className="w-16 h-8 px-2 text-center text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                      />
 
                       <button
                         type="button"
@@ -2817,13 +2939,48 @@ export function StaffPosPanel({
                             item.productId,
                             item.variant,
                             item.quantity + 1,
+                            item.unit,
                           )
                         }
-                        aria-label={`Tăng số lượng ${item.name}`}
+                        aria-label={`Tăng số lượng ${item.name} (${item.unit})`}
                         className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
+
+                      {packOptions.length > 1 && (
+                        <select
+                          aria-label={`Đổi quy cách ${item.name} (${item.unit})`}
+                          disabled={isPosOrderLocked}
+                          value={
+                            packOptions.some(
+                              (opt) =>
+                                opt.label.trim().toLowerCase() ===
+                                item.unit.trim().toLowerCase(),
+                            )
+                              ? packOptions.find(
+                                  (opt) =>
+                                    opt.label.trim().toLowerCase() ===
+                                    item.unit.trim().toLowerCase(),
+                                )?.label ?? item.unit
+                              : item.unit
+                          }
+                          onChange={(e) =>
+                            handleChangeLinePack(item, e.target.value)
+                          }
+                          className="h-8 px-2 text-xs font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                          {packOptions.map((opt) => (
+                            <option key={opt.label} value={opt.label}>
+                              {opt.label}
+                              {opt.factor !== 1
+                                ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                                : ''}
+                              {` · ${formatVnd(opt.sellingPrice)}`}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
                   </div>
 
@@ -2832,9 +2989,14 @@ export function StaffPosPanel({
                       type="button"
                       disabled={isPosOrderLocked}
                       onClick={() =>
-                        handleUpdateLineQty(item.productId, item.variant, 0)
+                        handleUpdateLineQty(
+                          item.productId,
+                          item.variant,
+                          0,
+                          item.unit,
+                        )
                       }
-                      aria-label={`Xóa ${item.name} khỏi đơn`}
+                      aria-label={`Xóa ${item.name} (${item.unit}) khỏi đơn`}
                       className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                     >
                       <Trash2 className="w-4 h-4" aria-hidden="true" />
@@ -2844,7 +3006,8 @@ export function StaffPosPanel({
                     </span>
                   </div>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
 

@@ -3,10 +3,15 @@ import { Minus, Package, Pencil, Plus, X } from 'lucide-react';
 import type { Product } from '../types/shop';
 import {
   clampOrderQuantity,
+  formatCleanStockCount,
   formatStockAndOrderedDisplay,
+  formatVnNumber,
   formatVnd,
+  getEffectiveSellingPackOptions,
   MAX_ORDER_QUANTITY,
+  resolveSellingPackOption,
   sanitizeIntegerVndInput,
+  type EffectiveSellingPackOption,
 } from '../utils/shopLogic';
 import { SafeImage } from './SafeImage';
 
@@ -15,7 +20,12 @@ interface ProductModalProps {
   canEditInAdmin?: boolean;
   onEditInAdmin?: (product: Product) => void;
   onClose: () => void;
-  onAddToCart: (product: Product, variant: string, quantity: number) => void;
+  onAddToCart: (
+    product: Product,
+    variant: string,
+    quantity: number,
+    packOption?: EffectiveSellingPackOption,
+  ) => void;
 }
 
 export function ProductModal({
@@ -26,6 +36,7 @@ export function ProductModal({
   onAddToCart,
 }: ProductModalProps) {
   const [selectedVariant, setSelectedVariant] = useState('');
+  const [selectedUnitLabel, setSelectedUnitLabel] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [qtyInput, setQtyInput] = useState('1');
   const [activeImageIdx, setActiveImageIdx] = useState(0);
@@ -33,6 +44,8 @@ export function ProductModal({
   useEffect(() => {
     if (product) {
       setSelectedVariant(product.variants[0] ?? 'Tiêu chuẩn');
+      const packs = getEffectiveSellingPackOptions(product);
+      setSelectedUnitLabel(packs[0]?.label ?? product.unit);
       setQuantity(1);
       setQtyInput('1');
       setActiveImageIdx(0);
@@ -51,6 +64,10 @@ export function ProductModal({
   }, [product, onClose]);
 
   if (!product) return null;
+
+  const packOptions = getEffectiveSellingPackOptions(product);
+  const activePack = resolveSellingPackOption(product, selectedUnitLabel);
+  const baseUnitLabel = product.baseUnit || product.unit || 'Cái';
 
   const galleryImages =
     product.images && product.images.length > 0
@@ -144,18 +161,56 @@ export function ProductModal({
                 {product.name}
               </h3>
 
-              <div className="mt-3 flex items-baseline gap-2">
+              <div className="mt-3 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <span className="text-2xl font-bold text-slate-900 tabular-nums">
-                  {formatVnd(product.price)}
+                  {formatVnd(activePack.sellingPrice)}
                 </span>
-                <span className="text-sm text-slate-500">/ {product.unit}</span>
+                <span className="text-sm text-slate-500">/ {activePack.label}</span>
+                {activePack.factor !== 1 && (
+                  <span className="text-xs text-slate-500">
+                    (1 {activePack.label} ={' '}
+                    {formatVnNumber(activePack.factor, { maximumFractionDigits: 2 })}{' '}
+                    {baseUnitLabel})
+                  </span>
+                )}
               </div>
 
               <p className="mt-3 text-sm text-slate-600 leading-relaxed">
                 {product.notes || product.description}
               </p>
 
-              <div className="mt-5">
+              {packOptions.length > 1 && (
+                <div className="mt-4">
+                  <p className="text-xs font-medium text-slate-700 mb-2">
+                    Chọn quy cách / đơn vị
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {packOptions.map((opt) => {
+                      const active = opt.label === activePack.label;
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => setSelectedUnitLabel(opt.label)}
+                          className={`min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                            active
+                              ? 'border-blue-700 bg-blue-50 text-blue-800'
+                              : 'border-slate-300 bg-white text-slate-700 hover:border-slate-400'
+                          }`}
+                        >
+                          {opt.label}
+                          {opt.factor !== 1
+                            ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                            : ''}
+                          {` · ${formatVnd(opt.sellingPrice)}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-4">
                 <p className="text-xs font-medium text-slate-700 mb-2">
                   Chọn phân loại
                 </p>
@@ -186,11 +241,13 @@ export function ProductModal({
                 <span className="text-xs text-slate-500">
                   Tình trạng:{' '}
                   <strong className="font-medium text-slate-800 tabular-nums">
-                    {formatStockAndOrderedDisplay(
-                      product.stock,
-                      product.unit,
-                      product.orderedQuantity,
-                    )}
+                    {packOptions.length > 1
+                      ? `Còn: ${formatCleanStockCount(product.stock)} ${baseUnitLabel}; Khách đặt: ${formatCleanStockCount(product.orderedQuantity)}`
+                      : formatStockAndOrderedDisplay(
+                          product.stock,
+                          baseUnitLabel,
+                          product.orderedQuantity,
+                        )}
                   </strong>
                 </span>
 
@@ -240,12 +297,12 @@ export function ProductModal({
                     qtyInput.trim() === '' ? quantity : Number(qtyInput),
                     MAX_ORDER_QUANTITY,
                   );
-                  onAddToCart(product, selectedVariant, finalQty);
+                  onAddToCart(product, selectedVariant, finalQty, activePack);
                   onClose();
                 }}
                 className="w-full min-h-[44px] py-2.5 px-4 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
               >
-                Thêm vào giỏ · {formatVnd(product.price * quantity)}
+                Thêm vào giỏ · {formatVnd(activePack.sellingPrice * quantity)}
               </button>
 
               {canEditInAdmin && onEditInAdmin && (

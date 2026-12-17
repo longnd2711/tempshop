@@ -27,6 +27,7 @@ export interface CategoryNode {
 export interface PurchasePackOption {
   label: string;
   factor: number;
+  sellingPrice?: number | null;
 }
 
 export interface Product {

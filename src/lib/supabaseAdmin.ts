@@ -1086,7 +1086,17 @@ export async function upsertAdminProduct(
       .filter(Boolean);
     const cleanedPacks = (input.purchasePackOptions ?? [])
       .filter((p) => p.label.trim() && Number.isFinite(p.factor) && p.factor > 0)
-      .map((p) => ({ label: p.label.trim(), factor: Number(p.factor) }));
+      .map((p) => {
+        const rawSp =
+          p.sellingPrice !== null && p.sellingPrice !== undefined
+            ? Number(p.sellingPrice)
+            : NaN;
+        const cleanSp =
+          Number.isFinite(rawSp) && rawSp > 0 ? Math.round(rawSp) : null;
+        return cleanSp !== null
+          ? { label: p.label.trim(), factor: Number(p.factor), sellingPrice: cleanSp }
+          : { label: p.label.trim(), factor: Number(p.factor) };
+      });
     const normalizedVat =
       input.vatPercent !== null &&
       input.vatPercent !== undefined &&

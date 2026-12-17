@@ -14,4 +14,5 @@ Folder này luôn giữ lại tối đa **3 file `upgrade_schema_XX.sql` mới n
 - `db_creat/upgrade_schema_22.sql`: Siết phân quyền cho role `staff` ở tầng RLS & RPC (chỉ xem đơn/phiếu thu chi của mình trong 7 ngày, khóa sửa/hủy/unpay đơn đã hoàn tất hoặc quá 24h, ẩn `cost_price` qua view `staff_order_items`, và chặn xem/khôi phục `deleted_orders`).
 - `db_creat/upgrade_schema_23.sql`: Bật Supabase Realtime cho 6 bảng (`orders`, `order_items`, `deleted_orders`, `products`, `cash_vouchers`, `customers`) để đồng bộ trạng thái liên tục cho người dùng đã đăng nhập.
 - `db_creat/upgrade_schema_24.sql`: Bổ sung RPC `update_purchase_order(...)` cho phép Manager/Admin sửa đơn nhập hàng và tự động đối soát tồn kho (`stock_movements`), giá vốn/giá bán và phiếu chi tự động (`cash_vouchers`).
+- `db_creat/upgrade_schema_25.sql`: Công khai cột `purchase_pack_options` qua view `public.public_products` để trang bán hàng công khai (Storefront) hiển thị đầy đủ nhiều quy cách và giá bán riêng theo quy cách.
 

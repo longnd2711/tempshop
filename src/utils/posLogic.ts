@@ -9,6 +9,7 @@ import type {
   PaymentMethod,
   PosDraftTab,
   Product,
+  PurchasePackOption,
 } from '../types/shop';
 import {
   applyCustomerNameToOrderCode,
@@ -20,6 +21,8 @@ import {
   generateUniqueOrderCode,
   normalizeCategoryKey,
   normalizeVietnameseText,
+  resolveSellingPackOption,
+  resolveSellingPackUnitPrice,
   searchAndRankProducts,
   sortProductsByNewest,
   type CategorySidebarGroup,
@@ -489,13 +492,34 @@ export function addPosItemToDraft(
   product: Product,
   variant: string,
   quantityInput: number = 1,
+  packOption?: Pick<PurchasePackOption, 'label' | 'factor' | 'sellingPrice'> | null,
 ): CartItem[] {
   const qty = Number(quantityInput);
   if (!Number.isFinite(qty) || qty <= 0) return items;
   const resolvedVariant = variant.trim() || product.variants[0] || 'Tiêu chuẩn';
 
+  const resolvedPack = packOption
+    ? {
+        label: packOption.label.trim() || product.unit || product.baseUnit || 'Cái',
+        factor: Math.max(0.01, Number(packOption.factor) || 1),
+        sellingPrice:
+          packOption.sellingPrice !== null && packOption.sellingPrice !== undefined
+            ? Number(packOption.sellingPrice)
+            : resolveSellingPackUnitPrice(product, packOption),
+      }
+    : resolveSellingPackOption(product);
+
+  const unitLabel = resolvedPack.label;
+  const conversionFactor = Math.max(0.01, Number(resolvedPack.factor) || 1);
+  const unitPrice = Math.max(0, Math.round(resolvedPack.sellingPrice));
+  const baseCost = Math.max(0, Number(product.costPrice) || 0);
+  const costPrice = Math.max(0, Math.round(baseCost * conversionFactor));
+
   const existingIndex = items.findIndex(
-    (item) => item.productId === product.id && item.variant === resolvedVariant,
+    (item) =>
+      item.productId === product.id &&
+      item.variant === resolvedVariant &&
+      (item.unit || '').trim().toLowerCase() === unitLabel.trim().toLowerCase(),
   );
   if (existingIndex >= 0) {
     return items.map((item, idx) =>
@@ -512,10 +536,11 @@ export function addPosItemToDraft(
       sku: product.sku,
       name: product.name,
       categoryLabel: product.categoryLabel || product.category,
-      unit: product.unit,
+      unit: unitLabel,
       variant: resolvedVariant,
-      unitPrice: product.price,
-      costPrice: Math.max(0, Number(product.costPrice) || 0),
+      unitPrice,
+      costPrice,
+      conversionFactor,
       quantity: Number(qty.toFixed(2)),
       image: product.image,
     },
@@ -527,16 +552,73 @@ export function setPosItemQuantity(
   productId: string,
   variant: string,
   quantityInput: number,
+  unit?: string,
 ): CartItem[] {
+  const cleanUnit = unit?.trim().toLowerCase();
+  const matchesTarget = (item: CartItem) =>
+    item.productId === productId &&
+    item.variant === variant &&
+    (cleanUnit === undefined ||
+      (item.unit || '').trim().toLowerCase() === cleanUnit);
+
   const qty = Number(quantityInput);
   if (!Number.isFinite(qty) || qty <= 0) {
-    return items.filter(
-      (item) => !(item.productId === productId && item.variant === variant),
-    );
+    return items.filter((item) => !matchesTarget(item));
   }
   return items.map((item) =>
-    item.productId === productId && item.variant === variant
-      ? { ...item, quantity: Number(qty.toFixed(2)) }
+    matchesTarget(item) ? { ...item, quantity: Number(qty.toFixed(2)) } : item,
+  );
+}
+
+export function changePosItemPack(
+  items: CartItem[],
+  product: Product,
+  target: { productId: string; variant: string; unit: string },
+  nextUnitLabel: string,
+): CartItem[] {
+  const pack = resolveSellingPackOption(product, nextUnitLabel);
+  const targetIdx = items.findIndex(
+    (item) =>
+      item.productId === target.productId &&
+      item.variant === target.variant &&
+      (item.unit || '').trim().toLowerCase() === target.unit.trim().toLowerCase(),
+  );
+  if (targetIdx < 0) return items;
+
+  const targetItem = items[targetIdx];
+  const baseCost = Math.max(0, Number(product.costPrice) || 0);
+  const nextCost = Math.max(0, Math.round(baseCost * pack.factor));
+
+  const duplicateIdx = items.findIndex(
+    (item, idx) =>
+      idx !== targetIdx &&
+      item.productId === target.productId &&
+      item.variant === target.variant &&
+      (item.unit || '').trim().toLowerCase() === pack.label.trim().toLowerCase(),
+  );
+
+  if (duplicateIdx >= 0) {
+    return items
+      .map((item, idx) =>
+        idx === duplicateIdx
+          ? {
+              ...item,
+              quantity: Number((item.quantity + targetItem.quantity).toFixed(2)),
+            }
+          : item,
+      )
+      .filter((_, idx) => idx !== targetIdx);
+  }
+
+  return items.map((item, idx) =>
+    idx === targetIdx
+      ? {
+          ...item,
+          unit: pack.label,
+          conversionFactor: pack.factor,
+          unitPrice: pack.sellingPrice,
+          costPrice: nextCost,
+        }
       : item,
   );
 }
@@ -1298,7 +1380,9 @@ export function hasPosTabUnsavedChanges(
       Number(a.quantity) !== Number(b.quantity) ||
       Math.round(Number(a.unitPrice) || 0) !==
         Math.round(Number(b.unitPrice) || 0) ||
-      (a.unit || '') !== (b.unit || '')
+      (a.unit || '') !== (b.unit || '') ||
+      Math.max(0.01, Number(a.conversionFactor ?? 1) || 1) !==
+        Math.max(0.01, Number(b.conversionFactor ?? 1) || 1)
     ) {
       return true;
     }

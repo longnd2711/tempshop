@@ -21,6 +21,7 @@ import {
   filterAndSortProducts,
   formatVnNumber,
   normalizeCategoryKey,
+  type EffectiveSellingPackOption,
 } from '../utils/shopLogic';
 import { ProductCard } from './ProductCard';
 
@@ -39,9 +40,19 @@ interface CatalogSectionProps {
   sortBy: SortOption;
   onSortChange: (value: SortOption) => void;
   cartItems: CartItem[];
-  onQuickAdd: (product: Product) => void;
-  onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
-  onSetQuantity?: (productId: string, variant: string, quantity: number) => void;
+  onQuickAdd: (product: Product, packOption?: EffectiveSellingPackOption) => void;
+  onUpdateQuantity: (
+    productId: string,
+    variant: string,
+    delta: number,
+    unit?: string,
+  ) => void;
+  onSetQuantity?: (
+    productId: string,
+    variant: string,
+    quantity: number,
+    unit?: string,
+  ) => void;
   onOpenDetail: (product: Product) => void;
   onResetFilters: () => void;
   isLoadingCatalog?: boolean;
@@ -141,14 +152,6 @@ export function CatalogSection({
 
   const visibleProducts = products.slice(0, visibleCount);
   const remainingCount = Math.max(0, products.length - visibleProducts.length);
-
-  const getDefaultCartQty = (product: Product) => {
-    const defaultVariant = product.variants[0] ?? 'Tiêu chuẩn';
-    const found = cartItems.find(
-      (item) => item.productId === product.id && item.variant === defaultVariant,
-    );
-    return found ? found.quantity : 0;
-  };
 
   const isCategorySelected = (nameOrId: string) =>
     normalizeCategoryKey(selectedCategory) === normalizeCategoryKey(nameOrId);
@@ -543,7 +546,7 @@ export function CatalogSection({
                     <ProductCard
                       key={product.id}
                       product={product}
-                      cartQuantity={getDefaultCartQty(product)}
+                      cartItems={cartItems}
                       onQuickAdd={onQuickAdd}
                       onUpdateQuantity={onUpdateQuantity}
                       onSetQuantity={onSetQuantity}

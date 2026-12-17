@@ -32,6 +32,7 @@ import {
   formatVnd,
   generateOrderCode,
   generateUniqueOrderCode,
+  getEffectiveSellingPackOptions,
   getNextDailyOrderSequence,
   getProductActivityTimestamp,
   isProductFeatured,
@@ -44,6 +45,7 @@ import {
   parseRoundedVnd,
   resolveCustomerNameAndPhone,
   resolveMatchingCategory,
+  resolveSellingPackOption,
   sanitizeDecimalDraftInput,
   sanitizeIntegerVndInput,
   sanitizePercentDraftInput,
@@ -236,6 +238,7 @@ import {
   buildOrderRecordFromPosTab,
   buildPosMainCategoryGroups,
   calculatePosOrderTotals,
+  changePosItemPack,
   closePosTab,
   computePosSectionScrollTarget,
   createNewPosTab,
@@ -623,6 +626,20 @@ test('mapSupabaseRowToProduct maps exact Supabase products columns and allows st
     mapped.image,
     'https://drive.google.com/thumbnail?id=FILE123&sz=w800',
   );
+
+  const lowCostMapped = mapSupabaseRowToProduct(
+    {
+      id: 'uuid-low-cost',
+      sku: 'PB-01',
+      name: 'Phong bì trắng',
+      selling_price: 1000,
+      cost_price: 203,
+      stock_quantity: 100,
+    },
+    1,
+  );
+  assert.equal(lowCostMapped.costPrice, 203);
+  assert.equal(lowCostMapped.price, 1000);
 });
 
 test('supabaseOrders validates UUIDs, maps rows, merges, stores, and filters orders cleanly', () => {
@@ -8860,4 +8877,213 @@ test('0.01% precision and 1 VND per-line/total rounding match across POS, Purcha
   assert.equal(wholesaleTotals.orderDiscountAmount, 279);
   assert.equal(wholesaleTotals.total, 33699);
 });
+
+test('multi-pack selling options, custom pack prices, POS/Wholesale pricing, and base stock deduction work end-to-end', () => {
+  const normalizedPacks = normalizePurchasePackOptions(
+    [
+      { label: 'Chiếc', factor: 1 },
+      { label: 'Tập', factor: 100, sellingPrice: 60000 },
+      { label: 'Lô', factor: 500, sellingPrice: 250000 },
+    ],
+    'Chiếc',
+  );
+  assert.deepEqual(normalizedPacks, [
+    { label: 'Chiếc', factor: 1 },
+    { label: 'Tập', factor: 100, sellingPrice: 60000 },
+    { label: 'Lô', factor: 500, sellingPrice: 250000 },
+  ]);
+
+  const envelopeProduct: Product = {
+    ...sampleProducts[0],
+    id: 'env-1',
+    sku: 'PB-01',
+    name: 'Phong bì trắng A4',
+    price: 1000,
+    costPrice: 203,
+    unit: 'Chiếc',
+    baseUnit: 'Chiếc',
+    conversionRate: 1,
+    stock: 1000,
+    purchasePackOptions: normalizedPacks,
+  };
+
+  // Single-unit fallback
+  const singlePackOpts = getEffectiveSellingPackOptions(sampleProducts[0]);
+  assert.deepEqual(singlePackOpts, [
+    {
+      label: 'Quyển',
+      factor: 1,
+      sellingPrice: 12000,
+      hasCustomSellingPrice: false,
+    },
+  ]);
+
+  // Multi-pack options with custom sellingPrice
+  const envPacks = getEffectiveSellingPackOptions(envelopeProduct);
+  assert.deepEqual(envPacks, [
+    {
+      label: 'Chiếc',
+      factor: 1,
+      sellingPrice: 1000,
+      hasCustomSellingPrice: false,
+    },
+    {
+      label: 'Tập',
+      factor: 100,
+      sellingPrice: 60000,
+      hasCustomSellingPrice: true,
+    },
+    {
+      label: 'Lô',
+      factor: 500,
+      sellingPrice: 250000,
+      hasCustomSellingPrice: true,
+    },
+  ]);
+
+  const tapPack = resolveSellingPackOption(envelopeProduct, 'Tập');
+  const loPack = resolveSellingPackOption(envelopeProduct, 'Lô');
+  assert.equal(tapPack.sellingPrice, 60000);
+  assert.equal(loPack.sellingPrice, 250000);
+
+  // POS keeps (productId, variant, unit) distinct and calculates per-pack COGS cleanly
+  let posItems = addPosItemToDraft([], envelopeProduct, 'Tiêu chuẩn', 10);
+  posItems = addPosItemToDraft(posItems, envelopeProduct, 'Tiêu chuẩn', 1, tapPack);
+  assert.equal(posItems.length, 2);
+  assert.equal(posItems[0].unit, 'Chiếc');
+  assert.equal(posItems[0].unitPrice, 1000);
+  assert.equal(posItems[0].conversionFactor, 1);
+  assert.equal(posItems[0].costPrice, 203);
+
+  assert.equal(posItems[1].unit, 'Tập');
+  assert.equal(posItems[1].unitPrice, 60000);
+  assert.equal(posItems[1].conversionFactor, 100);
+  assert.equal(posItems[1].costPrice, 20300);
+
+  // Changing qty scoped by unit leaves the other pack line intact
+  posItems = setPosItemQuantity(posItems, 'env-1', 'Tiêu chuẩn', 2, 'Tập');
+  assert.equal(posItems[0].quantity, 10);
+  assert.equal(posItems[1].quantity, 2);
+
+  // Switching unit merges into existing line when target pack already exists
+  posItems = changePosItemPack(
+    posItems,
+    envelopeProduct,
+    { productId: 'env-1', variant: 'Tiêu chuẩn', unit: 'Chiếc' },
+    'Tập',
+  );
+  assert.equal(posItems.length, 1);
+  assert.equal(posItems[0].unit, 'Tập');
+  assert.equal(posItems[0].quantity, 12);
+
+  // Switching to Lô updates price, factor, and costPrice
+  posItems = changePosItemPack(
+    posItems,
+    envelopeProduct,
+    { productId: 'env-1', variant: 'Tiêu chuẩn', unit: 'Tập' },
+    'Lô',
+  );
+  assert.equal(posItems[0].unit, 'Lô');
+  assert.equal(posItems[0].unitPrice, 250000);
+  assert.equal(posItems[0].conversionFactor, 500);
+  assert.equal(posItems[0].costPrice, 101500);
+
+  // Wholesale pack pricing respects custom sellingPrice + tier discount & explicit tierPriceMap
+  const retailTier = DEFAULT_PRICE_TIERS[0]; // 0%
+  const wholesaleTier = DEFAULT_PRICE_TIERS[1]; // 10%
+  assert.equal(
+    resolveWholesalePackUnitPrice(envelopeProduct, retailTier, tapPack, new Map()),
+    60000,
+  );
+  assert.equal(
+    resolveWholesalePackUnitPrice(envelopeProduct, wholesaleTier, tapPack, new Map()),
+    54000,
+  );
+  assert.equal(
+    resolveWholesalePackUnitPrice(envelopeProduct, wholesaleTier, loPack, new Map()),
+    225000,
+  );
+
+  // Reapplying tier preserves custom pack prices rather than overwriting with linear base*factor
+  const reapplied = applyPriceTierToWholesaleItems(
+    [
+      {
+        id: 'wi-env',
+        productId: 'env-1',
+        sku: 'PB-01',
+        name: 'Phong bì trắng A4',
+        categoryLabel: 'VPP',
+        unitLabel: 'Tập',
+        conversionFactor: 100,
+        variant: 'Tiêu chuẩn',
+        quantity: 2,
+        unitPrice: 90000,
+        discountPercent: 0,
+        discountAmount: 0,
+        costPrice: 203,
+        image: '/img.jpg',
+      },
+    ],
+    new Map([[envelopeProduct.id, envelopeProduct]]),
+    retailTier,
+    new Map(),
+  );
+  assert.equal(reapplied[0].unitPrice, 60000);
+
+  // Stock deduction converts Tap (x100) + Lo (x500) to base units cleanly
+  const stockDelta = calculateOrderBulkStockDelta(
+    [
+      {
+        orderCode: 'DH-ENV-1',
+        createdAt: '01/01/2026',
+        customerName: 'Khách test',
+        phone: '0900000000',
+        address: 'HN',
+        note: '',
+        deliveryMethod: 'delivery',
+        paymentMethod: 'cash',
+        items: [
+          {
+            productId: 'env-1',
+            sku: 'PB-01',
+            name: 'Phong bì trắng A4',
+            categoryLabel: 'VPP',
+            unit: 'Tập',
+            variant: 'Tiêu chuẩn',
+            unitPrice: 60000,
+            costPrice: 20300,
+            quantity: 1,
+            conversionFactor: 100,
+            image: '/img.jpg',
+          },
+          {
+            productId: 'env-1',
+            sku: 'PB-01',
+            name: 'Phong bì trắng A4',
+            categoryLabel: 'VPP',
+            unit: 'Lô',
+            variant: 'Tiêu chuẩn',
+            unitPrice: 250000,
+            costPrice: 101500,
+            quantity: 1,
+            conversionFactor: 500,
+            image: '/img.jpg',
+          },
+        ],
+        subtotal: 310000,
+        shippingFee: 0,
+        total: 310000,
+        status: 'completed',
+        isConfirmed: true,
+        isDelivered: true,
+        isPaid: true,
+      },
+    ],
+    [envelopeProduct],
+  );
+  assert.equal(stockDelta.length, 1);
+  assert.equal(stockDelta[0].productId, 'env-1');
+  assert.equal(stockDelta[0].deltaQty, 600);
+});
+
 

@@ -547,7 +547,7 @@ export function WholesaleExportPanel({
     const packUnitPrice = resolveWholesalePackUnitPrice(
       product,
       activeTier,
-      defaultPack.factor,
+      defaultPack,
       tierPriceMap,
     );
     const defaultVariant = product.variants[0] || 'Tiêu chuẩn';
@@ -666,7 +666,7 @@ export function WholesaleExportPanel({
     const nextPrice = resolveWholesalePackUnitPrice(
       product,
       activeTier,
-      matched.factor,
+      matched,
       tierPriceMap,
     );
     const pct = Math.min(100, Math.max(0, Number(item.discountPercent) || 0));
@@ -1735,20 +1735,32 @@ export function WholesaleExportPanel({
 
                           <td className="py-2.5 px-3">
                             <select
+                              aria-label={`Đơn vị xuất ${item.name}`}
                               value={item.unitLabel}
                               onChange={(e) =>
                                 handleLineUnitChange(item, e.target.value)
                               }
                               className="w-full min-h-[34px] px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
                             >
-                              {packOptions.map((opt) => (
-                                <option key={opt.label} value={opt.label}>
-                                  {opt.label}
-                                  {opt.factor > 1
-                                    ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
-                                    : ''}
-                                </option>
-                              ))}
+                              {packOptions.map((opt) => {
+                                const optPrice = product
+                                  ? resolveWholesalePackUnitPrice(
+                                      product,
+                                      activeTier,
+                                      opt,
+                                      tierPriceMap,
+                                    )
+                                  : item.unitPrice;
+                                return (
+                                  <option key={opt.label} value={opt.label}>
+                                    {opt.label}
+                                    {opt.factor !== 1
+                                      ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                                      : ''}
+                                    {` · ${formatVnd(optPrice)}`}
+                                  </option>
+                                );
+                              })}
                             </select>
                           </td>
 

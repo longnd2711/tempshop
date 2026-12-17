@@ -15,6 +15,7 @@ import type {
   CheckoutFormData,
   CustomerRecord,
   OrderRecord,
+  Product,
   ShopSettings,
 } from '../types/shop';
 import {
@@ -27,6 +28,7 @@ import {
   formatVnNumber,
   formatVnd,
   generateUniqueOrderCode,
+  getEffectiveSellingPackOptions,
   loadSavedGuestCheckout,
   MAX_ORDER_QUANTITY,
   sanitizeIntegerVndInput,
@@ -42,13 +44,30 @@ interface CartDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   items: CartItem[];
+  products?: Product[];
   orders?: OrderRecord[];
   isAuthenticated?: boolean;
   customers?: CustomerRecord[];
   shopSettings?: ShopSettings;
-  onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
-  onSetQuantity: (productId: string, variant: string, quantity: number) => void;
-  onRemoveItem: (productId: string, variant: string) => void;
+  onUpdateQuantity: (
+    productId: string,
+    variant: string,
+    delta: number,
+    unit?: string,
+  ) => void;
+  onSetQuantity: (
+    productId: string,
+    variant: string,
+    quantity: number,
+    unit?: string,
+  ) => void;
+  onRemoveItem: (productId: string, variant: string, unit?: string) => void;
+  onChangeItemUnit?: (
+    productId: string,
+    variant: string,
+    currentUnit: string,
+    nextUnitLabel: string,
+  ) => void;
   onClearCart: () => void;
   onOrderConfirmed: (order: OrderRecord) => void;
 }
@@ -59,8 +78,18 @@ function CartItemQuantityStepper({
   onSetQuantity,
 }: {
   item: CartItem;
-  onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
-  onSetQuantity: (productId: string, variant: string, quantity: number) => void;
+  onUpdateQuantity: (
+    productId: string,
+    variant: string,
+    delta: number,
+    unit?: string,
+  ) => void;
+  onSetQuantity: (
+    productId: string,
+    variant: string,
+    quantity: number,
+    unit?: string,
+  ) => void;
 }) {
   const [qtyInput, setQtyInput] = useState(String(item.quantity));
 
@@ -75,7 +104,7 @@ function CartItemQuantityStepper({
       return;
     }
     const clamped = clampCartQuantity(trimmed, MAX_ORDER_QUANTITY);
-    onSetQuantity(item.productId, item.variant, clamped);
+    onSetQuantity(item.productId, item.variant, clamped, item.unit);
     setQtyInput(String(clamped));
   };
 
@@ -83,8 +112,8 @@ function CartItemQuantityStepper({
     <div className="inline-flex items-center border border-slate-300 rounded-lg">
       <button
         type="button"
-        onClick={() => onUpdateQuantity(item.productId, item.variant, -1)}
-        aria-label={`Giảm số lượng ${item.name}`}
+        onClick={() => onUpdateQuantity(item.productId, item.variant, -1, item.unit)}
+        aria-label={`Giảm số lượng ${item.name} (${item.unit})`}
         className="w-8 h-8 inline-flex items-center justify-center text-slate-700 hover:bg-slate-100 rounded-l-lg cursor-pointer"
       >
         <Minus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -103,7 +132,7 @@ function CartItemQuantityStepper({
             parsed > 0 &&
             parsed <= MAX_ORDER_QUANTITY
           ) {
-            onSetQuantity(item.productId, item.variant, Math.round(parsed));
+            onSetQuantity(item.productId, item.variant, Math.round(parsed), item.unit);
           }
         }}
         onBlur={() => commitTypedQuantity(qtyInput)}
@@ -112,14 +141,14 @@ function CartItemQuantityStepper({
             e.currentTarget.blur();
           }
         }}
-        aria-label={`Nhập số lượng ${item.name}`}
+        aria-label={`Nhập số lượng ${item.name} (${item.unit})`}
         className="w-12 h-8 text-center text-xs font-semibold tabular-nums bg-transparent focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
       />
       <button
         type="button"
         disabled={item.quantity >= MAX_ORDER_QUANTITY}
-        onClick={() => onUpdateQuantity(item.productId, item.variant, 1)}
-        aria-label={`Tăng số lượng ${item.name}`}
+        onClick={() => onUpdateQuantity(item.productId, item.variant, 1, item.unit)}
+        aria-label={`Tăng số lượng ${item.name} (${item.unit})`}
         className="w-8 h-8 inline-flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed rounded-r-lg cursor-pointer"
       >
         <Plus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -164,6 +193,7 @@ export function CartDrawer({
   isOpen,
   onClose,
   items,
+  products = [],
   orders = [],
   isAuthenticated = false,
   customers = [],
@@ -171,6 +201,7 @@ export function CartDrawer({
   onUpdateQuantity,
   onSetQuantity,
   onRemoveItem,
+  onChangeItemUnit,
   onClearCart,
   onOrderConfirmed,
 }: CartDrawerProps) {
@@ -531,13 +562,15 @@ export function CartDrawer({
                 <ul className="divide-y divide-slate-100">
                   {confirmedOrder.items.map((item) => (
                     <li
-                      key={`${item.productId}-${item.variant}`}
+                      key={`${item.productId}-${item.variant}-${item.unit}`}
                       className="px-4 py-3 flex items-center justify-between gap-3 text-sm"
                     >
                       <div>
                         <p className="font-medium text-slate-900">{item.name}</p>
                         <p className="text-xs text-slate-500">
-                          {item.variant} · SL: {formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}
+                          {item.variant} · SL:{' '}
+                          {formatVnNumber(item.quantity, { maximumFractionDigits: 2 })}{' '}
+                          {item.unit}
                         </p>
                       </div>
                       <span className="font-semibold text-slate-900 tabular-nums shrink-0">
@@ -616,9 +649,19 @@ export function CartDrawer({
           ) : (
             <div className="space-y-6">
               <ul className="divide-y divide-slate-200 border-t border-b border-slate-200">
-                {items.map((item) => (
+                {items.map((item) => {
+                  const matchedProduct = products.find(
+                    (p) => p.id === item.productId,
+                  );
+                  const packOptions = matchedProduct
+                    ? getEffectiveSellingPackOptions(matchedProduct)
+                    : [];
+                  const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
+                  const baseUnitLabel =
+                    matchedProduct?.baseUnit || matchedProduct?.unit || item.unit;
+                  return (
                   <li
-                    key={`${item.productId}-${item.variant}`}
+                    key={`${item.productId}-${item.variant}-${item.unit}`}
                     className="py-4 flex gap-3.5 items-start"
                   >
                     <div className="w-16 h-16 rounded-lg overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
@@ -637,8 +680,10 @@ export function CartDrawer({
                         </p>
                         <button
                           type="button"
-                          onClick={() => onRemoveItem(item.productId, item.variant)}
-                          aria-label={`Xóa ${item.name} khỏi giỏ`}
+                          onClick={() =>
+                            onRemoveItem(item.productId, item.variant, item.unit)
+                          }
+                          aria-label={`Xóa ${item.name} (${item.unit}) khỏi giỏ`}
                           className="p-1 text-slate-400 hover:text-red-600 rounded transition-colors cursor-pointer shrink-0"
                         >
                           <Trash2 className="w-4 h-4" aria-hidden="true" />
@@ -646,16 +691,56 @@ export function CartDrawer({
                       </div>
 
                       <p className="mt-0.5 text-xs text-slate-500">
-                        {item.variant} · {formatVnd(item.unitPrice)}
-                        {isAuthenticated ? ` / ${item.unit}` : ''}
+                        {item.variant} · {formatVnd(item.unitPrice)} / {item.unit}
+                        {conv > 1 && (
+                          <span className="text-slate-400">
+                            {' '}
+                            (x{formatVnNumber(conv, { maximumFractionDigits: 2 })}{' '}
+                            {baseUnitLabel})
+                          </span>
+                        )}
                       </p>
 
-                      <div className="mt-2.5 flex items-center justify-between gap-3">
-                        <CartItemQuantityStepper
-                          item={item}
-                          onUpdateQuantity={onUpdateQuantity}
-                          onSetQuantity={onSetQuantity}
-                        />
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <CartItemQuantityStepper
+                            item={item}
+                            onUpdateQuantity={onUpdateQuantity}
+                            onSetQuantity={onSetQuantity}
+                          />
+
+                          {packOptions.length > 1 && onChangeItemUnit && (
+                            <select
+                              aria-label={`Đổi quy cách ${item.name} (${item.unit})`}
+                              value={
+                                packOptions.find(
+                                  (opt) =>
+                                    opt.label.trim().toLowerCase() ===
+                                    item.unit.trim().toLowerCase(),
+                                )?.label ?? item.unit
+                              }
+                              onChange={(e) =>
+                                onChangeItemUnit(
+                                  item.productId,
+                                  item.variant,
+                                  item.unit,
+                                  e.target.value,
+                                )
+                              }
+                              className="h-8 px-2 text-xs font-medium bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+                            >
+                              {packOptions.map((opt) => (
+                                <option key={opt.label} value={opt.label}>
+                                  {opt.label}
+                                  {opt.factor !== 1
+                                    ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                                    : ''}
+                                  {` · ${formatVnd(opt.sellingPrice)}`}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
 
                         <span className="text-sm font-semibold text-slate-900 tabular-nums">
                           {formatVnd(item.unitPrice * item.quantity)}
@@ -663,7 +748,8 @@ export function CartDrawer({
                       </div>
                     </div>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
 
               <form

@@ -7,6 +7,7 @@ import type {
   DeliveryMethod,
   OrderRecord,
   Product,
+  PurchasePackOption,
   SortOption,
 } from '../types/shop';
 
@@ -1768,4 +1769,156 @@ export function formatDisplayDateTime(
   }
   return cleanFallback;
 }
+
+export interface EffectiveSellingPackOption {
+  label: string;
+  factor: number;
+  sellingPrice: number;
+  hasCustomSellingPrice: boolean;
+}
+
+export function getEffectiveSellingPackOptions(
+  product: Pick<
+    Product,
+    'price' | 'baseUnit' | 'unit' | 'conversionRate' | 'purchasePackOptions'
+  >,
+): EffectiveSellingPackOption[] {
+  const basePrice = Math.max(0, Math.round(Number(product.price) || 0));
+  const baseLabel = product.baseUnit?.trim() || product.unit?.trim() || 'Cái';
+  const configuredRaw = Array.isArray(product.purchasePackOptions)
+    ? product.purchasePackOptions
+    : [];
+
+  if (configuredRaw.length > 0) {
+    const seen = new Set<string>();
+    const normalized: EffectiveSellingPackOption[] = [];
+    for (const entry of configuredRaw) {
+      if (!entry || typeof entry !== 'object') continue;
+      const factor = Number(entry.factor);
+      if (!Number.isFinite(factor) || factor <= 0) continue;
+      const roundedFactor = Number(factor.toFixed(2));
+      const label =
+        typeof entry.label === 'string' && entry.label.trim()
+          ? entry.label.trim()
+          : baseLabel;
+      const key = `${label.toLowerCase()}__${roundedFactor}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const rec = entry as PurchasePackOption & { selling_price?: unknown };
+      const rawCustom = rec.sellingPrice ?? rec.selling_price;
+      const parsedCustom =
+        rawCustom !== null && rawCustom !== undefined && rawCustom !== ''
+          ? Number(rawCustom)
+          : NaN;
+      const hasCustom = Number.isFinite(parsedCustom) && parsedCustom > 0;
+      const resolvedPrice = hasCustom
+        ? Math.round(parsedCustom)
+        : roundedFactor === 1
+          ? basePrice
+          : Math.max(0, Math.round(basePrice * roundedFactor));
+
+      normalized.push({
+        label,
+        factor: roundedFactor,
+        sellingPrice: resolvedPrice,
+        hasCustomSellingPrice: hasCustom,
+      });
+    }
+    if (normalized.length > 0) {
+      return normalized.sort(
+        (a, b) => a.factor - b.factor || a.label.localeCompare(b.label, 'vi'),
+      );
+    }
+  }
+
+  const conv = Number(product.conversionRate ?? 1);
+  const packLabel = product.unit?.trim();
+  if (
+    Number.isFinite(conv) &&
+    conv > 1 &&
+    packLabel &&
+    packLabel !== baseLabel
+  ) {
+    const cleanConv = Number(conv.toFixed(2));
+    return [
+      {
+        label: baseLabel,
+        factor: 1,
+        sellingPrice: basePrice,
+        hasCustomSellingPrice: false,
+      },
+      {
+        label: packLabel,
+        factor: cleanConv,
+        sellingPrice: Math.max(0, Math.round(basePrice * cleanConv)),
+        hasCustomSellingPrice: false,
+      },
+    ];
+  }
+
+  const singleLabel = packLabel || baseLabel;
+  return [
+    {
+      label: singleLabel,
+      factor: 1,
+      sellingPrice: basePrice,
+      hasCustomSellingPrice: false,
+    },
+  ];
+}
+
+export function resolveSellingPackOption(
+  product: Pick<
+    Product,
+    'price' | 'baseUnit' | 'unit' | 'conversionRate' | 'purchasePackOptions'
+  >,
+  preferredUnitLabel?: string | null,
+  preferredFactor?: number | null,
+): EffectiveSellingPackOption {
+  const options = getEffectiveSellingPackOptions(product);
+  const cleanLabel = (preferredUnitLabel ?? '').trim().toLowerCase();
+  if (cleanLabel) {
+    const exactMatch = options.find(
+      (opt) => opt.label.trim().toLowerCase() === cleanLabel,
+    );
+    if (exactMatch) return exactMatch;
+  }
+  if (
+    preferredFactor !== null &&
+    preferredFactor !== undefined &&
+    Number.isFinite(Number(preferredFactor)) &&
+    Number(preferredFactor) > 0
+  ) {
+    const cleanFac = Number(Number(preferredFactor).toFixed(2));
+    const factorMatch = options.find(
+      (opt) => Math.abs(opt.factor - cleanFac) < 0.01,
+    );
+    if (factorMatch) return factorMatch;
+  }
+  return options[0];
+}
+
+export function resolveSellingPackUnitPrice(
+  product: Pick<
+    Product,
+    'price' | 'baseUnit' | 'unit' | 'conversionRate' | 'purchasePackOptions'
+  >,
+  pack?: Pick<PurchasePackOption, 'label' | 'factor' | 'sellingPrice'> | null,
+): number {
+  const basePrice = Math.max(0, Math.round(Number(product.price) || 0));
+  if (!pack) return basePrice;
+  const rawCustom = pack.sellingPrice;
+  if (
+    rawCustom !== null &&
+    rawCustom !== undefined &&
+    Number.isFinite(Number(rawCustom)) &&
+    Number(rawCustom) > 0
+  ) {
+    return Math.round(Number(rawCustom));
+  }
+  const factor = Math.max(0.01, Number(pack.factor) || 1);
+  return factor === 1 ? basePrice : Math.max(0, Math.round(basePrice * factor));
+}
+
 

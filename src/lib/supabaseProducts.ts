@@ -139,7 +139,7 @@ export function mapSupabaseRowToProduct(
   const price = normalizeVndPrice(row.selling_price ?? row.price ?? 0);
   const rawCostPrice = parseOptionalNumber(row.cost_price);
   const costPrice =
-    rawCostPrice !== undefined ? normalizeVndPrice(rawCostPrice) : undefined;
+    rawCostPrice !== undefined ? Math.max(0, Math.round(rawCostPrice)) : undefined;
   const rawStockValue = row.stock_quantity ?? row.stock ?? row.quantity;
   const rawStockQuantity =
     rawStockValue === null || rawStockValue === undefined || rawStockValue === ''

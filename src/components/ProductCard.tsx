@@ -1,33 +1,84 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
-import type { Product } from '../types/shop';
+import type { CartItem, Product } from '../types/shop';
 import {
   clampCartQuantity,
+  formatCleanStockCount,
   formatStockAndOrderedDisplay,
+  formatVnNumber,
   formatVnd,
+  getEffectiveSellingPackOptions,
   MAX_ORDER_QUANTITY,
+  resolveSellingPackOption,
   sanitizeIntegerVndInput,
+  type EffectiveSellingPackOption,
 } from '../utils/shopLogic';
 import { SafeImage } from './SafeImage';
 
 interface ProductCardProps {
   product: Product;
-  cartQuantity: number;
-  onQuickAdd: (product: Product) => void;
-  onUpdateQuantity: (productId: string, variant: string, delta: number) => void;
-  onSetQuantity?: (productId: string, variant: string, quantity: number) => void;
+  cartItems: CartItem[];
+  onQuickAdd: (product: Product, packOption?: EffectiveSellingPackOption) => void;
+  onUpdateQuantity: (
+    productId: string,
+    variant: string,
+    delta: number,
+    unit?: string,
+  ) => void;
+  onSetQuantity?: (
+    productId: string,
+    variant: string,
+    quantity: number,
+    unit?: string,
+  ) => void;
   onOpenDetail: (product: Product) => void;
 }
 
 export function ProductCard({
   product,
-  cartQuantity,
+  cartItems,
   onQuickAdd,
   onUpdateQuantity,
   onSetQuantity,
   onOpenDetail,
 }: ProductCardProps) {
   const defaultVariant = product.variants[0] ?? 'Tiêu chuẩn';
+  const packOptions = useMemo(
+    () => getEffectiveSellingPackOptions(product),
+    [product],
+  );
+  const [selectedUnitLabel, setSelectedUnitLabel] = useState(
+    () => packOptions[0]?.label ?? product.unit,
+  );
+
+  useEffect(() => {
+    if (
+      !packOptions.some(
+        (opt) =>
+          opt.label.trim().toLowerCase() ===
+          selectedUnitLabel.trim().toLowerCase(),
+      )
+    ) {
+      setSelectedUnitLabel(packOptions[0]?.label ?? product.unit);
+    }
+  }, [packOptions, product.unit, selectedUnitLabel]);
+
+  const activePack = useMemo(
+    () => resolveSellingPackOption(product, selectedUnitLabel),
+    [product, selectedUnitLabel],
+  );
+
+  const cartQuantity = useMemo(() => {
+    const targetUnit = activePack.label.trim().toLowerCase();
+    const found = cartItems.find(
+      (item) =>
+        item.productId === product.id &&
+        item.variant === defaultVariant &&
+        item.unit.trim().toLowerCase() === targetUnit,
+    );
+    return found ? found.quantity : 0;
+  }, [activePack.label, cartItems, defaultVariant, product.id]);
+
   const [qtyInput, setQtyInput] = useState(String(cartQuantity));
 
   useEffect(() => {
@@ -42,9 +93,14 @@ export function ProductCard({
     }
     const clamped = clampCartQuantity(trimmed, MAX_ORDER_QUANTITY);
     if (onSetQuantity) {
-      onSetQuantity(product.id, defaultVariant, clamped);
+      onSetQuantity(product.id, defaultVariant, clamped, activePack.label);
     } else {
-      onUpdateQuantity(product.id, defaultVariant, clamped - cartQuantity);
+      onUpdateQuantity(
+        product.id,
+        defaultVariant,
+        clamped - cartQuantity,
+        activePack.label,
+      );
     }
     setQtyInput(String(clamped));
   };
@@ -102,7 +158,12 @@ export function ProductCard({
         <div className="mt-auto pt-2.5 flex flex-col gap-2 border-t border-slate-100">
           <div className="flex items-baseline justify-between gap-2">
             <p className="text-sm sm:text-[15px] font-bold text-slate-900 tabular-nums leading-tight">
-              {formatVnd(product.price)}
+              {formatVnd(activePack.sellingPrice)}
+              {(packOptions.length > 1 || activePack.factor !== 1) && (
+                <span className="text-[11px] font-normal text-slate-500">
+                  /{activePack.label}
+                </span>
+              )}
             </p>
             {(product.featuredTag ||
               product.isFeatured ||
@@ -113,13 +174,34 @@ export function ProductCard({
             )}
           </div>
 
-          <p className="text-[11px] text-slate-500 tabular-nums truncate -mt-1">
-            {formatStockAndOrderedDisplay(
-              product.stock,
-              product.unit,
-              product.orderedQuantity,
-            )}
+          <p className="text-[11px] text-slate-500 tabular-nums leading-snug -mt-1">
+            {packOptions.length > 1
+              ? `Còn: ${formatCleanStockCount(product.stock)} ${product.baseUnit || product.unit}; Khách đặt: ${formatCleanStockCount(product.orderedQuantity)}`
+              : formatStockAndOrderedDisplay(
+                  product.stock,
+                  product.baseUnit || product.unit,
+                  product.orderedQuantity,
+                )}
           </p>
+
+          {packOptions.length > 1 && (
+            <select
+              aria-label={`Chọn quy cách ${product.name}`}
+              value={activePack.label}
+              onChange={(e) => setSelectedUnitLabel(e.target.value)}
+              className="w-full min-h-[34px] px-1.5 py-1 text-[11px] font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer"
+            >
+              {packOptions.map((opt) => (
+                <option key={opt.label} value={opt.label}>
+                  {opt.label}
+                  {opt.factor !== 1
+                    ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                    : ''}
+                  {` · ${formatVnd(opt.sellingPrice)}`}
+                </option>
+              ))}
+            </select>
+          )}
 
           {cartQuantity > 0 ? (
             <div
@@ -128,7 +210,14 @@ export function ProductCard({
             >
               <button
                 type="button"
-                onClick={() => onUpdateQuantity(product.id, defaultVariant, -1)}
+                onClick={() =>
+                  onUpdateQuantity(
+                    product.id,
+                    defaultVariant,
+                    -1,
+                    activePack.label,
+                  )
+                }
                 aria-label={`Giảm số lượng ${product.name}`}
                 className="w-9 h-full inline-flex items-center justify-center text-blue-800 hover:bg-blue-100 rounded-l-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-700 cursor-pointer shrink-0"
               >
@@ -150,12 +239,18 @@ export function ProductCard({
                   ) {
                     const rounded = Math.round(parsed);
                     if (onSetQuantity) {
-                      onSetQuantity(product.id, defaultVariant, rounded);
+                      onSetQuantity(
+                        product.id,
+                        defaultVariant,
+                        rounded,
+                        activePack.label,
+                      );
                     } else {
                       onUpdateQuantity(
                         product.id,
                         defaultVariant,
                         rounded - cartQuantity,
+                        activePack.label,
                       );
                     }
                   }
@@ -172,7 +267,14 @@ export function ProductCard({
               <button
                 type="button"
                 disabled={cartQuantity >= MAX_ORDER_QUANTITY}
-                onClick={() => onUpdateQuantity(product.id, defaultVariant, 1)}
+                onClick={() =>
+                  onUpdateQuantity(
+                    product.id,
+                    defaultVariant,
+                    1,
+                    activePack.label,
+                  )
+                }
                 aria-label={`Tăng số lượng ${product.name}`}
                 className="w-9 h-full inline-flex items-center justify-center text-blue-800 hover:bg-blue-100 disabled:opacity-40 disabled:cursor-not-allowed rounded-r-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-700 cursor-pointer shrink-0"
               >
@@ -182,7 +284,7 @@ export function ProductCard({
           ) : (
             <button
               type="button"
-              onClick={() => onQuickAdd(product)}
+              onClick={() => onQuickAdd(product, activePack)}
               aria-label={`Thêm ${product.name} vào giỏ hàng`}
               className="w-full inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-[36px] px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 cursor-pointer"
             >

@@ -120,7 +120,7 @@ interface ProductFormState {
   unit: string;
   conversionRate: string;
   allowSinglePiece: boolean;
-  packRows: Array<{ label: string; factor: string }>;
+  packRows: Array<{ label: string; factor: string; sellingPrice: string }>;
   variantsText: string;
   imageUrlsText: string;
   notes: string;
@@ -599,7 +599,7 @@ export function ProductsAdminPanel({
           : [];
     const configuredPacks = product.purchasePackOptions;
     let allowSinglePiece = true;
-    let packRows: Array<{ label: string; factor: string }> = [];
+    let packRows: Array<{ label: string; factor: string; sellingPrice: string }> = [];
 
     if (Array.isArray(configuredPacks) && configuredPacks.length > 0) {
       allowSinglePiece = configuredPacks.some((opt) => Number(opt.factor) === 1);
@@ -608,6 +608,12 @@ export function ProductsAdminPanel({
         .map((opt) => ({
           label: opt.label,
           factor: String(opt.factor),
+          sellingPrice:
+            opt.sellingPrice !== null &&
+            opt.sellingPrice !== undefined &&
+            Number(opt.sellingPrice) > 0
+              ? String(Math.round(Number(opt.sellingPrice)))
+              : '',
         }));
     } else if (
       (product.conversionRate ?? 1) > 1 &&
@@ -618,6 +624,7 @@ export function ProductsAdminPanel({
         {
           label: product.unit,
           factor: String(product.conversionRate),
+          sellingPrice: '',
         },
       ];
     }
@@ -730,7 +737,13 @@ export function ProductsAdminPanel({
         const lbl = row.label.trim();
         const fac = Number(String(row.factor).replace(',', '.'));
         if (lbl && Number.isFinite(fac) && fac > 0) {
-          rawPackOptions.push({ label: lbl, factor: Math.round(fac * 100) / 100 });
+          const spTrimmed = row.sellingPrice.trim();
+          const parsedSp = spTrimmed ? parseRoundedVnd(spTrimmed) : 0;
+          rawPackOptions.push(
+            parsedSp > 0
+              ? { label: lbl, factor: Math.round(fac * 100) / 100, sellingPrice: parsedSp }
+              : { label: lbl, factor: Math.round(fac * 100) / 100 },
+          );
         }
       }
       const normalizedPackOptions = normalizePurchasePackOptions(
@@ -1686,6 +1699,26 @@ export function ProductsAdminPanel({
                                   product.conversionRate > 1
                                     ? ` (1 ${product.unit} = ${formatVnNumber(product.conversionRate, { maximumFractionDigits: 2 })} ${baseUnitLabel})`
                                     : ''}
+                                  {Array.isArray(product.purchasePackOptions) &&
+                                  product.purchasePackOptions.some(
+                                    (opt) =>
+                                      opt.factor !== 1 &&
+                                      opt.sellingPrice !== null &&
+                                      opt.sellingPrice !== undefined &&
+                                      Number(opt.sellingPrice) > 0,
+                                  )
+                                    ? ` · Quy cách: ${product.purchasePackOptions
+                                        .filter((opt) => opt.factor !== 1)
+                                        .map(
+                                          (opt) =>
+                                            `${opt.label} (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })}${
+                                              opt.sellingPrice && Number(opt.sellingPrice) > 0
+                                                ? ` · ${formatVnd(Number(opt.sellingPrice))}`
+                                                : ''
+                                            })`,
+                                        )
+                                        .join(', ')}`
+                                    : ''}
                                   {formatVariantsInput(product.variants)
                                     ? ` · Phân loại: ${formatVariantsInput(product.variants)}`
                                     : ''}
@@ -2394,10 +2427,10 @@ export function ProductsAdminPanel({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-semibold text-slate-800">
-                      Quy cách nhập mua theo lô
+                      Quy cách đóng gói (nhập mua &amp; bán hàng)
                     </p>
                     <p className="text-[11px] text-slate-500">
-                      Dùng cho phiếu nhập hàng &amp; tính gợi ý chọn hàng cần nhập.
+                      Dùng cho phiếu nhập, bán lẻ POS, bán buôn &amp; trang cửa hàng. Để trống giá bán nếu tự tính = Giá bán lẻ × Quy đổi.
                     </p>
                   </div>
                   <button
@@ -2405,13 +2438,16 @@ export function ProductsAdminPanel({
                     onClick={() =>
                       setProductForm((prev) => ({
                         ...prev,
-                        packRows: [...prev.packRows, { label: '', factor: '' }],
+                        packRows: [
+                          ...prev.packRows,
+                          { label: '', factor: '', sellingPrice: '' },
+                        ],
                       }))
                     }
                     className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded-lg cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Thêm quy cách lô</span>
+                    <span>Thêm quy cách</span>
                   </button>
                 </div>
 
@@ -2428,69 +2464,112 @@ export function ProductsAdminPanel({
                     className="w-4 h-4 rounded border-slate-300 text-blue-700"
                   />
                   <span>
-                    Cho phép nhập lẻ từng {productForm.baseUnit.trim() || 'cái'} (x1)
+                    Cho phép nhập &amp; bán lẻ từng {productForm.baseUnit.trim() || 'cái'} (x1)
                   </span>
                 </label>
 
                 {productForm.packRows.length > 0 && (
                   <div className="space-y-2">
-                    {productForm.packRows.map((row, idx) => (
-                      <div
-                        key={`pack-row-${idx}`}
-                        className="flex items-center gap-2"
-                      >
-                        <input
-                          type="text"
-                          value={row.label}
-                          onChange={(e) =>
-                            setProductForm((prev) => ({
-                              ...prev,
-                              packRows: prev.packRows.map((r, i) =>
-                                i === idx ? { ...r, label: e.target.value } : r,
-                              ),
-                            }))
-                          }
-                          placeholder="Tên lô (VD: Hộp, Thùng)"
-                          className="flex-1 min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-                        />
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          value={row.factor}
-                          onChange={(e) =>
-                            setProductForm((prev) => ({
-                              ...prev,
-                              packRows: prev.packRows.map((r, i) =>
-                                i === idx
-                                  ? {
-                                      ...r,
-                                      factor: sanitizeDecimalDraftInput(
-                                        e.target.value,
-                                        { maxDecimals: 2 },
-                                      ),
-                                    }
-                                  : r,
-                              ),
-                            }))
-                          }
-                          placeholder="Số lượng quy đổi (VD: 20)"
-                          className="w-36 min-h-[36px] px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setProductForm((prev) => ({
-                              ...prev,
-                              packRows: prev.packRows.filter((_, i) => i !== idx),
-                            }))
-                          }
-                          aria-label="Xóa quy cách nhập"
-                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                    <div className="hidden sm:grid sm:grid-cols-[1fr_7.5rem_9.5rem_2rem] gap-2 px-0.5 text-[11px] font-medium text-slate-500">
+                      <span>Tên quy cách</span>
+                      <span>Quy đổi ({productForm.baseUnit.trim() || 'ĐVT'})</span>
+                      <span>Giá bán riêng (VNĐ)</span>
+                      <span />
+                    </div>
+                    {productForm.packRows.map((row, idx) => {
+                      const rowFactor = Number(String(row.factor).replace(',', '.'));
+                      const baseSell = parseRoundedVnd(productForm.sellingPrice);
+                      const autoPackPrice =
+                        Number.isFinite(rowFactor) && rowFactor > 0 && baseSell > 0
+                          ? Math.round(baseSell * rowFactor)
+                          : 0;
+                      return (
+                        <div
+                          key={`pack-row-${idx}`}
+                          className="grid grid-cols-1 sm:grid-cols-[1fr_7.5rem_9.5rem_2rem] items-center gap-2"
                         >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
+                          <input
+                            type="text"
+                            value={row.label}
+                            onChange={(e) =>
+                              setProductForm((prev) => ({
+                                ...prev,
+                                packRows: prev.packRows.map((r, i) =>
+                                  i === idx ? { ...r, label: e.target.value } : r,
+                                ),
+                              }))
+                            }
+                            placeholder="Tên lô (VD: Tập, Lô, Hộp)"
+                            aria-label={`Tên quy cách dòng ${idx + 1}`}
+                            className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={row.factor}
+                            onChange={(e) =>
+                              setProductForm((prev) => ({
+                                ...prev,
+                                packRows: prev.packRows.map((r, i) =>
+                                  i === idx
+                                    ? {
+                                        ...r,
+                                        factor: sanitizeDecimalDraftInput(
+                                          e.target.value,
+                                          { maxDecimals: 2 },
+                                        ),
+                                      }
+                                    : r,
+                                ),
+                              }))
+                            }
+                            placeholder="Quy đổi (VD: 100)"
+                            aria-label={`Hệ số quy đổi dòng ${idx + 1}`}
+                            className="w-full min-h-[36px] px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                          />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={row.sellingPrice}
+                            onChange={(e) =>
+                              setProductForm((prev) => ({
+                                ...prev,
+                                packRows: prev.packRows.map((r, i) =>
+                                  i === idx
+                                    ? {
+                                        ...r,
+                                        sellingPrice: sanitizeIntegerVndInput(
+                                          e.target.value,
+                                        ),
+                                      }
+                                    : r,
+                                ),
+                              }))
+                            }
+                            placeholder={
+                              autoPackPrice > 0
+                                ? `Tự tính: ${formatVnNumber(autoPackPrice, { maximumFractionDigits: 0 })}`
+                                : 'Giá bán (tùy chọn)'
+                            }
+                            aria-label={`Giá bán quy cách dòng ${idx + 1}`}
+                            className="w-full min-h-[36px] px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setProductForm((prev) => ({
+                                ...prev,
+                                packRows: prev.packRows.filter((_, i) => i !== idx),
+                              }))
+                            }
+                            aria-label="Xóa quy cách"
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer justify-self-end sm:justify-self-center"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

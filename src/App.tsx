@@ -111,6 +111,8 @@ import {
   formatVnd,
   MAX_ORDER_QUANTITY,
   resolveMatchingCategory,
+  resolveSellingPackOption,
+  type EffectiveSellingPackOption,
 } from './utils/shopLogic';
 
 const CART_STORAGE_KEY = 'tiem_an_nhien_cart_v1';
@@ -735,12 +737,22 @@ export default function App() {
     [cartItems],
   );
 
-  const addToCart = (product: Product, variant: string, quantity: number) => {
+  const addToCart = (
+    product: Product,
+    variant: string,
+    quantity: number,
+    packOption?: EffectiveSellingPackOption,
+  ) => {
     if (quantity <= 0) return;
     const safeAdd = clampOrderQuantity(quantity, MAX_ORDER_QUANTITY);
+    const resolvedPack = packOption ?? resolveSellingPackOption(product);
+    const normalizedPackUnit = resolvedPack.label.trim().toLowerCase();
     setCartItems((prev) => {
       const existingIndex = prev.findIndex(
-        (item) => item.productId === product.id && item.variant === variant,
+        (item) =>
+          item.productId === product.id &&
+          item.variant === variant &&
+          item.unit.trim().toLowerCase() === normalizedPackUnit,
       );
       if (existingIndex >= 0) {
         return prev.map((item, idx) =>
@@ -759,9 +771,13 @@ export default function App() {
           sku: product.sku,
           name: product.name,
           categoryLabel: product.categoryLabel || product.category,
-          unit: product.unit,
+          unit: resolvedPack.label,
+          conversionFactor: resolvedPack.factor,
           variant,
-          unitPrice: product.price,
+          unitPrice: resolvedPack.sellingPrice,
+          ...(product.costPrice && product.costPrice > 0
+            ? { costPrice: Math.round(product.costPrice * resolvedPack.factor) }
+            : {}),
           quantity: safeAdd,
           image: product.image,
         },
@@ -769,20 +785,35 @@ export default function App() {
     });
   };
 
-  const handleQuickAdd = (product: Product) => {
+  const handleQuickAdd = (
+    product: Product,
+    packOption?: EffectiveSellingPackOption,
+  ) => {
     const defaultVariant = product.variants[0] ?? 'Tiêu chuẩn';
-    addToCart(product, defaultVariant, 1);
+    addToCart(product, defaultVariant, 1, packOption);
+  };
+
+  const matchesCartLine = (
+    item: CartItem,
+    productId: string,
+    variant: string,
+    unit?: string,
+  ): boolean => {
+    if (item.productId !== productId || item.variant !== variant) return false;
+    if (unit === undefined) return true;
+    return item.unit.trim().toLowerCase() === unit.trim().toLowerCase();
   };
 
   const handleUpdateQuantity = (
     productId: string,
     variant: string,
     delta: number,
+    unit?: string,
   ) => {
     setCartItems((prev) =>
       prev
         .map((item) => {
-          if (item.productId !== productId || item.variant !== variant) {
+          if (!matchesCartLine(item, productId, variant, unit)) {
             return item;
           }
           const nextQty = Math.min(MAX_ORDER_QUANTITY, item.quantity + delta);
@@ -796,28 +827,88 @@ export default function App() {
     productId: string,
     variant: string,
     quantity: number,
+    unit?: string,
   ) => {
     const clamped = clampCartQuantity(quantity, MAX_ORDER_QUANTITY);
     setCartItems((prev) => {
       if (clamped <= 0) {
         return prev.filter(
-          (item) => !(item.productId === productId && item.variant === variant),
+          (item) => !matchesCartLine(item, productId, variant, unit),
         );
       }
       return prev.map((item) =>
-        item.productId === productId && item.variant === variant
+        matchesCartLine(item, productId, variant, unit)
           ? { ...item, quantity: clamped }
           : item,
       );
     });
   };
 
-  const handleRemoveItem = (productId: string, variant: string) => {
+  const handleRemoveItem = (productId: string, variant: string, unit?: string) => {
     setCartItems((prev) =>
-      prev.filter(
-        (item) => !(item.productId === productId && item.variant === variant),
-      ),
+      prev.filter((item) => !matchesCartLine(item, productId, variant, unit)),
     );
+  };
+
+  const handleChangeCartItemUnit = (
+    productId: string,
+    variant: string,
+    currentUnit: string,
+    nextUnitLabel: string,
+  ) => {
+    const product = catalogProducts.find((p) => p.id === productId);
+    if (!product) return;
+    const targetPack = resolveSellingPackOption(product, nextUnitLabel);
+    const normalizedTarget = targetPack.label.trim().toLowerCase();
+
+    setCartItems((prev) => {
+      const sourceIdx = prev.findIndex((item) =>
+        matchesCartLine(item, productId, variant, currentUnit),
+      );
+      if (sourceIdx < 0) return prev;
+      const sourceItem = prev[sourceIdx];
+      if (sourceItem.unit.trim().toLowerCase() === normalizedTarget) {
+        return prev;
+      }
+
+      const duplicateIdx = prev.findIndex(
+        (item, idx) =>
+          idx !== sourceIdx &&
+          item.productId === productId &&
+          item.variant === variant &&
+          item.unit.trim().toLowerCase() === normalizedTarget,
+      );
+
+      if (duplicateIdx >= 0) {
+        return prev
+          .map((item, idx) =>
+            idx === duplicateIdx
+              ? {
+                  ...item,
+                  quantity: Math.min(
+                    MAX_ORDER_QUANTITY,
+                    item.quantity + sourceItem.quantity,
+                  ),
+                }
+              : item,
+          )
+          .filter((_, idx) => idx !== sourceIdx);
+      }
+
+      return prev.map((item, idx) =>
+        idx === sourceIdx
+          ? {
+              ...item,
+              unit: targetPack.label,
+              conversionFactor: targetPack.factor,
+              unitPrice: targetPack.sellingPrice,
+              ...(product.costPrice && product.costPrice > 0
+                ? { costPrice: Math.round(product.costPrice * targetPack.factor) }
+                : {}),
+            }
+          : item,
+      );
+    });
   };
 
   const handleOrderConfirmed = async (
@@ -1963,6 +2054,7 @@ export default function App() {
         isOpen={isCartOpen}
         onClose={() => setIsCartOpen(false)}
         items={cartItems}
+        products={catalogProducts}
         orders={orders}
         isAuthenticated={isAuthenticated}
         customers={customers}
@@ -1970,6 +2062,7 @@ export default function App() {
         onUpdateQuantity={handleUpdateQuantity}
         onSetQuantity={handleSetCartItemQuantity}
         onRemoveItem={handleRemoveItem}
+        onChangeItemUnit={handleChangeCartItemUnit}
         onClearCart={() => setCartItems([])}
         onOrderConfirmed={(order) => void handleOrderConfirmed(order)}
       />
