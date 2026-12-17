@@ -5,6 +5,7 @@ import {
   applyCustomerNameToOrderCode,
   buildCategorySidebarTree,
   calculateCartSummary,
+  calculateVndFromPercent,
   clampCartQuantity,
   clampOrderQuantity,
   clearSavedGuestCheckout,
@@ -39,8 +40,13 @@ import {
   MAX_ORDER_QUANTITY,
   normalizeCustomerPhoneInput,
   normalizeVietnameseText,
+  parseClampedPercent,
+  parseRoundedVnd,
   resolveCustomerNameAndPhone,
   resolveMatchingCategory,
+  sanitizeDecimalDraftInput,
+  sanitizeIntegerVndInput,
+  sanitizePercentDraftInput,
   saveGuestCheckout,
   searchAndRankProducts,
   sortProductsByNewest,
@@ -213,6 +219,7 @@ import {
   buildOrderRecordFromWholesaleTab,
   buildProductTierPriceMap,
   calculateWholesaleOrderTotals,
+  computeWholesaleLineTotal,
   createNewWholesaleTab,
   DEFAULT_PRICE_TIERS,
   generateWholesaleOrderCode,
@@ -8644,3 +8651,213 @@ test('computePosSectionScrollTarget frames product search at top and customer se
     106,
   );
 });
+
+test('step-free numeric helpers sanitize free VND, decimal drafts, 0.01% percentages, and 1 VND rounding', () => {
+  assert.equal(sanitizeIntegerVndInput('500.123₫'), '500123');
+  assert.equal(sanitizeIntegerVndInput('12500abc7'), '125007');
+  assert.equal(parseRoundedVnd(12345.6), 12346);
+  assert.equal(parseRoundedVnd('500123'), 500123);
+  assert.equal(parseRoundedVnd('-500'), 0);
+
+  // Percent draft preserves typing state (comma -> dot, trailing dot, trailing zero, max 2 decimals)
+  assert.equal(sanitizePercentDraftInput('8,25'), '8.25');
+  assert.equal(sanitizePercentDraftInput('10.'), '10.');
+  assert.equal(sanitizePercentDraftInput('10.0'), '10.0');
+  assert.equal(sanitizePercentDraftInput('10.059'), '10.05');
+  assert.equal(sanitizePercentDraftInput('105.5'), '100');
+  assert.equal(sanitizePercentDraftInput('.5'), '0.5');
+
+  // Decimal draft supports comma and optional negative values
+  assert.equal(sanitizeDecimalDraftInput('1,25'), '1.25');
+  assert.equal(sanitizeDecimalDraftInput('1.239'), '1.23');
+  assert.equal(sanitizeDecimalDraftInput('-3,5', { allowNegative: true, maxDecimals: 2 }), '-3.5');
+  assert.equal(sanitizeDecimalDraftInput('-3.5', { allowNegative: false }), '3.5');
+
+  // parseClampedPercent clamps to 0..100 with 0.01% precision (avoiding IEEE float drift like 1.005)
+  assert.equal(parseClampedPercent(8.254), 8.25);
+  assert.equal(parseClampedPercent(1.005), 1.01);
+  assert.equal(parseClampedPercent('12,349'), 12.35);
+  assert.equal(parseClampedPercent(150), 100);
+  assert.equal(parseClampedPercent(-5), 0);
+
+  // calculateVndFromPercent always rounds to 1 VND
+  assert.equal(calculateVndFromPercent(100000, 8.25), 8250);
+  assert.equal(calculateVndFromPercent(1001, 0.01), 0);
+  assert.equal(calculateVndFromPercent(15000, 0.01), 2); // 1.5 -> 2 VND
+  assert.equal(calculateVndFromPercent(12345, 10.05), 1241); // 1240.6725 -> 1241 VND
+});
+
+test('0.01% precision and 1 VND per-line/total rounding match across POS, Purchase, Wholesale, and Cart', () => {
+  // Cart per-line 1 VND rounding
+  const cartSummary = calculateCartSummary(
+    [
+      {
+        productId: 'p1',
+        sku: 'SKU-1',
+        name: 'Item 1',
+        categoryLabel: 'Cat',
+        unit: 'Cái',
+        variant: 'Mặc định',
+        unitPrice: 1001,
+        quantity: 0.5,
+        image: '/img.jpg',
+      },
+      {
+        productId: 'p2',
+        sku: 'SKU-2',
+        name: 'Item 2',
+        categoryLabel: 'Cat',
+        unit: 'Cái',
+        variant: 'Mặc định',
+        unitPrice: 1001,
+        quantity: 0.5,
+        image: '/img.jpg',
+      },
+    ],
+    'pickup',
+  );
+  // Each line Math.round(1001 * 0.5) = 501 => subtotal = 1002
+  assert.equal(cartSummary.subtotal, 1002);
+  assert.equal(cartSummary.total, 1002);
+
+  // POS per-line rounding + 0.01% discount + hydrated openOrderInPosTabs
+  const oddItems = [
+    {
+      productId: 'p1',
+      sku: 'SKU-1',
+      name: 'Bút A',
+      categoryLabel: 'VPP',
+      unit: 'Cây',
+      variant: 'Mặc định',
+      unitPrice: 1001,
+      quantity: 0.5,
+      image: '/img1.jpg',
+    },
+    {
+      productId: 'p2',
+      sku: 'SKU-2',
+      name: 'Bút B',
+      categoryLabel: 'VPP',
+      unit: 'Cây',
+      variant: 'Mặc định',
+      unitPrice: 1001,
+      quantity: 0.5,
+      image: '/img2.jpg',
+    },
+  ];
+  const posTotals = calculatePosOrderTotals(oddItems, 82, []);
+  assert.equal(posTotals.subtotal, 1002);
+  assert.equal(posTotals.total, 920);
+  assert.equal(posTotals.discountPercent, 8.18);
+
+  const syncedOrderFromPos = openOrderInPosTabs(
+    [],
+    '',
+    {
+      orderCode: 'S6B151200',
+      createdAt: '15/12/2026, 12:00',
+      createdAtIso: '2026-12-15T12:00:00.000Z',
+      customerName: 'Khách test',
+      phone: '0912345678',
+      address: 'HN',
+      note: '',
+      deliveryMethod: 'pickup',
+      paymentMethod: 'cash',
+      items: oddItems,
+      subtotal: 1002,
+      shippingFee: 0,
+      discountAmount: 82,
+      total: 920,
+      status: 'pending',
+      isConfirmed: false,
+      isDelivered: false,
+      isPaid: false,
+    },
+  );
+  assert.equal(syncedOrderFromPos.tabs[0].discountAmount, 82);
+  assert.equal(syncedOrderFromPos.tabs[0].discountPercent, 8.18);
+
+  const syncedPos = syncOrderDiscountFromPercent(12345, 10.05);
+  assert.equal(syncedPos.discountPercent, 10.05);
+  assert.equal(syncedPos.discountAmount, 1241);
+  assert.equal(syncedPos.total, 11104);
+
+  // Purchase discount & VAT 0.01% + 1 VND rounding
+  const purchaseByPct = syncDiscountFromPercent(12345, 8.25);
+  assert.equal(purchaseByPct.discountPercent, 8.25);
+  assert.equal(purchaseByPct.discountAmount, 1018); // 1018.4625 -> 1018
+  assert.equal(purchaseByPct.netUnitCost, 11327);
+
+  const purchaseByAmt = syncDiscountFromAmount(12345, 1018);
+  assert.equal(purchaseByAmt.discountPercent, 8.25); // 8.24625 -> 8.25%
+  assert.equal(purchaseByAmt.netUnitCost, 11327);
+
+  const purchaseLine = computePurchaseLineTotal(1.5, 10001, 500);
+  assert.equal(purchaseLine.netUnitCost, 9501);
+  assert.equal(purchaseLine.lineTotal, 14252); // 1.5 * 9501 = 14251.5 -> 14252
+
+  assert.deepEqual(parseNullableVatPercent('8,25'), { isValid: true, value: 8.25 });
+  assert.deepEqual(parseNullableVatPercent('10.059'), { isValid: true, value: 10.06 });
+  assert.deepEqual(
+    resolveProductVatPercent({ vatPercent: 5.25, categoryVatPercent: 8 }),
+    { source: 'product', vatPercent: 5.25 },
+  );
+  assert.deepEqual(
+    resolveProductVatPercent({ vatPercent: null, categoryVatPercent: 8.75 }),
+    { source: 'category', vatPercent: 8.75 },
+  );
+
+  // Wholesale tier 0.01% discount + 1 VND rounding
+  const tierBase = resolveTierBaseUnitPrice(
+    { id: 'p1', price: 12345 },
+    {
+      id: 't1',
+      code: 'vip',
+      name: 'VIP',
+      discountPercent: 8.25,
+      sortOrder: 1,
+      isDefault: false,
+      isActive: true,
+      notes: '',
+    },
+    new Map(),
+  );
+  // 8.25% of 12345 => 11327 VND
+  assert.deepEqual(tierBase, { unitPrice: 11327, source: 'discount' });
+
+  const wholesaleLine = computeWholesaleLineTotal({
+    quantity: 3,
+    unitPrice: 11327,
+    discountAmount: 1,
+  });
+  assert.equal(wholesaleLine, 33978);
+
+  const wholesaleTotals = calculateWholesaleOrderTotals(
+    [
+      {
+        id: 'wi-1',
+        productId: 'p1',
+        sku: 'SKU-1',
+        name: 'Test',
+        categoryLabel: 'Cat',
+        unitLabel: 'Cái',
+        conversionFactor: 1,
+        variant: 'Mặc định',
+        quantity: 3,
+        unitPrice: 11327,
+        discountPercent: 0.01,
+        discountAmount: 1,
+        costPrice: 5000,
+        image: '/img.jpg',
+      },
+    ],
+    279,
+    [],
+  );
+  assert.equal(wholesaleTotals.grossSubtotal, 33981);
+  assert.equal(wholesaleTotals.lineDiscountTotal, 3);
+  assert.equal(wholesaleTotals.netItemsSubtotal, 33978);
+  assert.equal(wholesaleTotals.orderDiscountAmount, 279);
+  assert.equal(wholesaleTotals.total, 33699);
+});
+

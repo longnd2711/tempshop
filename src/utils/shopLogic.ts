@@ -32,6 +32,90 @@ export function clampCartQuantity(
   return Math.min(max, Math.max(0, Math.round(num)));
 }
 
+export function sanitizeIntegerVndInput(raw: string): string {
+  return raw.replace(/[^\d]/g, '');
+}
+
+export function parseRoundedVnd(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+  }
+  const normalized = String(raw ?? '').trim().replace(/,/g, '.');
+  if (!normalized) return 0;
+  const num = Number(normalized);
+  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+}
+
+export function parseClampedPercent(raw: unknown): number {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  const cleaned = String(raw).trim().replace(/%/g, '').replace(/,/g, '.');
+  if (!cleaned) return 0;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const clamped = Math.min(100, Math.max(0, num));
+  return Math.round(clamped * 100 * (1 + Number.EPSILON)) / 100;
+}
+
+export function sanitizePercentDraftInput(raw: string): string {
+  const normalized = raw.replace(/,/g, '.').replace(/[^\d.]/g, '');
+  if (normalized === '') return '';
+  const firstDot = normalized.indexOf('.');
+  if (firstDot === -1) {
+    const intNum = Number(normalized);
+    if (Number.isFinite(intNum) && intNum > 100) return '100';
+    return normalized;
+  }
+  const intPartRaw = normalized.slice(0, firstDot);
+  const decPart = normalized
+    .slice(firstDot + 1)
+    .replace(/\./g, '')
+    .slice(0, 2);
+  const intPart = intPartRaw === '' ? '0' : intPartRaw;
+  const intNum = Number(intPart);
+  if (Number.isFinite(intNum) && intNum >= 100) {
+    return '100';
+  }
+  return `${intPart}.${decPart}`;
+}
+
+export function sanitizeDecimalDraftInput(
+  raw: string,
+  options: { maxDecimals?: number; allowNegative?: boolean } = {},
+): string {
+  const maxDecimals = Math.max(0, options.maxDecimals ?? 2);
+  const allowNegative = Boolean(options.allowNegative);
+  const trimmed = raw.trim();
+  const hasLeadingMinus = allowNegative && trimmed.startsWith('-');
+  const normalized = raw.replace(/,/g, '.').replace(/[^\d.]/g, '');
+  if (normalized === '') {
+    return hasLeadingMinus ? '-' : '';
+  }
+  if (maxDecimals === 0) {
+    return `${hasLeadingMinus ? '-' : ''}${normalized.replace(/\./g, '')}`;
+  }
+  const firstDot = normalized.indexOf('.');
+  if (firstDot === -1) {
+    return `${hasLeadingMinus ? '-' : ''}${normalized}`;
+  }
+  const intPartRaw = normalized.slice(0, firstDot);
+  const decPart = normalized
+    .slice(firstDot + 1)
+    .replace(/\./g, '')
+    .slice(0, maxDecimals);
+  const intPart = intPartRaw === '' ? '0' : intPartRaw;
+  return `${hasLeadingMinus ? '-' : ''}${intPart}.${decPart}`;
+}
+
+export function calculateVndFromPercent(
+  baseVndInput: number,
+  percentInput: unknown,
+): number {
+  const baseVnd = Math.max(0, Math.round(Number(baseVndInput) || 0));
+  const pct = parseClampedPercent(percentInput);
+  if (baseVnd <= 0 || pct <= 0) return 0;
+  return Math.round((baseVnd * pct) / 100);
+}
+
 export interface FormatVnNumberOptions {
   minimumFractionDigits?: number;
   maximumFractionDigits?: number;
@@ -917,7 +1001,12 @@ export function calculateCartSummary(
 ): CartSummary {
   const itemCount = items.reduce((sum, item) => sum + item.quantity, 0);
   const subtotal = items.reduce(
-    (sum, item) => sum + item.unitPrice * item.quantity,
+    (sum, item) =>
+      sum +
+      Math.round(
+        Math.max(0, Number(item.unitPrice) || 0) *
+          Math.max(0, Number(item.quantity) || 0),
+      ),
     0,
   );
 

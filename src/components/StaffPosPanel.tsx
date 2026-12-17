@@ -117,6 +117,10 @@ import {
   generateUniqueOrderCode,
   normalizeCategoryKey,
   normalizeCustomerPhoneInput,
+  parseClampedPercent,
+  sanitizeDecimalDraftInput,
+  sanitizeIntegerVndInput,
+  sanitizePercentDraftInput,
   stripOrderCodeCustomerSuffix,
   validateCheckoutForm,
 } from '../utils/shopLogic';
@@ -248,6 +252,12 @@ export function StaffPosPanel({
     Record<string, boolean>
   >({});
   const [isMobileQrOpen, setIsMobileQrOpen] = useState(false);
+  const [lineQtyDraftMap, setLineQtyDraftMap] = useState<Record<string, string>>(
+    {},
+  );
+  const [discountPercentDraftByTab, setDiscountPercentDraftByTab] = useState<
+    Record<string, string | null>
+  >({});
   const [customFeeLabel, setCustomFeeLabel] = useState('');
   const [customFeeAmount, setCustomFeeAmount] = useState('');
   const [errors, setErrors] = useState<CheckoutErrors>({});
@@ -1123,11 +1133,13 @@ export function StaffPosPanel({
 
   const handleDiscountPercentChange = (raw: string) => {
     if (isPosOrderLocked) return;
-    const num = Number(raw);
-    const synced = syncOrderDiscountFromPercent(
-      totals.subtotal,
-      Number.isFinite(num) ? num : 0,
-    );
+    const sanitized = sanitizePercentDraftInput(raw);
+    setDiscountPercentDraftByTab((prev) => ({
+      ...prev,
+      [activeTab.id]: sanitized,
+    }));
+    const pct = sanitized === '' ? 0 : parseClampedPercent(sanitized);
+    const synced = syncOrderDiscountFromPercent(totals.subtotal, pct);
     updateActiveTab((tab) => ({
       ...tab,
       discountPercent: synced.discountPercent,
@@ -1137,7 +1149,13 @@ export function StaffPosPanel({
 
   const handleDiscountAmountChange = (raw: string) => {
     if (isPosOrderLocked) return;
-    const cleanNum = Number(raw.replace(/[^\d]/g, ''));
+    setDiscountPercentDraftByTab((prev) => {
+      if (prev[activeTab.id] === undefined || prev[activeTab.id] === null) {
+        return prev;
+      }
+      return { ...prev, [activeTab.id]: null };
+    });
+    const cleanNum = Number(sanitizeIntegerVndInput(raw));
     const synced = syncOrderDiscountFromAmount(
       totals.subtotal,
       Number.isFinite(cleanNum) ? cleanNum : 0,
@@ -2746,26 +2764,50 @@ export function StaffPosPanel({
                         <Minus className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
 
-                      <input
-                        type="number"
-                        min="0.01"
-                        step="any"
-                        disabled={isPosOrderLocked}
-                        aria-label={`Số lượng ${item.name}`}
-                        value={item.quantity}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onChange={(e) => {
-                          const parsed = Number(e.target.value);
-                          if (Number.isFinite(parsed) && parsed > 0) {
-                            handleUpdateLineQty(
-                              item.productId,
-                              item.variant,
-                              parsed,
-                            );
-                          }
-                        }}
-                        className="w-16 h-8 px-2 text-center text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
-                      />
+                      {(() => {
+                        const qtyDraftKey = `${activeTab.id}::${item.productId}::${item.variant}`;
+                        return (
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            disabled={isPosOrderLocked}
+                            aria-label={`Số lượng ${item.name}`}
+                            value={lineQtyDraftMap[qtyDraftKey] ?? String(item.quantity)}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onChange={(e) => {
+                              const sanitized = sanitizeDecimalDraftInput(
+                                e.target.value,
+                                { maxDecimals: 2 },
+                              );
+                              setLineQtyDraftMap((prev) => ({
+                                ...prev,
+                                [qtyDraftKey]: sanitized,
+                              }));
+                              const parsed = Number(sanitized);
+                              if (
+                                sanitized !== '' &&
+                                Number.isFinite(parsed) &&
+                                parsed > 0
+                              ) {
+                                handleUpdateLineQty(
+                                  item.productId,
+                                  item.variant,
+                                  parsed,
+                                );
+                              }
+                            }}
+                            onBlur={() => {
+                              setLineQtyDraftMap((prev) => {
+                                if (prev[qtyDraftKey] === undefined) return prev;
+                                const next = { ...prev };
+                                delete next[qtyDraftKey];
+                                return next;
+                              });
+                            }}
+                            className="w-16 h-8 px-2 text-center text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                          />
+                        );
+                      })()}
 
                       <button
                         type="button"
@@ -2798,7 +2840,7 @@ export function StaffPosPanel({
                       <Trash2 className="w-4 h-4" aria-hidden="true" />
                     </button>
                     <span className="text-sm font-bold text-slate-900 tabular-nums">
-                      {formatVnd(item.unitPrice * item.quantity)}
+                      {formatVnd(Math.round(item.unitPrice * item.quantity))}
                     </span>
                   </div>
                 </li>
@@ -2872,14 +2914,23 @@ export function StaffPosPanel({
                           <div className="relative">
                             <input
                               id="pos-discount-percent"
-                              type="number"
-                              min="0"
-                              max="100"
-                              step="0.5"
+                              type="text"
+                              inputMode="decimal"
                               disabled={isPosOrderLocked || totals.subtotal <= 0}
-                              value={activeTab.discountPercent || ''}
+                              value={
+                                discountPercentDraftByTab[activeTab.id] ??
+                                (activeTab.discountPercent
+                                  ? String(activeTab.discountPercent)
+                                  : '')
+                              }
                               placeholder="0"
                               onChange={(e) => handleDiscountPercentChange(e.target.value)}
+                              onBlur={() =>
+                                setDiscountPercentDraftByTab((prev) => ({
+                                  ...prev,
+                                  [activeTab.id]: null,
+                                }))
+                              }
                               className="w-full min-h-[38px] pl-2.5 pr-7 py-1.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
                             />
                             <Percent
@@ -2897,10 +2948,8 @@ export function StaffPosPanel({
                           </label>
                           <input
                             id="pos-discount-amount"
-                            type="number"
-                            min="0"
-                            max={totals.subtotal}
-                            step="1000"
+                            type="text"
+                            inputMode="numeric"
                             disabled={isPosOrderLocked || totals.subtotal <= 0}
                             value={activeTab.discountAmount || ''}
                             placeholder="0"
@@ -2949,15 +2998,14 @@ export function StaffPosPanel({
                                 {fee.label}
                               </span>
                               <input
-                                type="number"
-                                min="0"
-                                step="1000"
+                                type="text"
+                                inputMode="numeric"
                                 disabled={isPosOrderLocked}
                                 aria-label={`Số tiền phụ phí ${fee.label}`}
                                 value={fee.amount || ''}
                                 placeholder="0"
                                 onChange={(e) => handleUpdateFeeAmount(idx, e.target.value)}
-                                className="w-24 px-2 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                className="w-24 px-2 py-1 text-right text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
                               />
                               <span className="text-[11px] text-slate-400">đ</span>
                               <button
@@ -2985,15 +3033,18 @@ export function StaffPosPanel({
                           className="col-span-6 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
                         />
                         <input
-                          type="number"
-                          min="0"
-                          step="1000"
+                          type="text"
+                          inputMode="numeric"
                           disabled={isPosOrderLocked}
                           value={customFeeAmount}
-                          onChange={(e) => setCustomFeeAmount(e.target.value)}
+                          onChange={(e) =>
+                            setCustomFeeAmount(
+                              sanitizeIntegerVndInput(e.target.value),
+                            )
+                          }
                           placeholder="Số tiền"
                           aria-label="Số tiền phụ phí khác"
-                          className="col-span-4 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          className="col-span-4 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
                         />
                         <button
                           type="button"

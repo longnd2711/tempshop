@@ -52,6 +52,11 @@ import {
   formatVnd,
   getProductActivityTimestamp,
   normalizeVietnameseText,
+  parseClampedPercent,
+  parseRoundedVnd,
+  sanitizeDecimalDraftInput,
+  sanitizeIntegerVndInput,
+  sanitizePercentDraftInput,
   searchAndRankProducts,
   sortProductsByNewest,
   stripOrderCodeCustomerSuffix,
@@ -246,6 +251,15 @@ export function WholesaleExportPanel({
   const [dirtyTierPrices, setDirtyTierPrices] = useState<Record<string, string>>(
     {},
   );
+  const [lineQtyDraftMap, setLineQtyDraftMap] = useState<Record<string, string>>(
+    {},
+  );
+  const [lineDiscountPctDraftMap, setLineDiscountPctDraftMap] = useState<
+    Record<string, string>
+  >({});
+  const [orderDiscountPctDraftMap, setOrderDiscountPctDraftMap] = useState<
+    Record<string, string | null>
+  >({});
   const [isSavingMatrix, setIsSavingMatrix] = useState(false);
   const [matrixSortRules, setMatrixSortRules] = useState<SortRule[]>([]);
 
@@ -667,23 +681,35 @@ export function WholesaleExportPanel({
   };
 
   const handleOrderDiscountPercentChange = (rawValue: string) => {
-    const pct = Math.min(100, Math.max(0, Number(rawValue) || 0));
+    const sanitized = sanitizePercentDraftInput(rawValue);
+    setOrderDiscountPctDraftMap((prev) => ({
+      ...prev,
+      [activeTab.id]: sanitized,
+    }));
+    const pct = sanitized === '' ? 0 : parseClampedPercent(sanitized);
     const amt = Math.round((totals.netItemsSubtotal * pct) / 100);
     updateActiveTab((tab) => ({
       ...tab,
-      discountPercent: Number(pct.toFixed(2)),
+      discountPercent: pct,
       discountAmount: amt,
     }));
   };
 
   const handleOrderDiscountAmountChange = (rawValue: string) => {
+    setOrderDiscountPctDraftMap((prev) => {
+      if (prev[activeTab.id] === undefined || prev[activeTab.id] === null) {
+        return prev;
+      }
+      return { ...prev, [activeTab.id]: null };
+    });
+    const cleanStr = sanitizeIntegerVndInput(rawValue);
     const amt = Math.min(
       totals.netItemsSubtotal,
-      Math.max(0, Math.round(Number(rawValue) || 0)),
+      Math.max(0, Math.round(Number(cleanStr) || 0)),
     );
     const pct =
       totals.netItemsSubtotal > 0
-        ? Number(((amt / totals.netItemsSubtotal) * 100).toFixed(2))
+        ? Math.round(((amt / totals.netItemsSubtotal) * 100) * 100 * (1 + Number.EPSILON)) / 100
         : 0;
     updateActiveTab((tab) => ({
       ...tab,
@@ -779,8 +805,8 @@ export function WholesaleExportPanel({
         id: tierForm.id,
         code: tierForm.code,
         name: tierForm.name,
-        discountPercent: Number(tierForm.discountPercent) || 0,
-        sortOrder: Number(tierForm.sortOrder) || 0,
+        discountPercent: parseClampedPercent(tierForm.discountPercent),
+        sortOrder: Math.round(Number(tierForm.sortOrder) || 0),
         isDefault: tierForm.isDefault,
         isActive: tierForm.isActive,
         notes: tierForm.notes,
@@ -987,7 +1013,7 @@ export function WholesaleExportPanel({
           Math.max(
             0,
             Math.round(
-              p.price * (1 - (selectedMatrixTier?.discountPercent ?? 0) / 100),
+              p.price * (1 - parseClampedPercent(selectedMatrixTier?.discountPercent) / 100),
             ),
           ),
         fixedPrice: (p) =>
@@ -1007,7 +1033,7 @@ export function WholesaleExportPanel({
         return {
           productId,
           priceTierId: selectedMatrixTier.id,
-          price: trimmed === '' ? null : Math.max(0, Math.round(Number(trimmed) || 0)),
+          price: trimmed === '' ? null : parseRoundedVnd(trimmed),
         };
       });
   }, [dirtyTierPrices, selectedMatrixTier]);
@@ -1758,35 +1784,62 @@ export function WholesaleExportPanel({
 
                           <td className="py-2.5 px-3">
                             <input
-                              type="number"
-                              min="0.01"
-                              step="1"
-                              value={item.quantity}
+                              type="text"
+                              inputMode="decimal"
+                              aria-label={`Số lượng ${item.name}`}
+                              value={lineQtyDraftMap[item.id] ?? String(item.quantity)}
                               onChange={(e) => {
-                                const qty = Math.max(
-                                  0.01,
-                                  Number(e.target.value) || 0.01,
+                                const sanitized = sanitizeDecimalDraftInput(
+                                  e.target.value,
+                                  { maxDecimals: 2 },
                                 );
-                                updateLineItem(item.id, (prev) => ({
+                                setLineQtyDraftMap((prev) => ({
                                   ...prev,
-                                  quantity: qty,
+                                  [item.id]: sanitized,
                                 }));
+                                const parsed = Number(sanitized);
+                                if (
+                                  sanitized !== '' &&
+                                  Number.isFinite(parsed) &&
+                                  parsed > 0
+                                ) {
+                                  updateLineItem(item.id, (prev) => ({
+                                    ...prev,
+                                    quantity: parsed,
+                                  }));
+                                }
                               }}
-                              className={`w-full min-h-[34px] px-2 py-1 text-right font-mono font-semibold border border-slate-300 rounded-md ${NO_SPINNER_CLASS}`}
+                              onBlur={() => {
+                                const raw = lineQtyDraftMap[item.id];
+                                if (raw !== undefined) {
+                                  const parsed = Number(raw);
+                                  if (!Number.isFinite(parsed) || parsed < 0.01) {
+                                    updateLineItem(item.id, (prev) => ({
+                                      ...prev,
+                                      quantity: Math.max(0.01, prev.quantity || 1),
+                                    }));
+                                  }
+                                  setLineQtyDraftMap((prev) => {
+                                    const next = { ...prev };
+                                    delete next[item.id];
+                                    return next;
+                                  });
+                                }
+                              }}
+                              className="w-full min-h-[34px] px-2 py-1 text-right font-mono font-semibold border border-slate-300 rounded-md"
                             />
                           </td>
 
                           <td className="py-2.5 px-3">
                             <input
-                              type="number"
-                              min="0"
-                              step="500"
-                              value={item.unitPrice}
+                              type="text"
+                              inputMode="numeric"
+                              aria-label={`Đơn giá ${item.name}`}
+                              value={item.unitPrice === 0 ? '' : String(item.unitPrice)}
+                              placeholder="0"
                               onChange={(e) => {
-                                const price = Math.max(
-                                  0,
-                                  Math.round(Number(e.target.value) || 0),
-                                );
+                                const cleanStr = sanitizeIntegerVndInput(e.target.value);
+                                const price = cleanStr === '' ? 0 : Number(cleanStr);
                                 updateLineItem(item.id, (prev) => {
                                   const discAmt =
                                     prev.discountPercent > 0
@@ -1799,54 +1852,83 @@ export function WholesaleExportPanel({
                                   };
                                 });
                               }}
-                              className={`w-full min-h-[34px] px-2 py-1 text-right font-mono border border-slate-300 rounded-md ${NO_SPINNER_CLASS}`}
+                              className="w-full min-h-[34px] px-2 py-1 text-right font-mono border border-slate-300 rounded-md"
                             />
                           </td>
 
                           <td className="py-2.5 px-3">
                             <input
-                              type="number"
-                              min="0"
-                              max="100"
-                              step="0.5"
-                              value={item.discountPercent}
+                              type="text"
+                              inputMode="decimal"
+                              aria-label={`Chiết khấu % ${item.name}`}
+                              value={
+                                lineDiscountPctDraftMap[item.id] ??
+                                (item.discountPercent === 0
+                                  ? ''
+                                  : String(item.discountPercent))
+                              }
+                              placeholder="0"
                               onChange={(e) => {
-                                const pct = Math.min(
-                                  100,
-                                  Math.max(0, Number(e.target.value) || 0),
+                                const sanitized = sanitizePercentDraftInput(
+                                  e.target.value,
                                 );
+                                setLineDiscountPctDraftMap((prev) => ({
+                                  ...prev,
+                                  [item.id]: sanitized,
+                                }));
+                                const pct =
+                                  sanitized === ''
+                                    ? 0
+                                    : parseClampedPercent(sanitized);
                                 updateLineItem(item.id, (prev) => ({
                                   ...prev,
-                                  discountPercent: Number(pct.toFixed(2)),
+                                  discountPercent: pct,
                                   discountAmount: Math.round(
                                     (prev.unitPrice * pct) / 100,
                                   ),
                                 }));
                               }}
-                              className={`w-full min-h-[34px] px-2 py-1 text-right font-mono border border-slate-300 rounded-md ${NO_SPINNER_CLASS}`}
+                              onBlur={() => {
+                                setLineDiscountPctDraftMap((prev) => {
+                                  if (prev[item.id] === undefined) return prev;
+                                  const next = { ...prev };
+                                  delete next[item.id];
+                                  return next;
+                                });
+                              }}
+                              className="w-full min-h-[34px] px-2 py-1 text-right font-mono border border-slate-300 rounded-md"
                             />
                           </td>
 
                           <td className="py-2.5 px-3">
                             <input
-                              type="number"
-                              min="0"
-                              step="500"
-                              value={item.discountAmount}
+                              type="text"
+                              inputMode="numeric"
+                              aria-label={`Chiết khấu tiền ${item.name}`}
+                              value={
+                                item.discountAmount === 0
+                                  ? ''
+                                  : String(item.discountAmount)
+                              }
+                              placeholder="0"
                               onChange={(e) => {
-                                const rawAmt = Math.max(
-                                  0,
-                                  Math.round(Number(e.target.value) || 0),
-                                );
+                                setLineDiscountPctDraftMap((prev) => {
+                                  if (prev[item.id] === undefined) return prev;
+                                  const next = { ...prev };
+                                  delete next[item.id];
+                                  return next;
+                                });
+                                const cleanStr = sanitizeIntegerVndInput(e.target.value);
+                                const rawAmt = cleanStr === '' ? 0 : Number(cleanStr);
                                 updateLineItem(item.id, (prev) => {
                                   const discAmt = Math.min(prev.unitPrice, rawAmt);
                                   const pct =
                                     prev.unitPrice > 0
-                                      ? Number(
-                                          ((discAmt / prev.unitPrice) * 100).toFixed(
-                                            2,
-                                          ),
-                                        )
+                                      ? Math.round(
+                                          ((discAmt / prev.unitPrice) * 100) *
+                                            100 *
+                                            (1 + Number.EPSILON),
+                                        ) / 100
                                       : 0;
                                   return {
                                     ...prev,
@@ -1855,7 +1937,7 @@ export function WholesaleExportPanel({
                                   };
                                 });
                               }}
-                              className={`w-full min-h-[34px] px-2 py-1 text-right font-mono border border-slate-300 rounded-md ${NO_SPINNER_CLASS}`}
+                              className="w-full min-h-[34px] px-2 py-1 text-right font-mono border border-slate-300 rounded-md"
                             />
                           </td>
 
@@ -1896,15 +1978,25 @@ export function WholesaleExportPanel({
                       Giảm theo %
                     </label>
                     <input
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.5"
-                      value={activeTab.discountPercent}
+                      type="text"
+                      inputMode="decimal"
+                      value={
+                        orderDiscountPctDraftMap[activeTab.id] ??
+                        (activeTab.discountPercent === 0
+                          ? ''
+                          : String(activeTab.discountPercent))
+                      }
+                      placeholder="0"
                       onChange={(e) =>
                         handleOrderDiscountPercentChange(e.target.value)
                       }
-                      className={`w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                      onBlur={() =>
+                        setOrderDiscountPctDraftMap((prev) => ({
+                          ...prev,
+                          [activeTab.id]: null,
+                        }))
+                      }
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg"
                     />
                   </div>
                   <div>
@@ -1912,14 +2004,18 @@ export function WholesaleExportPanel({
                       Giảm trực tiếp (đ)
                     </label>
                     <input
-                      type="number"
-                      min="0"
-                      step="1000"
-                      value={activeTab.discountAmount}
+                      type="text"
+                      inputMode="numeric"
+                      value={
+                        activeTab.discountAmount === 0
+                          ? ''
+                          : String(activeTab.discountAmount)
+                      }
+                      placeholder="0"
                       onChange={(e) =>
                         handleOrderDiscountAmountChange(e.target.value)
                       }
-                      className={`w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg"
                     />
                   </div>
                 </div>
@@ -1956,19 +2052,17 @@ export function WholesaleExportPanel({
                       className="flex-1 min-h-[34px] px-2.5 py-1 text-xs border border-slate-300 rounded-lg"
                     />
                     <input
-                      type="number"
-                      min="0"
-                      step="1000"
-                      value={fee.amount}
-                      onChange={(e) =>
+                      type="text"
+                      inputMode="numeric"
+                      value={fee.amount === 0 ? '' : String(fee.amount)}
+                      placeholder="0"
+                      onChange={(e) => {
+                        const cleanStr = sanitizeIntegerVndInput(e.target.value);
                         handleUpdateFee(idx, {
-                          amount: Math.max(
-                            0,
-                            Math.round(Number(e.target.value) || 0),
-                          ),
-                        })
-                      }
-                      className={`w-28 min-h-[34px] px-2.5 py-1 text-xs text-right font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                          amount: cleanStr === '' ? 0 : Number(cleanStr),
+                        });
+                      }}
+                      className="w-28 min-h-[34px] px-2.5 py-1 text-xs text-right font-mono border border-slate-300 rounded-lg"
                     />
                     <button
                       type="button"
@@ -1990,13 +2084,14 @@ export function WholesaleExportPanel({
                     className="flex-1 min-h-[34px] px-2.5 py-1 text-xs border border-slate-300 rounded-lg"
                   />
                   <input
-                    type="number"
-                    min="0"
-                    step="1000"
+                    type="text"
+                    inputMode="numeric"
                     value={newFeeAmount}
-                    onChange={(e) => setNewFeeAmount(e.target.value)}
+                    onChange={(e) =>
+                      setNewFeeAmount(sanitizeIntegerVndInput(e.target.value))
+                    }
                     placeholder="Số tiền"
-                    className={`w-28 min-h-[34px] px-2.5 py-1 text-xs text-right font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                    className="w-28 min-h-[34px] px-2.5 py-1 text-xs text-right font-mono border border-slate-300 rounded-lg"
                   />
                   <button
                     type="button"
@@ -2112,26 +2207,22 @@ export function WholesaleExportPanel({
                 </div>
                 <input
                   id="wholesale-paid-amount"
-                  type="number"
-                  min="0"
-                  step="1000"
+                  type="text"
+                  inputMode="numeric"
                   value={
                     activeTab.paidAmount === null || activeTab.paidAmount === undefined
                       ? ''
-                      : activeTab.paidAmount
+                      : String(activeTab.paidAmount)
                   }
                   onChange={(e) => {
-                    const val = e.target.value;
+                    const val = sanitizeIntegerVndInput(e.target.value);
                     updateActiveTab((tab) => ({
                       ...tab,
-                      paidAmount:
-                        val.trim() === ''
-                          ? null
-                          : Math.max(0, Math.round(Number(val) || 0)),
+                      paidAmount: val === '' ? null : Number(val),
                     }));
                   }}
                   placeholder={`Mặc định thanh toán đủ (${formatVnd(totals.total)}) khi hoàn tất`}
-                  className={`w-full min-h-[38px] px-3 py-1.5 text-sm font-mono bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                  className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                 />
                 {remainingDebtOnOrder > 0 && (
                   <p className="text-xs font-semibold text-rose-700 tabular-nums">
@@ -2804,6 +2895,7 @@ export function WholesaleExportPanel({
 
             {/* Add / Edit Tier Form */}
             <form
+              noValidate
               onSubmit={(e) => void handleSaveTier(e)}
               className="p-4 bg-white border border-slate-200 rounded-xl shadow-xs space-y-3"
             >
@@ -2832,12 +2924,18 @@ export function WholesaleExportPanel({
                     Thứ tự
                   </label>
                   <input
-                    type="number"
+                    type="text"
+                    inputMode="numeric"
                     value={tierForm.sortOrder}
                     onChange={(e) =>
-                      setTierForm((prev) => ({ ...prev, sortOrder: e.target.value }))
+                      setTierForm((prev) => ({
+                        ...prev,
+                        sortOrder: e.target.value
+                          .replace(/[^\d-]/g, '')
+                          .replace(/(?!^)-/g, ''),
+                      }))
                     }
-                    className={`w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
               </div>
@@ -2863,18 +2961,17 @@ export function WholesaleExportPanel({
                   Chiết khấu mặc định (%)
                 </label>
                 <input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.5"
+                  type="text"
+                  inputMode="decimal"
                   value={tierForm.discountPercent}
                   onChange={(e) =>
                     setTierForm((prev) => ({
                       ...prev,
-                      discountPercent: e.target.value,
+                      discountPercent: sanitizePercentDraftInput(e.target.value),
                     }))
                   }
-                  className={`w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                  placeholder="0"
+                  className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg"
                 />
               </div>
 
@@ -3080,7 +3177,11 @@ export function WholesaleExportPanel({
                       0,
                       Math.round(
                         p.price *
-                          (1 - (selectedMatrixTier?.discountPercent ?? 0) / 100),
+                          (1 -
+                            parseClampedPercent(
+                              selectedMatrixTier?.discountPercent,
+                            ) /
+                              100),
                       ),
                     );
 
@@ -3106,14 +3207,13 @@ export function WholesaleExportPanel({
                         </td>
                         <td className="py-2 px-3">
                           <input
-                            type="number"
-                            min="0"
-                            step="500"
+                            type="text"
+                            inputMode="numeric"
                             value={inputVal}
                             onChange={(e) =>
                               setDirtyTierPrices((prev) => ({
                                 ...prev,
-                                [key]: e.target.value,
+                                [key]: sanitizeIntegerVndInput(e.target.value),
                               }))
                             }
                             placeholder={String(fallbackDiscounted)}
@@ -3121,7 +3221,7 @@ export function WholesaleExportPanel({
                               hasDirty
                                 ? 'border-emerald-500 bg-emerald-50/40'
                                 : 'border-slate-300 bg-white'
-                            } ${NO_SPINNER_CLASS}`}
+                            }`}
                           />
                         </td>
                       </tr>

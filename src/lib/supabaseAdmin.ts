@@ -1100,8 +1100,8 @@ export async function upsertAdminProduct(
       barcode: input.barcode?.trim() || null,
       name: input.name.trim(),
       brand: input.brand?.trim() || null,
-      selling_price: Math.max(0, Number(input.sellingPrice) || 0),
-      cost_price: Math.max(0, Number(input.costPrice) || 0),
+      selling_price: Math.max(0, Math.round(Number(input.sellingPrice) || 0)),
+      cost_price: Math.max(0, Math.round(Number(input.costPrice) || 0)),
       stock_quantity: Number(input.stockQuantity) || 0,
       min_stock:
         input.minStock !== null &&
@@ -2777,10 +2777,12 @@ export async function upsertPriceTier(input: {
     const payload = {
       code: cleanCode,
       name: input.name.trim(),
-      discount_percent: Math.min(
-        100,
-        Math.max(0, Number(input.discountPercent) || 0),
-      ),
+      discount_percent:
+        Math.round(
+          Math.min(100, Math.max(0, Number(input.discountPercent) || 0)) *
+            100 *
+            (1 + Number.EPSILON),
+        ) / 100,
       sort_order: Number(input.sortOrder) || 0,
       is_default: Boolean(input.isDefault),
       is_active: Boolean(input.isActive),

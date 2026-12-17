@@ -114,7 +114,8 @@ export function resolveTierBaseUnitPrice(
     return { unitPrice: customPrice, source: 'custom' };
   }
 
-  const pct = Math.min(100, Math.max(0, Number(tier.discountPercent) || 0));
+  const rawPct = Math.min(100, Math.max(0, Number(tier.discountPercent) || 0));
+  const pct = Math.round(rawPct * 100 * (1 + Number.EPSILON)) / 100;
   if (pct > 0 && retailPrice > 0) {
     return {
       unitPrice: Math.max(0, Math.round(retailPrice * (1 - pct / 100))),
@@ -142,8 +143,11 @@ export function computeWholesaleLineTotal(input: {
   discountAmount: number;
 }): number {
   const qty = Math.max(0, Number(input.quantity) || 0);
-  const price = Math.max(0, Number(input.unitPrice) || 0);
-  const discount = Math.min(price, Math.max(0, Number(input.discountAmount) || 0));
+  const price = Math.max(0, Math.round(Number(input.unitPrice) || 0));
+  const discount = Math.min(
+    price,
+    Math.max(0, Math.round(Number(input.discountAmount) || 0)),
+  );
   return Math.max(0, Math.round(qty * (price - discount)));
 }
 
@@ -172,8 +176,11 @@ export function calculateWholesaleOrderTotals(
   for (const item of items) {
     const qty = Math.max(0, Number(item.quantity) || 0);
     const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
-    const price = Math.max(0, Number(item.unitPrice) || 0);
-    const disc = Math.min(price, Math.max(0, Number(item.discountAmount) || 0));
+    const price = Math.max(0, Math.round(Number(item.unitPrice) || 0));
+    const disc = Math.min(
+      price,
+      Math.max(0, Math.round(Number(item.discountAmount) || 0)),
+    );
     const costPerBase = Math.max(0, Number(item.costPrice) || 0);
 
     grossSubtotal += Math.round(qty * price);

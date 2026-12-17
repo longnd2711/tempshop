@@ -60,6 +60,7 @@ import {
   formatVnNumber,
   formatVnd,
   normalizeVietnameseText,
+  sanitizeIntegerVndInput,
 } from '../utils/shopLogic';
 import {
   sortRowsByMultiColumns,
@@ -1438,6 +1439,7 @@ export function CashbookAdminPanel({
             </div>
 
             <form
+              noValidate
               onSubmit={(e) => void handleSubmitVoucher(e)}
               className="p-6 space-y-4 overflow-y-auto"
             >
@@ -1761,12 +1763,12 @@ export function CashbookAdminPanel({
                   </label>
                   <input
                     id="voucher-amount-input"
-                    type="number"
-                    min="1"
-                    step="1000"
-                    required
+                    type="text"
+                    inputMode="numeric"
                     value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
+                    onChange={(e) =>
+                      setAmountInput(sanitizeIntegerVndInput(e.target.value))
+                    }
                     placeholder="VD: 500000"
                     className={`w-full min-h-[40px] px-3 py-2 text-sm font-mono font-bold text-slate-900 border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
                   />

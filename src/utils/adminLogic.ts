@@ -362,12 +362,13 @@ export function syncDiscountFromPercent(
   discountAmount: number;
   netUnitCost: number;
 } {
-  const unitCost = Math.max(0, Number(unitCostInput) || 0);
-  const pct = Math.min(100, Math.max(0, Number(discountPercentInput) || 0));
+  const unitCost = Math.max(0, Math.round(Number(unitCostInput) || 0));
+  const rawPct = Math.min(100, Math.max(0, Number(discountPercentInput) || 0));
+  const pct = Math.round(rawPct * 100 * (1 + Number.EPSILON)) / 100;
   const discountAmount = Math.round((unitCost * pct) / 100);
   const netUnitCost = Math.max(0, unitCost - discountAmount);
   return {
-    discountPercent: Number(pct.toFixed(2)),
+    discountPercent: pct,
     discountAmount,
     netUnitCost,
   };
@@ -385,7 +386,9 @@ export function syncDiscountFromAmount(
   const rawAmt = Math.max(0, Math.round(Number(discountAmountInput) || 0));
   const discountAmount = unitCost > 0 ? Math.min(unitCost, rawAmt) : 0;
   const discountPercent =
-    unitCost > 0 ? Number(((discountAmount / unitCost) * 100).toFixed(2)) : 0;
+    unitCost > 0
+      ? Math.round(((discountAmount / unitCost) * 100) * 100 * (1 + Number.EPSILON)) / 100
+      : 0;
   const netUnitCost = Math.max(0, unitCost - discountAmount);
   return {
     discountPercent,
@@ -403,8 +406,11 @@ export function computePurchaseLineTotal(
   lineTotal: number;
 } {
   const qty = Math.max(0, Number(quantityInput) || 0);
-  const unitCost = Math.max(0, Number(unitCostInput) || 0);
-  const discountAmt = Math.min(unitCost, Math.max(0, Number(discountAmountInput) || 0));
+  const unitCost = Math.max(0, Math.round(Number(unitCostInput) || 0));
+  const discountAmt = Math.min(
+    unitCost,
+    Math.max(0, Math.round(Number(discountAmountInput) || 0)),
+  );
   const netUnitCost = Math.max(0, unitCost - discountAmt);
   return {
     netUnitCost,
@@ -2264,7 +2270,11 @@ export function parseNullableVatPercent(raw: unknown): {
   if (!Number.isFinite(num) || num < 0 || num > 100) {
     return { value: null, isValid: false };
   }
-  return { value: Number(num.toFixed(2)), isValid: true };
+  const clamped = Math.min(100, Math.max(0, num));
+  return {
+    value: Math.round(clamped * 100 * (1 + Number.EPSILON)) / 100,
+    isValid: true,
+  };
 }
 
 export function resolveProductVatPercent(
@@ -2279,8 +2289,9 @@ export function resolveProductVatPercent(
     product.vatPercent !== undefined &&
     Number.isFinite(Number(product.vatPercent))
   ) {
+    const clamped = Math.min(100, Math.max(0, Number(product.vatPercent)));
     return {
-      vatPercent: Math.min(100, Math.max(0, Number(product.vatPercent))),
+      vatPercent: Math.round(clamped * 100 * (1 + Number.EPSILON)) / 100,
       source: 'product',
     };
   }
@@ -2303,8 +2314,9 @@ export function resolveProductVatPercent(
     matchedCatVat !== undefined &&
     Number.isFinite(Number(matchedCatVat))
   ) {
+    const clamped = Math.min(100, Math.max(0, Number(matchedCatVat)));
     return {
-      vatPercent: Math.min(100, Math.max(0, Number(matchedCatVat))),
+      vatPercent: Math.round(clamped * 100 * (1 + Number.EPSILON)) / 100,
       source: 'category',
     };
   }

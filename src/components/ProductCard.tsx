@@ -6,6 +6,7 @@ import {
   formatStockAndOrderedDisplay,
   formatVnd,
   MAX_ORDER_QUANTITY,
+  sanitizeIntegerVndInput,
 } from '../utils/shopLogic';
 import { SafeImage } from './SafeImage';
 
@@ -134,13 +135,11 @@ export function ProductCard({
                 <Minus className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
               <input
-                type="number"
-                min={0}
-                max={MAX_ORDER_QUANTITY}
+                type="text"
                 inputMode="numeric"
                 value={qtyInput}
                 onChange={(e) => {
-                  const val = e.target.value;
+                  const val = sanitizeIntegerVndInput(e.target.value);
                   setQtyInput(val);
                   const parsed = Number(val);
                   if (

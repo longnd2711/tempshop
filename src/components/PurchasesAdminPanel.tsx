@@ -92,6 +92,10 @@ import {
   formatVnd,
   getProductActivityTimestamp,
   normalizeVietnameseText,
+  parseClampedPercent,
+  sanitizeDecimalDraftInput,
+  sanitizeIntegerVndInput,
+  sanitizePercentDraftInput,
   searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
@@ -321,6 +325,9 @@ export function PurchasesAdminPanel({
   );
   const [qtyInputMap, setQtyInputMap] = useState<Record<number, string>>({});
   const [conversionInputMap, setConversionInputMap] = useState<
+    Record<number, string>
+  >({});
+  const [discountPctInputMap, setDiscountPctInputMap] = useState<
     Record<number, string>
   >({});
   const [formError, setFormError] = useState<string | null>(null);
@@ -1323,7 +1330,7 @@ export function PurchasesAdminPanel({
     if (discountDriver === 'percent') {
       const synced = syncDiscountFromPercent(
         cleanCost,
-        Number(draftDiscountPercent) || 0,
+        parseClampedPercent(draftDiscountPercent),
       );
       setDraftDiscountAmount(String(synced.discountAmount));
     } else {
@@ -1337,10 +1344,14 @@ export function PurchasesAdminPanel({
   };
 
   const handleDraftDiscountPercentChange = (rawValue: string) => {
-    setDraftDiscountPercent(rawValue);
+    const sanitized = sanitizePercentDraftInput(rawValue);
+    setDraftDiscountPercent(sanitized);
     setDiscountDriver('percent');
     const unitCost = parsePurchaseIntegerInput(draftUnitCost);
-    const synced = syncDiscountFromPercent(unitCost, Number(rawValue) || 0);
+    const synced = syncDiscountFromPercent(
+      unitCost,
+      sanitized === '' ? 0 : parseClampedPercent(sanitized),
+    );
     setDraftDiscountAmount(String(synced.discountAmount));
   };
 
@@ -1363,8 +1374,8 @@ export function PurchasesAdminPanel({
     );
     const discountPercent =
       unitCost > 0
-        ? Number(((discountAmount / unitCost) * 100).toFixed(2))
-        : Math.min(100, Math.max(0, Number(draftDiscountPercent) || 0));
+        ? Math.round(((discountAmount / unitCost) * 100) * 100 * (1 + Number.EPSILON)) / 100
+        : parseClampedPercent(draftDiscountPercent);
     const sellingPrice = parsePurchaseIntegerInput(draftSellingPrice);
     const { netUnitCost, lineTotal } = computePurchaseLineTotal(
       qty,
@@ -1582,6 +1593,7 @@ export function PurchasesAdminPanel({
     setCustomUomRowMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
     setQtyInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
     setConversionInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
+    setDiscountPctInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
     setDraftItems((prev) => {
       const filtered = prev.filter((_, i) => i !== idx);
       return filtered.length > 0 ? filtered : [createEmptyPurchaseDraftRow()];
@@ -1626,6 +1638,7 @@ export function PurchasesAdminPanel({
     setCustomUomRowMap({});
     setQtyInputMap({});
     setConversionInputMap({});
+    setDiscountPctInputMap({});
     const combinedConflicts = evaluatePurchaseDraftConflicts(nextItems, products);
     const conflictSuffix =
       parsed.conflictCount > 0 || combinedConflicts.length > 0
@@ -3345,12 +3358,17 @@ export function PurchasesAdminPanel({
                               Quy đổi
                             </label>
                             <input
-                              type="number"
-                              min="0.01"
-                              step="any"
+                              type="text"
+                              inputMode="decimal"
                               value={newConversionRate}
-                              onChange={(e) => setNewConversionRate(e.target.value)}
-                              className="w-full min-h-[40px] px-2.5 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                              onChange={(e) =>
+                                setNewConversionRate(
+                                  sanitizeDecimalDraftInput(e.target.value, {
+                                    maxDecimals: 2,
+                                  }),
+                                )
+                              }
+                              className="w-full min-h-[40px] px-2.5 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                             />
                           </div>
                         </div>
@@ -3386,14 +3404,16 @@ export function PurchasesAdminPanel({
                           </label>
                           <input
                             id="new-product-vat"
-                            type="number"
-                            min="0"
-                            max="100"
-                            step="any"
+                            type="text"
+                            inputMode="decimal"
                             value={newVatPercent}
-                            onChange={(e) => setNewVatPercent(e.target.value)}
+                            onChange={(e) =>
+                              setNewVatPercent(
+                                sanitizePercentDraftInput(e.target.value),
+                              )
+                            }
                             placeholder="Theo nhóm hàng"
-                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                            className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                           />
                         </div>
 
@@ -3451,15 +3471,14 @@ export function PurchasesAdminPanel({
                             Giảm giá %
                           </label>
                           <input
-                            type="number"
-                            min="0"
-                            max="100"
-                            step="any"
+                            type="text"
+                            inputMode="decimal"
                             value={draftDiscountPercent}
                             onChange={(e) =>
                               handleDraftDiscountPercentChange(e.target.value)
                             }
-                            className={`w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                            placeholder="0"
+                            className="w-full min-h-[40px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
                           />
                         </div>
 
@@ -3897,22 +3916,28 @@ export function PurchasesAdminPanel({
                                           x
                                         </span>
                                         <input
-                                          type="number"
-                                          min="0.01"
-                                          step="any"
+                                          type="text"
+                                          inputMode="decimal"
                                           aria-label={`Quy đổi ĐVT dòng ${idx + 1}`}
                                           value={
                                             conversionInputMap[idx] ??
                                             String(item.conversionFactor)
                                           }
                                           onChange={(e) => {
-                                            const rawVal = e.target.value;
+                                            const rawVal = sanitizeDecimalDraftInput(
+                                              e.target.value,
+                                              { maxDecimals: 2 },
+                                            );
                                             setConversionInputMap((prev) => ({
                                               ...prev,
                                               [idx]: rawVal,
                                             }));
                                             const parsed = Number(rawVal);
-                                            if (Number.isFinite(parsed) && parsed > 0) {
+                                            if (
+                                              rawVal !== '' &&
+                                              Number.isFinite(parsed) &&
+                                              parsed > 0
+                                            ) {
                                               handleUpdateCustomUom(idx, {
                                                 conversionFactor: parsed,
                                               });
@@ -4044,18 +4069,41 @@ export function PurchasesAdminPanel({
                                   <div className="space-y-1.5">
                                     <div className="flex items-center gap-1">
                                       <input
-                                        type="number"
-                                        min="0"
-                                        max="100"
-                                        step="any"
+                                        type="text"
+                                        inputMode="decimal"
+                                        placeholder="0"
                                         aria-label={`Giảm giá % dòng ${idx + 1}`}
-                                        value={item.discountPercent}
-                                        onChange={(e) =>
+                                        value={
+                                          discountPctInputMap[idx] ??
+                                          (item.discountPercent === 0
+                                            ? ''
+                                            : String(item.discountPercent))
+                                        }
+                                        onChange={(e) => {
+                                          const sanitized =
+                                            sanitizePercentDraftInput(
+                                              e.target.value,
+                                            );
+                                          setDiscountPctInputMap((prev) => ({
+                                            ...prev,
+                                            [idx]: sanitized,
+                                          }));
                                           handleUpdateDraftRow(idx, {
-                                            discountPercent: Number(e.target.value),
+                                            discountPercent:
+                                              sanitized === ''
+                                                ? 0
+                                                : parseClampedPercent(sanitized),
+                                          });
+                                        }}
+                                        onBlur={() =>
+                                          setDiscountPctInputMap((prev) => {
+                                            if (prev[idx] === undefined) return prev;
+                                            const next = { ...prev };
+                                            delete next[idx];
+                                            return next;
                                           })
                                         }
-                                        className={`w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
+                                        className="w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg"
                                       />
                                       <span className="text-[11px] text-slate-500 w-3 text-left shrink-0">
                                         %
@@ -4072,13 +4120,19 @@ export function PurchasesAdminPanel({
                                             ? ''
                                             : String(item.discountAmount)
                                         }
-                                        onChange={(e) =>
+                                        onChange={(e) => {
+                                          setDiscountPctInputMap((prev) => {
+                                            if (prev[idx] === undefined) return prev;
+                                            const next = { ...prev };
+                                            delete next[idx];
+                                            return next;
+                                          });
                                           handleUpdateDraftRow(idx, {
                                             discountAmount: parsePurchaseIntegerInput(
                                               e.target.value,
                                             ),
-                                          })
-                                        }
+                                          });
+                                        }}
                                         className={`w-full min-h-[30px] px-2 py-1 text-right text-xs font-mono border border-slate-300 rounded-lg ${NO_SPINNER_CLASS}`}
                                       />
                                       <span className="text-[11px] text-slate-500 w-3 text-left shrink-0">
@@ -5640,12 +5694,16 @@ export function PurchasesAdminPanel({
                     </label>
                     <input
                       id="need-import-manual-threshold"
-                      type="number"
-                      step="1"
+                      type="text"
+                      inputMode="numeric"
                       value={manualThresholdInput}
-                      onChange={(e) => setManualThresholdInput(e.target.value)}
+                      onChange={(e) =>
+                        setManualThresholdInput(
+                          sanitizeIntegerVndInput(e.target.value),
+                        )
+                      }
                       placeholder="VD: 5"
-                      className={`w-24 min-h-[36px] px-2.5 py-1 text-sm text-right font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 ${NO_SPINNER_CLASS}`}
+                      className="w-24 min-h-[36px] px-2.5 py-1 text-sm text-right font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
                     />
                   </div>
                 </div>
@@ -5919,15 +5977,14 @@ export function PurchasesAdminPanel({
                           </td>
                           <td className="py-3 px-3 text-right whitespace-nowrap">
                             <input
-                              type="number"
-                              min="0"
-                              step="1"
+                              type="text"
+                              inputMode="numeric"
                               disabled={isSavingRowBounds}
                               aria-label={`Tồn nhỏ nhất ${cand.product.name}`}
                               placeholder="—"
                               value={minInputVal}
                               onChange={(e) => {
-                                const val = e.target.value;
+                                const val = sanitizeIntegerVndInput(e.target.value);
                                 setStockBoundsDraftMap((prev) => ({
                                   ...prev,
                                   [cand.product.id]: {
@@ -5948,20 +6005,19 @@ export function PurchasesAdminPanel({
                                   e.currentTarget.blur();
                                 }
                               }}
-                              className={`w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60 ${NO_SPINNER_CLASS}`}
+                              className="w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60"
                             />
                           </td>
                           <td className="py-3 px-3 text-right whitespace-nowrap">
                             <input
-                              type="number"
-                              min="0"
-                              step="1"
+                              type="text"
+                              inputMode="numeric"
                               disabled={isSavingRowBounds}
                               aria-label={`Tồn lớn nhất ${cand.product.name}`}
                               placeholder="—"
                               value={maxInputVal}
                               onChange={(e) => {
-                                const val = e.target.value;
+                                const val = sanitizeIntegerVndInput(e.target.value);
                                 setStockBoundsDraftMap((prev) => ({
                                   ...prev,
                                   [cand.product.id]: {
@@ -5982,24 +6038,25 @@ export function PurchasesAdminPanel({
                                   e.currentTarget.blur();
                                 }
                               }}
-                              className={`w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60 ${NO_SPINNER_CLASS}`}
+                              className="w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60"
                             />
                           </td>
                           <td className="py-3 px-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
                               <input
-                                type="number"
-                                min="0"
-                                step="1"
+                                type="text"
+                                inputMode="numeric"
                                 aria-label={`Số lượng cần nhập ${cand.product.name}`}
                                 value={qtyInput}
                                 onChange={(e) =>
                                   setCustomNeedQtyMap((prev) => ({
                                     ...prev,
-                                    [cand.product.id]: e.target.value,
+                                    [cand.product.id]: sanitizeIntegerVndInput(
+                                      e.target.value,
+                                    ),
                                   }))
                                 }
-                                className={`w-20 min-h-[34px] px-2 py-1 text-right text-sm font-semibold tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 ${NO_SPINNER_CLASS}`}
+                                className="w-20 min-h-[34px] px-2 py-1 text-right text-sm font-semibold font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
                               />
                               <span className="text-xs text-slate-500">
                                 {baseUnit}

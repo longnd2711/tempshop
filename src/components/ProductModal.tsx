@@ -6,6 +6,7 @@ import {
   formatStockAndOrderedDisplay,
   formatVnd,
   MAX_ORDER_QUANTITY,
+  sanitizeIntegerVndInput,
 } from '../utils/shopLogic';
 import { SafeImage } from './SafeImage';
 
@@ -205,13 +206,11 @@ export function ProductModal({
                   </button>
                   <input
                     id="product-modal-qty"
-                    type="number"
-                    min={1}
-                    max={MAX_ORDER_QUANTITY}
+                    type="text"
                     inputMode="numeric"
                     value={qtyInput}
                     onChange={(e) => {
-                      const val = e.target.value;
+                      const val = sanitizeIntegerVndInput(e.target.value);
                       setQtyInput(val);
                       const parsed = Number(val);
                       if (val.trim() !== '' && Number.isFinite(parsed) && parsed > 0) {

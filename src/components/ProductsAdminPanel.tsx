@@ -69,6 +69,10 @@ import {
   formatVnNumber,
   formatVnd,
   normalizeVietnameseText,
+  parseRoundedVnd,
+  sanitizeDecimalDraftInput,
+  sanitizeIntegerVndInput,
+  sanitizePercentDraftInput,
   searchAndRankProducts,
   sortProductsByNewest,
 } from '../utils/shopLogic';
@@ -703,17 +707,17 @@ export function ProductsAdminPanel({
     setIsSavingProduct(true);
     try {
       const trimmedMin = productForm.minStock.trim();
-      const parsedMin = trimmedMin ? Number(trimmedMin) : null;
+      const parsedMin = trimmedMin ? Number(trimmedMin.replace(',', '.')) : null;
       const minStockValue =
         parsedMin !== null && Number.isFinite(parsedMin)
-          ? Math.max(0, parsedMin)
+          ? Math.max(0, Math.round(parsedMin))
           : null;
 
       const trimmedMax = productForm.maxStock.trim();
-      const parsedMax = trimmedMax ? Number(trimmedMax) : null;
+      const parsedMax = trimmedMax ? Number(trimmedMax.replace(',', '.')) : null;
       const maxStockValue =
         parsedMax !== null && Number.isFinite(parsedMax)
-          ? Math.max(0, parsedMax)
+          ? Math.max(0, Math.round(parsedMax))
           : null;
 
       const baseUnitLabel =
@@ -724,9 +728,9 @@ export function ProductsAdminPanel({
       }
       for (const row of productForm.packRows) {
         const lbl = row.label.trim();
-        const fac = Number(row.factor);
+        const fac = Number(String(row.factor).replace(',', '.'));
         if (lbl && Number.isFinite(fac) && fac > 0) {
-          rawPackOptions.push({ label: lbl, factor: fac });
+          rawPackOptions.push({ label: lbl, factor: Math.round(fac * 100) / 100 });
         }
       }
       const normalizedPackOptions = normalizePurchasePackOptions(
@@ -785,16 +789,21 @@ export function ProductsAdminPanel({
         barcode: productForm.barcode,
         name: productForm.name,
         brand: productForm.brand,
-        sellingPrice: Number(productForm.sellingPrice) || 0,
-        costPrice: Number(productForm.costPrice) || 0,
+        sellingPrice: parseRoundedVnd(productForm.sellingPrice),
+        costPrice: parseRoundedVnd(productForm.costPrice),
         vatPercent: parsedVat.value,
-        stockQuantity: Number(productForm.stockQuantity) || 0,
+        stockQuantity:
+          Number(productForm.stockQuantity.replace(',', '.')) || 0,
         purchasePackOptions: normalizedPackOptions,
         minStock: minStockValue,
         maxStock: maxStockValue,
         baseUnit: productForm.baseUnit,
         unit: productForm.unit,
-        conversionRate: Number(productForm.conversionRate) || 1,
+        conversionRate:
+          Math.max(
+            0.01,
+            Number(productForm.conversionRate.replace(',', '.')) || 1,
+          ),
         variants: parseVariantsInput(productForm.variantsText),
         imageUrls: finalImageUrls,
         notes: productForm.notes,
@@ -890,7 +899,7 @@ export function ProductsAdminPanel({
         name: categoryForm.name,
         slug: resolvedSlug,
         parentId: categoryForm.parentId || null,
-        sortOrder: Number(categoryForm.sortOrder) || 0,
+        sortOrder: Math.round(Number(categoryForm.sortOrder) || 0),
         vatPercent: parsedCatVat.value,
         isActive: categoryForm.isActive,
         isFeatured: categoryForm.isFeatured,
@@ -1377,14 +1386,14 @@ export function ProductsAdminPanel({
                     </select>
                     {bulkVatMode === 'set' && (
                       <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.5"
+                        type="text"
+                        inputMode="decimal"
                         aria-label="Nhập phần trăm thuế VAT hàng loạt"
                         value={bulkVatVal}
-                        onChange={(e) => setBulkVatVal(e.target.value)}
-                        placeholder="VD: 8"
+                        onChange={(e) =>
+                          setBulkVatVal(sanitizePercentDraftInput(e.target.value))
+                        }
+                        placeholder="VD: 8 hoặc 8.25"
                         className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
                       />
                     )}
@@ -1457,11 +1466,12 @@ export function ProductsAdminPanel({
                     </select>
                     {bulkMinMode === 'set' && (
                       <input
-                        type="number"
-                        min="0"
-                        step="1"
+                        type="text"
+                        inputMode="numeric"
                         value={bulkMinVal}
-                        onChange={(e) => setBulkMinVal(e.target.value)}
+                        onChange={(e) =>
+                          setBulkMinVal(sanitizeIntegerVndInput(e.target.value))
+                        }
                         placeholder="VD: 5"
                         className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
                       />
@@ -1488,11 +1498,12 @@ export function ProductsAdminPanel({
                     </select>
                     {bulkMaxMode === 'set' && (
                       <input
-                        type="number"
-                        min="0"
-                        step="1"
+                        type="text"
+                        inputMode="numeric"
                         value={bulkMaxVal}
-                        onChange={(e) => setBulkMaxVal(e.target.value)}
+                        onChange={(e) =>
+                          setBulkMaxVal(sanitizeIntegerVndInput(e.target.value))
+                        }
                         placeholder="VD: 50"
                         className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
                       />
@@ -1842,14 +1853,14 @@ export function ProductsAdminPanel({
                     </select>
                     {bulkCatVatMode === 'set' && (
                       <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.5"
+                        type="text"
+                        inputMode="decimal"
                         aria-label="Nhập phần trăm thuế GTGT nhóm hàng loạt"
                         value={bulkCatVatVal}
-                        onChange={(e) => setBulkCatVatVal(e.target.value)}
-                        placeholder="VD: 8"
+                        onChange={(e) =>
+                          setBulkCatVatVal(sanitizePercentDraftInput(e.target.value))
+                        }
+                        placeholder="VD: 8 hoặc 8.25"
                         className="w-24 min-h-[36px] px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded-md"
                       />
                     )}
@@ -2098,6 +2109,7 @@ export function ProductsAdminPanel({
             </div>
 
             <form
+              noValidate
               onSubmit={(e) => void handleSaveProduct(e)}
               className="p-6 space-y-4"
             >
@@ -2198,17 +2210,16 @@ export function ProductsAdminPanel({
                     Giá bán (VNĐ, đã gồm thuế)
                   </label>
                   <input
-                    type="number"
-                    min="0"
-                    step="100"
+                    type="text"
+                    inputMode="numeric"
                     value={productForm.sellingPrice}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        sellingPrice: e.target.value,
+                        sellingPrice: sanitizeIntegerVndInput(e.target.value),
                       }))
                     }
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -2217,19 +2228,17 @@ export function ProductsAdminPanel({
                   </label>
                   <input
                     id="product-vat-percent"
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="0.5"
+                    type="text"
+                    inputMode="decimal"
                     value={productForm.vatPercent}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        vatPercent: e.target.value,
+                        vatPercent: sanitizePercentDraftInput(e.target.value),
                       }))
                     }
                     placeholder="Theo nhóm"
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -2237,17 +2246,16 @@ export function ProductsAdminPanel({
                     Giá nhập (VNĐ)
                   </label>
                   <input
-                    type="number"
-                    min="0"
-                    step="100"
+                    type="text"
+                    inputMode="numeric"
                     value={productForm.costPrice}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        costPrice: e.target.value,
+                        costPrice: sanitizeIntegerVndInput(e.target.value),
                       }))
                     }
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -2255,16 +2263,19 @@ export function ProductsAdminPanel({
                     Tồn kho hiện tại
                   </label>
                   <input
-                    type="number"
-                    step="1"
+                    type="text"
+                    inputMode="decimal"
                     value={productForm.stockQuantity}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        stockQuantity: e.target.value,
+                        stockQuantity: sanitizeDecimalDraftInput(e.target.value, {
+                          maxDecimals: 2,
+                          allowNegative: true,
+                        }),
                       }))
                     }
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
               </div>
@@ -2290,18 +2301,17 @@ export function ProductsAdminPanel({
                     Tồn tối thiểu (để trống = null)
                   </label>
                   <input
-                    type="number"
-                    min="0"
-                    step="1"
+                    type="text"
+                    inputMode="numeric"
                     value={productForm.minStock}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        minStock: e.target.value,
+                        minStock: sanitizeIntegerVndInput(e.target.value),
                       }))
                     }
                     placeholder="Không bắt buộc"
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -2309,18 +2319,17 @@ export function ProductsAdminPanel({
                     Tồn lớn nhất (để trống = null)
                   </label>
                   <input
-                    type="number"
-                    min="0"
-                    step="1"
+                    type="text"
+                    inputMode="numeric"
                     value={productForm.maxStock}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        maxStock: e.target.value,
+                        maxStock: sanitizeIntegerVndInput(e.target.value),
                       }))
                     }
                     placeholder="Không bắt buộc"
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
               </div>
@@ -2365,17 +2374,18 @@ export function ProductsAdminPanel({
                     Tỷ lệ quy đổi
                   </label>
                   <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
+                    type="text"
+                    inputMode="decimal"
                     value={productForm.conversionRate}
                     onChange={(e) =>
                       setProductForm((prev) => ({
                         ...prev,
-                        conversionRate: e.target.value,
+                        conversionRate: sanitizeDecimalDraftInput(e.target.value, {
+                          maxDecimals: 2,
+                        }),
                       }))
                     }
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
               </div>
@@ -2444,20 +2454,27 @@ export function ProductsAdminPanel({
                           className="flex-1 min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
                         />
                         <input
-                          type="number"
-                          min="1"
-                          step="1"
+                          type="text"
+                          inputMode="decimal"
                           value={row.factor}
                           onChange={(e) =>
                             setProductForm((prev) => ({
                               ...prev,
                               packRows: prev.packRows.map((r, i) =>
-                                i === idx ? { ...r, factor: e.target.value } : r,
+                                i === idx
+                                  ? {
+                                      ...r,
+                                      factor: sanitizeDecimalDraftInput(
+                                        e.target.value,
+                                        { maxDecimals: 2 },
+                                      ),
+                                    }
+                                  : r,
                               ),
                             }))
                           }
                           placeholder="Số lượng quy đổi (VD: 20)"
-                          className="w-36 min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                          className="w-36 min-h-[36px] px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
                         />
                         <button
                           type="button"
@@ -2907,6 +2924,7 @@ export function ProductsAdminPanel({
             </div>
 
             <form
+              noValidate
               onSubmit={(e) => void handleSaveCategory(e)}
               className="p-6 space-y-4"
             >
@@ -2988,19 +3006,17 @@ export function ProductsAdminPanel({
                   </label>
                   <input
                     id="category-vat-percent"
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="0.5"
+                    type="text"
+                    inputMode="decimal"
                     value={categoryForm.vatPercent}
                     onChange={(e) =>
                       setCategoryForm((prev) => ({
                         ...prev,
-                        vatPercent: e.target.value,
+                        vatPercent: sanitizePercentDraftInput(e.target.value),
                       }))
                     }
-                    placeholder="VD: 8 hoặc 10"
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    placeholder="VD: 8 hoặc 8.25"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
 
@@ -3009,16 +3025,18 @@ export function ProductsAdminPanel({
                     Thứ tự hiển thị
                   </label>
                   <input
-                    type="number"
-                    step="1"
+                    type="text"
+                    inputMode="numeric"
                     value={categoryForm.sortOrder}
                     onChange={(e) =>
                       setCategoryForm((prev) => ({
                         ...prev,
-                        sortOrder: e.target.value,
+                        sortOrder: e.target.value
+                          .replace(/[^\d-]/g, '')
+                          .replace(/(?!^)-/g, ''),
                       }))
                     }
-                    className="w-full min-h-[40px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                   />
                 </div>
               </div>

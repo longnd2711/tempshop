@@ -329,8 +329,10 @@ export function openOrderInPosTabs(
   const subtotal = order.items.reduce(
     (sum, item) =>
       sum +
-      Math.max(0, Number(item.unitPrice) || 0) *
-        Math.max(0, Number(item.quantity) || 0),
+      Math.round(
+        Math.max(0, Math.round(Number(item.unitPrice) || 0)) *
+          Math.max(0, Number(item.quantity) || 0),
+      ),
     0,
   );
   const discountState = syncOrderDiscountFromAmount(
@@ -411,27 +413,28 @@ export function calculatePosOrderTotals(
     (sum, item) => sum + Math.max(0, Number(item.quantity) || 0),
     0,
   );
-  const subtotal = items.reduce(
+  const roundedSubtotal = items.reduce(
     (sum, item) =>
       sum +
-      Math.max(0, Number(item.unitPrice) || 0) *
-        Math.max(0, Number(item.quantity) || 0),
+      Math.round(
+        Math.max(0, Math.round(Number(item.unitPrice) || 0)) *
+          Math.max(0, Number(item.quantity) || 0),
+      ),
     0,
   );
-  const roundedSubtotal = Math.round(subtotal);
   const clampedDiscount = Math.min(
     roundedSubtotal,
     Math.max(0, Math.round(Number(discountAmountInput) || 0)),
   );
   const discountPercent =
     roundedSubtotal > 0
-      ? Number(((clampedDiscount / roundedSubtotal) * 100).toFixed(2))
+      ? Math.round(((clampedDiscount / roundedSubtotal) * 100) * 100 * (1 + Number.EPSILON)) / 100
       : 0;
   const extraFeeTotal = sumExtraFees(extraFees);
   const total = Math.max(0, roundedSubtotal - clampedDiscount) + extraFeeTotal;
 
   return {
-    itemCount,
+    itemCount: Number(itemCount.toFixed(2)),
     subtotal: roundedSubtotal,
     discountAmount: clampedDiscount,
     discountPercent,
@@ -449,10 +452,11 @@ export function syncOrderDiscountFromPercent(
   total: number;
 } {
   const subtotal = Math.max(0, Math.round(Number(subtotalInput) || 0));
-  const pct = Math.min(100, Math.max(0, Number(percentInput) || 0));
+  const rawPct = Math.min(100, Math.max(0, Number(percentInput) || 0));
+  const pct = Math.round(rawPct * 100 * (1 + Number.EPSILON)) / 100;
   const discountAmount = Math.round((subtotal * pct) / 100);
   return {
-    discountPercent: Number(pct.toFixed(2)),
+    discountPercent: pct,
     discountAmount,
     total: Math.max(0, subtotal - discountAmount),
   };
@@ -470,7 +474,9 @@ export function syncOrderDiscountFromAmount(
   const rawAmt = Math.max(0, Math.round(Number(amountInput) || 0));
   const discountAmount = subtotal > 0 ? Math.min(subtotal, rawAmt) : 0;
   const discountPercent =
-    subtotal > 0 ? Number(((discountAmount / subtotal) * 100).toFixed(2)) : 0;
+    subtotal > 0
+      ? Math.round(((discountAmount / subtotal) * 100) * 100 * (1 + Number.EPSILON)) / 100
+      : 0;
   return {
     discountPercent,
     discountAmount,

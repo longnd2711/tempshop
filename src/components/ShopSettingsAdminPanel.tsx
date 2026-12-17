@@ -43,6 +43,7 @@ import {
   normalizeSortOption,
   printOrderDocument,
 } from '../utils/shopSettings';
+import { sanitizeIntegerVndInput } from '../utils/shopLogic';
 
 interface ShopSettingsAdminPanelProps {
   settings: ShopSettings;
@@ -114,6 +115,9 @@ export function ShopSettingsAdminPanel({
     lanPrinter: normalizeLanPrinterConfig(settings.lanPrinter),
   }));
   const [activeSubTab, setActiveSubTab] = useState<SettingsSectionTab>('general');
+  const [k80WidthDraft, setK80WidthDraft] = useState<string | null>(null);
+  const [lanPortDraft, setLanPortDraft] = useState<string | null>(null);
+  const [lanCharsDraft, setLanCharsDraft] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isTestingLanPrint, setIsTestingLanPrint] = useState(false);
   const [lanTestFeedback, setLanTestFeedback] = useState<{
@@ -382,21 +386,33 @@ export function ShopSettingsAdminPanel({
               />
               <div className="flex items-center gap-1 shrink-0">
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   aria-label="Nhập độ rộng giấy thực tế (mm)"
-                  min={K80_MIN_WIDTH_MM}
-                  max={K80_MAX_WIDTH_MM}
-                  step={1}
-                  value={widthMm}
+                  value={k80WidthDraft ?? String(widthMm)}
                   onChange={(e) => {
-                    const parsed = Number(e.target.value);
-                    if (Number.isFinite(parsed)) {
+                    const cleaned = sanitizeIntegerVndInput(e.target.value);
+                    setK80WidthDraft(cleaned);
+                    if (cleaned === '') return;
+                    const parsed = Number(cleaned);
+                    if (
+                      Number.isFinite(parsed) &&
+                      parsed >= K80_MIN_WIDTH_MM &&
+                      parsed <= K80_MAX_WIDTH_MM
+                    ) {
                       updateUnifiedPrintTemplate({
-                        paperWidthMm: Math.min(
-                          K80_MAX_WIDTH_MM,
-                          Math.max(K80_MIN_WIDTH_MM, Math.round(parsed)),
-                        ),
+                        paperWidthMm: Math.round(parsed),
                       });
+                    }
+                  }}
+                  onBlur={() => {
+                    if (k80WidthDraft !== null) {
+                      if (k80WidthDraft.trim() !== '') {
+                        updateUnifiedPrintTemplate({
+                          paperWidthMm: clampK80PaperWidthMm(k80WidthDraft),
+                        });
+                      }
+                      setK80WidthDraft(null);
                     }
                   }}
                   className="w-16 min-h-[34px] px-2 py-1 text-xs font-mono font-semibold text-right bg-white border border-slate-300 rounded-md"
@@ -622,14 +638,25 @@ export function ShopSettingsAdminPanel({
             </div>
             <input
               id="lan-printer-port"
-              type="number"
-              min={1}
-              max={65535}
-              value={lan.port}
+              type="text"
+              inputMode="numeric"
+              value={lanPortDraft ?? String(lan.port)}
               onChange={(e) => {
-                const parsed = Number(e.target.value);
+                const cleaned = sanitizeIntegerVndInput(e.target.value);
+                setLanPortDraft(cleaned);
+                if (cleaned === '') return;
+                const parsed = Number(cleaned);
                 if (Number.isFinite(parsed)) {
                   updateLanPrinter({ port: Math.round(parsed) });
+                }
+              }}
+              onBlur={() => {
+                if (lanPortDraft !== null) {
+                  const parsed = Number(lanPortDraft);
+                  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+                    updateLanPrinter({ port: Math.round(parsed) });
+                  }
+                  setLanPortDraft(null);
                 }
               }}
               className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
@@ -671,16 +698,27 @@ export function ShopSettingsAdminPanel({
             </label>
             <input
               id="lan-printer-chars"
-              type="number"
-              min={24}
-              max={64}
-              value={lan.charsPerLine}
+              type="text"
+              inputMode="numeric"
+              value={lanCharsDraft ?? String(lan.charsPerLine)}
               onChange={(e) => {
-                const parsed = Number(e.target.value);
-                if (Number.isFinite(parsed)) {
-                  updateLanPrinter({
-                    charsPerLine: Math.min(64, Math.max(24, Math.round(parsed))),
-                  });
+                const cleaned = sanitizeIntegerVndInput(e.target.value);
+                setLanCharsDraft(cleaned);
+                if (cleaned === '') return;
+                const parsed = Number(cleaned);
+                if (Number.isFinite(parsed) && parsed >= 24 && parsed <= 64) {
+                  updateLanPrinter({ charsPerLine: Math.round(parsed) });
+                }
+              }}
+              onBlur={() => {
+                if (lanCharsDraft !== null) {
+                  const parsed = Number(lanCharsDraft);
+                  if (Number.isFinite(parsed)) {
+                    updateLanPrinter({
+                      charsPerLine: Math.min(64, Math.max(24, Math.round(parsed))),
+                    });
+                  }
+                  setLanCharsDraft(null);
                 }
               }}
               className="w-full min-h-[40px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
