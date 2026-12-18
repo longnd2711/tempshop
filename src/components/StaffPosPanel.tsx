@@ -186,6 +186,10 @@ interface StaffPosPanelProps {
   } | null;
   onConsumeAutoCloseNotice?: () => void;
   autoCloseTimeoutMs?: number;
+  onUpdateProductPrice?: (
+    productId: string,
+    newPrice: number,
+  ) => Promise<{ success: boolean; errorMessage?: string }>;
 }
 
 export function StaffPosPanel({
@@ -210,6 +214,7 @@ export function StaffPosPanel({
   autoCloseNotice = null,
   onConsumeAutoCloseNotice,
   autoCloseTimeoutMs = POS_ORDER_AUTO_CLOSE_TIMEOUT_MS,
+  onUpdateProductPrice,
 }: StaffPosPanelProps) {
   const initialState = useMemo(() => loadPosTabsState(), []);
   const [tabs, setTabs] = useState<PosDraftTab[]>(initialState.tabs);
@@ -261,6 +266,78 @@ export function StaffPosPanel({
   const [lineQtyDraftMap, setLineQtyDraftMap] = useState<Record<string, string>>(
     {},
   );
+  const [linePriceDraftMap, setLinePriceDraftMap] = useState<
+    Record<string, string>
+  >({});
+
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasOpenDrafts = tabs.some(
+        (t) => t.items.length > 0 && !t.sourceOrderCode,
+      );
+      if (hasOpenDrafts) {
+        e.preventDefault();
+        e.returnValue =
+          'Bạn có các đơn hàng POS đang mở. Bạn có chắc muốn rời đi không?';
+        return e.returnValue;
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [tabs]);
+
+  const handleUpdateLineUnitPrice = async (item: CartItem, newPrice: number) => {
+    const cleanPrice = Math.max(0, Math.round(Number(newPrice) || 0));
+    const updatedItems = activeTab.items.map((i) =>
+      i.productId === item.productId &&
+      i.variant === item.variant &&
+      i.unit === item.unit
+        ? { ...i, unitPrice: cleanPrice }
+        : i,
+    );
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTab.id
+          ? {
+              ...t,
+              items: updatedItems,
+              lastActivityAtIso: new Date().toISOString(),
+            }
+          : t,
+      ),
+    );
+  };
+
+  const commitLineUnitPrice = async (item: CartItem, rawValue: string) => {
+    const parsed = Number(rawValue);
+    if (rawValue.trim() === '' || !Number.isFinite(parsed) || parsed < 0) return;
+    const cleanPrice = Math.round(parsed);
+    await handleUpdateLineUnitPrice(item, cleanPrice);
+
+    if (
+      (userRole === 'admin' || userRole === 'manager') &&
+      onUpdateProductPrice &&
+      item.productId
+    ) {
+      const shouldUpdateSystem = window.confirm(
+        `Bạn có muốn cập nhật giá bán mới (${formatVnd(cleanPrice)}/${item.unit}) cho sản phẩm "${item.name}" trên toàn hệ thống hay không?`,
+      );
+      if (shouldUpdateSystem) {
+        const res = await onUpdateProductPrice(item.productId, cleanPrice);
+        if (!res.success) {
+          setSubmitMessage({
+            type: 'warning',
+            text: `Không thể cập nhật giá toàn hệ thống: ${res.errorMessage || 'Lỗi kết nối'}`,
+          });
+        } else {
+          setSubmitMessage({
+            type: 'success',
+            text: `Đã cập nhật giá bán mới cho "${item.name}" trên toàn hệ thống.`,
+          });
+        }
+      }
+    }
+  };
   const [discountPercentDraftByTab, setDiscountPercentDraftByTab] = useState<
     Record<string, string | null>
   >({});
@@ -2859,18 +2936,73 @@ export function StaffPosPanel({
                     <p className="text-sm font-semibold text-slate-900 leading-snug">
                       {item.name}
                     </p>
-                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                      {item.variant && item.variant !== 'Tiêu chuẩn'
-                        ? `${item.variant} · `
-                        : ''}
-                      {formatVnd(item.unitPrice)}/{item.unit}
-                      {conv > 1 && (
-                        <span className="text-slate-400">
-                          {' '}
-                          (x{formatVnNumber(conv, { maximumFractionDigits: 2 })} {baseUnitLabel})
-                        </span>
-                      )}
-                    </p>
+                    {userRole === 'admin' || userRole === 'manager' ? (
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 tabular-nums">
+                        {item.variant && item.variant !== 'Tiêu chuẩn'
+                          ? `${item.variant} · `
+                          : ''}
+                        <span>Đơn giá:</span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          disabled={isPosOrderLocked}
+                          aria-label={`Đơn giá ${item.name}`}
+                          value={
+                            linePriceDraftMap[
+                              `${activeTab.id}::${item.productId}::${item.variant}::${item.unit}`
+                            ] ?? String(item.unitPrice)
+                          }
+                          onFocus={(e) => e.currentTarget.select()}
+                          onChange={(e) => {
+                            const val = sanitizeIntegerVndInput(e.target.value);
+                            setLinePriceDraftMap((prev) => ({
+                              ...prev,
+                              [`${activeTab.id}::${item.productId}::${item.variant}::${item.unit}`]: val,
+                            }));
+                            const parsed = Number(val);
+                            if (
+                              val !== '' &&
+                              Number.isFinite(parsed) &&
+                              parsed >= 0
+                            ) {
+                              handleUpdateLineUnitPrice(item, parsed);
+                            }
+                          }}
+                          onBlur={(e) => {
+                            commitLineUnitPrice(item, e.target.value);
+                            setLinePriceDraftMap((prev) => {
+                              const next = { ...prev };
+                              delete next[
+                                `${activeTab.id}::${item.productId}::${item.variant}::${item.unit}`
+                              ];
+                              return next;
+                            });
+                          }}
+                          className="w-24 h-6 px-1.5 text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                        />
+                        <span>/{item.unit}</span>
+                        {conv > 1 && (
+                          <span className="text-slate-400">
+                            (x{formatVnNumber(conv, { maximumFractionDigits: 2 })}{' '}
+                            {baseUnitLabel})
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                        {item.variant && item.variant !== 'Tiêu chuẩn'
+                          ? `${item.variant} · `
+                          : ''}
+                        {formatVnd(item.unitPrice)}/{item.unit}
+                        {conv > 1 && (
+                          <span className="text-slate-400">
+                            {' '}
+                            (x{formatVnNumber(conv, { maximumFractionDigits: 2 })}{' '}
+                            {baseUnitLabel})
+                          </span>
+                        )}
+                      </p>
+                    )}
 
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <button

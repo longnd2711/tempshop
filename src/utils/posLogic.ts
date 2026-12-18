@@ -238,6 +238,7 @@ export function rankCustomerMatchesForQuery(
 export interface PosStorageLike {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
+  removeItem?: (key: string) => void;
 }
 
 function getDefaultPosStorage(): PosStorageLike | null {
@@ -1167,6 +1168,21 @@ export function loadPosTabsState(
   tabs: PosDraftTab[];
   activeTabId: string;
 } {
+  if (typeof window !== 'undefined') {
+    try {
+      const sessionActive = sessionStorage.getItem('vpp_pos_session_active');
+      if (!sessionActive) {
+        if (storage && typeof storage.removeItem === 'function') {
+          storage.removeItem(POS_TABS_STORAGE_KEY);
+        } else if (typeof window !== 'undefined') {
+          window.localStorage.removeItem(POS_TABS_STORAGE_KEY);
+        }
+        sessionStorage.setItem('vpp_pos_session_active', '1');
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+  }
   if (!storage) {
     const initial = createNewPosTab(1);
     return { tabs: [initial], activeTabId: initial.id };

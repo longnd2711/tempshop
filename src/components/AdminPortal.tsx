@@ -67,6 +67,7 @@ import {
   type AutoCloseExpiredPosTabOutcome,
 } from '../utils/posAutoClose';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
+import { upsertAdminProduct } from '../lib/supabaseAdmin';
 import { CashbookAdminPanel } from './CashbookAdminPanel';
 import { CustomersAdminPanel } from './CustomersAdminPanel';
 import { OrdersPage } from './OrdersPage';
@@ -317,6 +318,47 @@ export function AdminPortal({
     type: 'success' | 'warning';
     text: string;
   } | null>(null);
+
+  const handleUpdateProductPriceFromPos = async (
+    productId: string,
+    newPrice: number,
+  ): Promise<{ success: boolean; errorMessage?: string }> => {
+    const targetProduct =
+      adminProducts.find((p) => p.id === productId) ||
+      posProducts.find((p) => p.id === productId);
+    if (!targetProduct) {
+      return { success: false, errorMessage: 'Không tìm thấy sản phẩm trong hệ thống' };
+    }
+    const res = await upsertAdminProduct({
+      id: targetProduct.id,
+      categoryId: targetProduct.categoryId || null,
+      sku: targetProduct.sku,
+      barcode: targetProduct.barcode || '',
+      name: targetProduct.name,
+      brand: targetProduct.brand || '',
+      sellingPrice: newPrice,
+      costPrice: targetProduct.costPrice || 0,
+      vatPercent: targetProduct.vatPercent ?? null,
+      stockQuantity: targetProduct.stock || 0,
+      purchasePackOptions: targetProduct.purchasePackOptions || [],
+      minStock: targetProduct.minStock ?? null,
+      maxStock: targetProduct.maxStock ?? null,
+      baseUnit: targetProduct.baseUnit || targetProduct.unit || 'Cái',
+      unit: targetProduct.unit || 'Cái',
+      conversionRate: targetProduct.conversionRate || 1,
+      variants: targetProduct.variants || [],
+      imageUrls: targetProduct.images || (targetProduct.image ? [targetProduct.image] : []),
+      isActive: true,
+      isFeatured: targetProduct.isFeatured || false,
+    });
+    if (res.product) {
+      await onRefreshAdminProducts?.();
+    }
+    return {
+      success: !res.errorMessage,
+      errorMessage: res.errorMessage,
+    };
+  };
 
   const currentAdminTab = adminUser
     ? resolveAllowedAdminTab(adminUser.role, requestedTab)
@@ -806,6 +848,7 @@ export function AdminPortal({
               }
               autoCloseNotice={pendingPosAutoCloseNotice}
               onConsumeAutoCloseNotice={() => setPendingPosAutoCloseNotice(null)}
+              onUpdateProductPrice={handleUpdateProductPriceFromPos}
             />
           </div>
         )}
