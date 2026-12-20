@@ -340,8 +340,7 @@ export async function upsertAdminCustomer(
     const supabase = getSupabaseClient(supabaseUrl, supabaseAnonKey);
     const rawName = input.fullName.trim();
     const rawPhone = normalizeCustomerPhoneInput(input.phone);
-    const shouldAllowEmptyPhone = Boolean(input.allowEmptyPhone || input.id);
-    const cleanPhone = rawPhone || (shouldAllowEmptyPhone ? '' : rawName);
+    const cleanPhone = rawPhone;
     const cleanName = rawName || cleanPhone;
     const cleanNullable = (val?: string | null) => {
       const trimmed = (val ?? '').trim();
@@ -457,7 +456,7 @@ export async function upsertPosCustomerInSupabase(input: {
   if (isAnonymousWalkIn) {
     return {};
   }
-  const cleanPhone = rawPhone || rawName;
+  const cleanPhone = rawPhone;
   const cleanName = rawName || cleanPhone;
 
   const { supabaseUrl, supabaseAnonKey, customersTable } = getAdminConfig();

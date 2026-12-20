@@ -669,6 +669,12 @@ export function parseCustomersImportWorkbook(
   const existingEmptyPhoneByName = new Map<string, CustomerRecord>();
   for (const c of existingCustomers) {
     const clean = cleanPhoneNumber(c.phone);
+    const trimmedName = c.fullName.trim();
+    const isLegacyNameCopiedPhone =
+      Boolean(clean) &&
+      trimmedName.length > 0 &&
+      clean === trimmedName &&
+      !/^[\d\s.\-,;/]+$/.test(clean);
     if (clean) {
       existingByPhone.set(clean, c);
       if (/^[\d\s.\-,;/]+$/.test(clean)) {
@@ -678,8 +684,9 @@ export function parseCustomersImportWorkbook(
           }
         }
       }
-    } else if (c.fullName.trim()) {
-      const normName = normalizeVietnameseText(c.fullName);
+    }
+    if ((!clean || isLegacyNameCopiedPhone) && trimmedName) {
+      const normName = normalizeVietnameseText(trimmedName);
       if (normName && !existingEmptyPhoneByName.has(normName)) {
         existingEmptyPhoneByName.set(normName, c);
       }

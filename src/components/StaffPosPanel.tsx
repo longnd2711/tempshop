@@ -1574,10 +1574,7 @@ export function StaffPosPanel({
     if (!cleanName && !cleanPhone) {
       return { tabWithCustomer: tab };
     }
-    const isAnonymousWalkIn =
-      !cleanPhone && cleanName.toLowerCase() === 'khách lẻ';
-    const resolvedPhone =
-      cleanPhone || (isAnonymousWalkIn ? '' : cleanName);
+    const resolvedPhone = cleanPhone;
     const resolvedName = cleanName || resolvedPhone;
 
     const res = await upsertPosCustomerInSupabase({

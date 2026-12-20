@@ -5371,10 +5371,10 @@ test('10-digit phones and dual phones separated by , ; / are accepted across hel
 });
 
 test('missing fullName or phone auto-fills the missing field identically across helpers, Excel import, and POS checkout', () => {
-  // Missing phone -> phone = fullName (spaces preserved)
+  // Missing phone -> keep phone empty (do not copy fullName into phone)
   assert.deepEqual(
     resolveCustomerNameAndPhone({ fullName: 'Chị Lan CT2', phone: '' }),
-    { fullName: 'Chị Lan CT2', phone: 'Chị Lan CT2', hasError: false },
+    { fullName: 'Chị Lan CT2', phone: '', hasError: false },
   );
   assert.equal(normalizeCustomerPhoneInput('Chị Lan CT2'), 'Chị Lan CT2');
 
@@ -5395,7 +5395,7 @@ test('missing fullName or phone auto-fills the missing field identically across 
     },
   );
 
-  // Re-edit / re-import where phone equals fullName
+  // Re-edit / re-import where legacy phone equals fullName
   assert.deepEqual(
     resolveCustomerNameAndPhone({
       fullName: 'Chị Lan CT2',
@@ -5414,7 +5414,7 @@ test('missing fullName or phone auto-fills the missing field identically across 
     true,
   );
 
-  // POS checkout allows name-copied phone when allowEmptyPhone is true
+  // POS checkout allows empty/name-copied phone when allowEmptyPhone is true
   assert.deepEqual(
     validateCheckoutForm(
       {
@@ -5459,9 +5459,9 @@ test('missing fullName or phone auto-fills the missing field identically across 
   assert.equal(parsed.newCount, 2);
   assert.equal(parsed.rows[0]?.id, 'cust-name-only');
   assert.equal(parsed.rows[0]?.fullName, 'Cô Hà CT2');
-  assert.equal(parsed.rows[0]?.phone, 'Cô Hà CT2');
+  assert.equal(parsed.rows[0]?.phone, '');
   assert.equal(parsed.rows[1]?.fullName, 'Anh Bình tạp hóa');
-  assert.equal(parsed.rows[1]?.phone, 'Anh Bình tạp hóa');
+  assert.equal(parsed.rows[1]?.phone, '');
   assert.equal(parsed.rows[2]?.fullName, '0988777666');
   assert.equal(parsed.rows[2]?.phone, '0988777666');
 });

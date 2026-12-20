@@ -2443,7 +2443,9 @@ BEGIN
         FROM public.customers
         WHERE (phone = '' OR LOWER(TRIM(phone)) = LOWER(v_clean_name))
           AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
-        ORDER BY updated_at DESC
+        ORDER BY
+            CASE WHEN phone = '' THEN 0 ELSE 1 END,
+            updated_at DESC
         LIMIT 1;
 
         IF v_customer_id IS NOT NULL THEN
@@ -2455,17 +2457,12 @@ BEGIN
                 phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
-                v_clean_name,
+                '',
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
                 0,
                 0
             )
-            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
-                default_address = public.merge_customer_addresses(
-                    public.customers.default_address,
-                    EXCLUDED.default_address
-                )
             RETURNING id INTO v_customer_id;
         END IF;
     END IF;
@@ -2848,7 +2845,9 @@ BEGIN
         FROM public.customers
         WHERE (phone = '' OR LOWER(TRIM(phone)) = LOWER(v_clean_name))
           AND LOWER(TRIM(full_name)) = LOWER(v_clean_name)
-        ORDER BY updated_at DESC
+        ORDER BY
+            CASE WHEN phone = '' THEN 0 ELSE 1 END,
+            updated_at DESC
         LIMIT 1;
 
         IF v_customer_id IS NOT NULL THEN
@@ -2860,17 +2859,12 @@ BEGIN
                 phone, full_name, default_address, total_orders, total_spent
             )
             VALUES (
-                v_clean_name,
+                '',
                 v_clean_name,
                 public.merge_customer_addresses('', v_clean_address),
                 0,
                 0
             )
-            ON CONFLICT (phone) WHERE phone <> '' DO UPDATE SET
-                default_address = public.merge_customer_addresses(
-                    public.customers.default_address,
-                    EXCLUDED.default_address
-                )
             RETURNING id INTO v_customer_id;
         END IF;
     END IF;
