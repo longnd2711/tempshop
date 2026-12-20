@@ -24,17 +24,21 @@ import type {
 } from '../lib/supabaseAdmin';
 import {
   CASH_VOUCHER_CATEGORY_LABELS,
+  calculatePurchaseSummary,
   computePurchaseLineTotal,
   generatePurchaseCode,
   generateVoucherCode,
   getEffectivePurchasePackOptions,
+  normalizeExtraFees,
   parseNullableStockBound,
   parseNullableVatPercent,
+  parsePurchaseIntegerInput,
   parseVariantsInput,
   sumExtraFees,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
   formatVariantsInput,
+  type PurchaseOrderDraft,
 } from './adminLogic';
 import { decodeWorkbookFromUpload, parseExcelNumber } from './purchaseExcelLogic';
 import {
@@ -1305,6 +1309,73 @@ export function exportPurchaseOrdersToExcel(
     'PhieuNhapHang',
     fileName || `phieu-nhap-hang-${getDateTag()}.xlsx`,
   );
+}
+
+export function buildPurchaseOrderRecordFromDraft(
+  draft: PurchaseOrderDraft,
+  suppliers: SupplierRecord[],
+): PurchaseOrderRecord | null {
+  const validItems = draft.items.filter((it) =>
+    Boolean(
+      it.productId ||
+        it.isNewProduct ||
+        it.sku.trim() ||
+        (it.barcode ?? it.newProductBarcode ?? '').trim() ||
+        it.productName.trim(),
+    ),
+  );
+  if (validItems.length === 0) return null;
+
+  const extraFees = normalizeExtraFees(draft.extraFees);
+  const summary = calculatePurchaseSummary(validItems, extraFees);
+  const supplierName =
+    draft.supplierMode === 'new'
+      ? draft.newSupplier.name.trim() || 'NCC mới'
+      : suppliers.find((s) => s.id === draft.selectedSupplierId)?.name ||
+        'Chưa chọn NCC';
+  const savedDate = draft.savedAtIso ? new Date(draft.savedAtIso) : new Date();
+  const validDate = Number.isNaN(savedDate.getTime()) ? new Date() : savedDate;
+  const rawPaid = draft.paidAmountInput.trim();
+  const paidAmount = rawPaid
+    ? Math.max(0, Math.min(summary.totalAmount, parsePurchaseIntegerInput(rawPaid)))
+    : 0;
+
+  return {
+    id: draft.id,
+    poCode: draft.poCode.trim() || 'NH-TAM',
+    supplierId:
+      draft.supplierMode === 'existing' ? draft.selectedSupplierId || null : null,
+    supplierName,
+    note: draft.note || '',
+    extraFees,
+    extraFeeTotal: summary.extraFeeTotal,
+    paidAmount,
+    isPaid: summary.totalAmount > 0 && paidAmount >= summary.totalAmount,
+    status: 'pending',
+    isConfirmed: false,
+    isDelivered: false,
+    stockAdded: false,
+    paymentMethod: draft.purchasePaymentMethod,
+    totalAmount: summary.totalAmount,
+    itemCount: validItems.length,
+    createdByEmail: '',
+    importedAt: formatDateTime24hWithWeekday(validDate),
+    importedAtIso: validDate.toISOString(),
+    items: validItems,
+  };
+}
+
+export function exportPurchaseOrderDraftToExcel(
+  draft: PurchaseOrderDraft,
+  suppliers: SupplierRecord[],
+): boolean {
+  const record = buildPurchaseOrderRecordFromDraft(draft, suppliers);
+  if (!record) return false;
+  const safeCode = (record.poCode || 'TAM')
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'TAM';
+  exportPurchaseOrdersToExcel([record], `phieu-nhap-tam-${safeCode}.xlsx`);
+  return true;
 }
 
 export function downloadPurchaseOrdersTemplateExcel(): void {

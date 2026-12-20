@@ -397,9 +397,7 @@ export function buildEscPosReceiptBytes(
     if (settings.bankAccountName) {
       b.textLine(`Chu TK: ${settings.bankAccountName}`.slice(0, width));
     }
-    b.textLine(
-      `${formatPrintNumber(qrAmount)}d - ND: ${order.orderCode}`.slice(0, width),
-    );
+    b.textLine(`ND: ${order.orderCode}`.slice(0, width));
   }
 
   b.feed(4);

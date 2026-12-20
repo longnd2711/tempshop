@@ -532,7 +532,7 @@ export function renderK80ReceiptCanvas(
       const qrInfoLines = [
         `Ngân hàng: ${model.qrBlock.bankName} · STK: ${model.qrBlock.accountNumber}`,
         model.qrBlock.accountName ? `Chủ TK: ${model.qrBlock.accountName}` : '',
-        `Số tiền: ${model.qrBlock.amountText} · ND: ${model.qrBlock.contentText}`,
+        `ND: ${model.qrBlock.contentText}`,
       ].filter(Boolean);
 
       ctx.font = `600 18px ${RECEIPT_FONT_FAMILY}`;

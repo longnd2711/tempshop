@@ -9,12 +9,14 @@ import {
   Clock,
   Download,
   FileSpreadsheet,
+  GripVertical,
   PackagePlus,
   Pencil,
   Phone,
   Plus,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Trash2,
@@ -47,6 +49,7 @@ import type {
 } from '../types/shop';
 import {
   downloadPurchaseOrdersTemplateExcel,
+  exportPurchaseOrderDraftToExcel,
   exportPurchaseOrdersToExcel,
   parsePurchaseOrdersImportWorkbook,
 } from '../utils/adminExcelLogic';
@@ -57,7 +60,9 @@ import {
   calculatePurchaseSummary,
   calculateSupplierDebtMap,
   canEditPurchaseOrder,
+  clearAllNeedImportRows,
   computePurchaseLineTotal,
+  dismissNeedImportRow,
   evaluatePurchaseDraftConflicts,
   EXTRA_FEE_PRESETS,
   formatStockBoundInput,
@@ -66,19 +71,25 @@ import {
   getEffectivePurchasePackOptions,
   getLatestProductImportCostMap,
   getPurchaseOrderRemainingDebt,
+  loadNeedImportWorkspace,
   loadStoredPurchaseDrafts,
   normalizeExtraFees,
+  orderNeedImportCandidates,
   parseImageUrlsInput,
   parseNullableStockBound,
   parseNullableVatPercent,
   parsePurchaseIntegerInput,
   removePurchaseOrderDraft,
+  reorderNeedImportRowIds,
   resolvePurchaseItemIdentity,
   resolvePurchaseRowOnProductSelect,
+  saveNeedImportWorkspace,
+  selectNeedImportRowProduct,
   syncDiscountFromAmount,
   syncDiscountFromPercent,
   upsertPurchaseOrderDraft,
   type NeedImportReason,
+  type NeedImportWorkspaceState,
   type PurchaseCompletionSummary,
   type PurchaseDraftConflictItem,
   type PurchaseOrderDraft,
@@ -215,6 +226,10 @@ const NEED_IMPORT_REASON_BADGE: Record<
     label: 'Theo mức tồn tự nhập',
     cls: 'bg-blue-50 text-blue-800 border-blue-200',
   },
+  'manual-added': {
+    label: 'Thêm thủ công',
+    cls: 'bg-teal-50 text-teal-800 border-teal-200',
+  },
 };
 
 export function PurchasesAdminPanel({
@@ -340,20 +355,39 @@ export function PurchasesAdminPanel({
   const [confirmBulkDeletePo, setConfirmBulkDeletePo] = useState(false);
   const [isBulkPoSubmitting, setIsBulkPoSubmitting] = useState(false);
 
-  // Need-to-import tab state
+  // Need-to-import tab state (persisted in localStorage)
   const [includeOutOfStock, setIncludeOutOfStock] = useState(false);
   const [manualThresholdInput, setManualThresholdInput] = useState('');
   const [needImportSearch, setNeedImportSearch] = useState('');
-  const [selectedNeedMap, setSelectedNeedMap] = useState<Record<string, boolean>>(
-    {},
-  );
-  const [customNeedQtyMap, setCustomNeedQtyMap] = useState<Record<string, string>>(
-    {},
+  const [needWorkspace, setNeedWorkspace] = useState<NeedImportWorkspaceState>(
+    () => loadNeedImportWorkspace(),
   );
   const [stockBoundsDraftMap, setStockBoundsDraftMap] = useState<
     Record<string, { min?: string; max?: string }>
   >({});
   const [savingBoundsId, setSavingBoundsId] = useState<string | null>(null);
+  const [isNeedPickerFocused, setIsNeedPickerFocused] = useState(false);
+  const [needPickerSearch, setNeedPickerSearch] = useState('');
+  const [confirmClearAllNeeds, setConfirmClearAllNeeds] = useState(false);
+  const [draggedNeedRowId, setDraggedNeedRowId] = useState<string | null>(null);
+  const [dragOverNeedRowId, setDragOverNeedRowId] = useState<string | null>(null);
+  const [highlightedNeedRowId, setHighlightedNeedRowId] = useState<string | null>(
+    null,
+  );
+  const blankNeedInputRef = useRef<HTMLInputElement | null>(null);
+  const highlightNeedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    saveNeedImportWorkspace(needWorkspace);
+  }, [needWorkspace]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightNeedTimerRef.current !== null) {
+        window.clearTimeout(highlightNeedTimerRef.current);
+      }
+    };
+  }, []);
 
   // Suppliers management tab state
   const [supplierSearchQuery, setSupplierSearchQuery] = useState('');
@@ -388,16 +422,62 @@ export function PurchasesAdminPanel({
     return Number.isFinite(num) ? num : null;
   }, [manualThresholdInput]);
 
-  const needImportCandidates = useMemo(
+  const rawNeedImportCandidates = useMemo(
     () =>
       buildNeedImportCandidates({
         products,
         purchaseOrders,
         includeOutOfStock,
         manualStockThreshold: parsedManualThreshold,
+        manualProductIds: needWorkspace.manualProductIds,
       }),
-    [products, purchaseOrders, includeOutOfStock, parsedManualThreshold],
+    [
+      products,
+      purchaseOrders,
+      includeOutOfStock,
+      parsedManualThreshold,
+      needWorkspace.manualProductIds,
+    ],
   );
+
+  const needImportCandidates = useMemo(() => {
+    const dismissedSet = new Set(needWorkspace.dismissedProductIds);
+    const visible = rawNeedImportCandidates.filter(
+      (c) => !dismissedSet.has(c.product.id),
+    );
+    return orderNeedImportCandidates(visible, needWorkspace.rowOrderIds);
+  }, [
+    rawNeedImportCandidates,
+    needWorkspace.dismissedProductIds,
+    needWorkspace.rowOrderIds,
+  ]);
+
+  const hiddenSuggestedCount = useMemo(() => {
+    const dismissedSet = new Set(needWorkspace.dismissedProductIds);
+    return rawNeedImportCandidates.filter((c) => dismissedSet.has(c.product.id))
+      .length;
+  }, [rawNeedImportCandidates, needWorkspace.dismissedProductIds]);
+
+  const needCandidateMap = useMemo(
+    () => new Map(needImportCandidates.map((c) => [c.product.id, c])),
+    [needImportCandidates],
+  );
+
+  const blankNeedPickerProducts = useMemo(() => {
+    const query = needPickerSearch.trim();
+    if (!query) {
+      return [...products]
+        .sort(
+          (a, b) =>
+            getProductActivityTimestamp(b) - getProductActivityTimestamp(a) ||
+            a.name.localeCompare(b.name, 'vi'),
+        )
+        .slice(0, 30);
+    }
+    return searchAndRankProducts(products, query, {
+      includeExtraFields: false,
+    }).slice(0, 30);
+  }, [needPickerSearch, products]);
 
   const filteredNeedImportCandidates = useMemo(() => {
     if (!needImportSearch.trim()) return needImportCandidates;
@@ -406,16 +486,18 @@ export function PurchasesAdminPanel({
       needImportSearch,
       { includeExtraFields: false },
     );
-    const candById = new Map(needImportCandidates.map((c) => [c.product.id, c]));
     return rankedProducts
-      .map((p) => candById.get(p.id))
+      .map((p) => needCandidateMap.get(p.id))
       .filter((c): c is (typeof needImportCandidates)[number] => Boolean(c));
-  }, [needImportCandidates, needImportSearch]);
+  }, [needImportCandidates, needImportSearch, needCandidateMap]);
+
+  const selectedNeedMap = needWorkspace.selectedMap;
+  const customNeedQtyMap = needWorkspace.customQtyMap;
 
   const resolvedNeedRows = useMemo(
     () =>
       needImportCandidates.map((cand) => {
-        const checked = selectedNeedMap[cand.product.id] ?? true;
+        const checked = selectedNeedMap[cand.product.id] ?? false;
         const rawQty = customNeedQtyMap[cand.product.id];
         const parsedQty =
           rawQty !== undefined && rawQty.trim() !== ''
@@ -1966,6 +2048,114 @@ export function PurchasesAdminPanel({
     setFeedback('Đã xóa phiếu nhập lưu tạm.');
   };
 
+  const handleExportPurchaseDraft = (draft: PurchaseOrderDraft) => {
+    const exported = exportPurchaseOrderDraftToExcel(draft, suppliers);
+    if (!exported) {
+      setFeedback(
+        `Phiếu lưu tạm ${draft.poCode} chưa có dòng hàng hóa hợp lệ để xuất Excel.`,
+      );
+      return;
+    }
+    setFeedback(`Đã xuất Excel phiếu nhập lưu tạm ${draft.poCode}.`);
+  };
+
+  const triggerHighlightNeedRow = (productId: string) => {
+    setHighlightedNeedRowId(productId);
+    if (highlightNeedTimerRef.current !== null) {
+      window.clearTimeout(highlightNeedTimerRef.current);
+    }
+    highlightNeedTimerRef.current = window.setTimeout(() => {
+      setHighlightedNeedRowId((prev) => (prev === productId ? null : prev));
+      highlightNeedTimerRef.current = null;
+    }, 1500);
+  };
+
+  const handleSelectBlankNeedProduct = (product: Product) => {
+    const visualIds = sortedNeedImportCandidates.map((c) => c.product.id);
+    const fullIds = [
+      ...visualIds,
+      ...needImportCandidates
+        .map((c) => c.product.id)
+        .filter((id) => !visualIds.includes(id)),
+    ];
+    const { nextState, wasMerged } = selectNeedImportRowProduct({
+      state: needWorkspace,
+      currentCandidateIds: fullIds,
+      productId: product.id,
+    });
+    setNeedWorkspace(nextState);
+    setNeedImportSortRules([]);
+    setNeedPickerSearch('');
+    setConfirmClearAllNeeds(false);
+    triggerHighlightNeedRow(product.id);
+    if (wasMerged) {
+      const existingRow = resolvedNeedRows.find(
+        (r) => r.product.id === product.id,
+      );
+      setFeedback(
+        `Đã gộp "${product.name}" (giữ nguyên SL ${existingRow?.quantity ?? 1}) và chuyển xuống cuối danh sách.`,
+      );
+    }
+    window.requestAnimationFrame(() => {
+      blankNeedInputRef.current?.focus();
+    });
+  };
+
+  const handleRemoveNeedImportRow = (productId: string) => {
+    setNeedWorkspace((prev) => dismissNeedImportRow({ state: prev, productId }));
+    setConfirmClearAllNeeds(false);
+  };
+
+  const handleConfirmClearAllNeeds = () => {
+    const currentIds = needImportCandidates.map((c) => c.product.id);
+    setNeedWorkspace((prev) =>
+      clearAllNeedImportRows({
+        state: prev,
+        currentCandidateIds: currentIds,
+      }),
+    );
+    setNeedImportSortRules([]);
+    setConfirmClearAllNeeds(false);
+    setFeedback('Đã xóa sạch danh sách hàng cần nhập.');
+  };
+
+  const handleRestoreSuggestedNeeds = () => {
+    setNeedWorkspace((prev) => ({
+      ...prev,
+      dismissedProductIds: [],
+    }));
+    setConfirmClearAllNeeds(false);
+    setFeedback('Đã khôi phục các dòng hàng gợi ý.');
+  };
+
+  const handleDropNeedRow = (targetProductId: string) => {
+    if (!draggedNeedRowId || draggedNeedRowId === targetProductId) {
+      setDraggedNeedRowId(null);
+      setDragOverNeedRowId(null);
+      return;
+    }
+    const visualIds = sortedNeedImportCandidates.map((c) => c.product.id);
+    const fullIds = [
+      ...visualIds,
+      ...needImportCandidates
+        .map((c) => c.product.id)
+        .filter((id) => !visualIds.includes(id)),
+    ];
+    const nextOrder = reorderNeedImportRowIds(
+      fullIds,
+      draggedNeedRowId,
+      targetProductId,
+    );
+    setNeedWorkspace((prev) => ({
+      ...prev,
+      rowOrderIds: nextOrder,
+    }));
+    setNeedImportSortRules([]);
+    triggerHighlightNeedRow(draggedNeedRowId);
+    setDraggedNeedRowId(null);
+    setDragOverNeedRowId(null);
+  };
+
   const handleCreatePurchaseFromSelectedNeeds = () => {
     if (checkedNeedRows.length === 0) return;
     const prefilled: PurchaseOrderItem[] = checkedNeedRows.map((row) => {
@@ -2730,7 +2920,17 @@ export function PurchasesAdminPanel({
                         </p>
                       </div>
 
-                      <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100">
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-100">
+                        <button
+                          type="button"
+                          onClick={() => handleExportPurchaseDraft(draft)}
+                          disabled={filledCount === 0}
+                          data-testid={`export-purchase-draft-${draft.id}`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Xuất Excel</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleDeletePurchaseDraft(draft.id)}
@@ -5771,311 +5971,548 @@ export function PurchasesAdminPanel({
                 />
               </div>
 
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {hiddenSuggestedCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="need-import-restore-btn"
+                    onClick={handleRestoreSuggestedNeeds}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Khôi phục gợi ý ({hiddenSuggestedCount})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
-                    const next: Record<string, boolean> = { ...selectedNeedMap };
-                    for (const row of filteredNeedImportCandidates) {
-                      next[row.product.id] = true;
-                    }
-                    setSelectedNeedMap(next);
+                    setNeedWorkspace((prev) => {
+                      const nextSelected = { ...prev.selectedMap };
+                      for (const row of filteredNeedImportCandidates) {
+                        nextSelected[row.product.id] = true;
+                      }
+                      return { ...prev, selectedMap: nextSelected };
+                    });
                   }}
-                  className="px-2.5 py-1 font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                  disabled={filteredNeedImportCandidates.length === 0}
+                  className="px-2.5 py-1 font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer disabled:opacity-50"
                 >
                   Chọn tất cả
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    const next: Record<string, boolean> = { ...selectedNeedMap };
-                    for (const row of filteredNeedImportCandidates) {
-                      next[row.product.id] = false;
-                    }
-                    setSelectedNeedMap(next);
+                    setNeedWorkspace((prev) => {
+                      const nextSelected = { ...prev.selectedMap };
+                      for (const row of filteredNeedImportCandidates) {
+                        nextSelected[row.product.id] = false;
+                      }
+                      return { ...prev, selectedMap: nextSelected };
+                    });
                   }}
-                  className="px-2.5 py-1 font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md cursor-pointer"
+                  disabled={filteredNeedImportCandidates.length === 0}
+                  className="px-2.5 py-1 font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md cursor-pointer disabled:opacity-50"
                 >
                   Bỏ chọn tất cả
                 </button>
+
+                {confirmClearAllNeeds ? (
+                  <div
+                    data-testid="need-import-clear-confirm"
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-rose-50 border border-rose-200 rounded-md"
+                  >
+                    <span className="font-medium text-rose-800">
+                      Xóa sạch {needImportCandidates.length} dòng?
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="need-import-clear-confirm-btn"
+                      onClick={handleConfirmClearAllNeeds}
+                      className="px-2 py-0.5 font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
+                    >
+                      Xác nhận xóa
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAllNeeds(false)}
+                      className="px-2 py-0.5 font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="need-import-clear-all-btn"
+                    disabled={needImportCandidates.length === 0}
+                    onClick={() => setConfirmClearAllNeeds(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-md cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Xóa sạch toàn bộ</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-            {filteredNeedImportCandidates.length === 0 ? (
-              <div className="py-12 px-6 text-center">
-                <p className="font-display text-base font-semibold text-slate-900">
-                  Không có mặt hàng nào thỏa điều kiện cần nhập
-                </p>
-                <p className="mt-1 text-sm text-slate-500">
-                  Hãy bật &quot;Bổ sung hàng tồn kho &lt;= 0&quot; hoặc nhập mức tồn kho cụ thể ở phía trên.
-                </p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[1120px] text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <th className="py-3 px-3 text-center w-10">Chọn</th>
-                      <th className="py-3 px-3 text-center w-12">STT</th>
-                      <SortableTableHeader
-                        columnKey="sku"
-                        label="Mã hàng / Mã vạch"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="name"
-                        label="Tên hàng"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="stock"
-                        label="Tồn / Đặt"
-                        align="right"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="minStock"
-                        label="Tồn nhỏ nhất"
-                        align="right"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="maxStock"
-                        label="Tồn lớn nhất"
-                        align="right"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="suggestedQty"
-                        label="Số lượng cần nhập"
-                        align="right"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="lastImportPrice"
-                        label="Giá nhập lần trước"
-                        align="right"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                      <SortableTableHeader
-                        columnKey="lineTotal"
-                        label="Thành tiền"
-                        align="right"
-                        sortRules={needImportSortRules}
-                        onToggleSort={(key) =>
-                          setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
-                        }
-                      />
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 text-sm">
-                    {sortedNeedImportCandidates.map((cand, idx) => {
-                      const rowState = resolvedNeedRows.find(
-                        (r) => r.product.id === cand.product.id,
-                      );
-                      const checked = rowState?.checked ?? true;
-                      const qtyInput =
-                        rowState?.qtyInput ?? String(cand.suggestedQty);
-                      const lineTotal = rowState?.lineTotal ?? 0;
-                      const badge = NEED_IMPORT_REASON_BADGE[cand.reason];
-                      const baseUnit =
-                        cand.product.baseUnit ?? cand.product.unit ?? 'Cái';
-                      const boundDraft = stockBoundsDraftMap[cand.product.id];
-                      const minInputVal =
-                        boundDraft?.min !== undefined
-                          ? boundDraft.min
-                          : formatStockBoundInput(cand.product.minStock);
-                      const maxInputVal =
-                        boundDraft?.max !== undefined
-                          ? boundDraft.max
-                          : formatStockBoundInput(cand.product.maxStock);
-                      const isSavingRowBounds = savingBoundsId === cand.product.id;
-                      return (
-                        <tr
-                          key={cand.product.id}
-                          className={`align-middle transition-colors ${
-                            checked ? 'hover:bg-blue-50/40' : 'bg-slate-50/80 opacity-65'
-                          }`}
-                        >
-                          <td className="py-3 px-3 text-center">
-                            <input
-                              type="checkbox"
-                              aria-label={`Chọn nhập ${cand.product.name}`}
-                              checked={checked}
-                              onChange={(e) =>
-                                setSelectedNeedMap((prev) => ({
-                                  ...prev,
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[1160px] text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-3 text-center w-10">Chọn</th>
+                    <th className="py-3 px-2 text-center w-16">STT</th>
+                    <SortableTableHeader
+                      columnKey="sku"
+                      label="Mã hàng / Mã vạch"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="name"
+                      label="Tên hàng"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="stock"
+                      label="Tồn / Đặt"
+                      align="right"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="minStock"
+                      label="Tồn nhỏ nhất"
+                      align="right"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="maxStock"
+                      label="Tồn lớn nhất"
+                      align="right"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="suggestedQty"
+                      label="Số lượng cần nhập"
+                      align="right"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="lastImportPrice"
+                      label="Giá nhập lần trước"
+                      align="right"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <SortableTableHeader
+                      columnKey="lineTotal"
+                      label="Thành tiền"
+                      align="right"
+                      sortRules={needImportSortRules}
+                      onToggleSort={(key) =>
+                        setNeedImportSortRules((prev) => toggleMultiSort(prev, key))
+                      }
+                    />
+                    <th className="py-3 px-2 text-center w-12">Xóa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-sm">
+                  {sortedNeedImportCandidates.map((cand, idx) => {
+                    const rowState = resolvedNeedRows.find(
+                      (r) => r.product.id === cand.product.id,
+                    );
+                    const checked = rowState?.checked ?? false;
+                    const qtyInput =
+                      rowState?.qtyInput ?? String(cand.suggestedQty);
+                    const lineTotal = rowState?.lineTotal ?? 0;
+                    const badge = NEED_IMPORT_REASON_BADGE[cand.reason];
+                    const baseUnit =
+                      cand.product.baseUnit ?? cand.product.unit ?? 'Cái';
+                    const boundDraft = stockBoundsDraftMap[cand.product.id];
+                    const minInputVal =
+                      boundDraft?.min !== undefined
+                        ? boundDraft.min
+                        : formatStockBoundInput(cand.product.minStock);
+                    const maxInputVal =
+                      boundDraft?.max !== undefined
+                        ? boundDraft.max
+                        : formatStockBoundInput(cand.product.maxStock);
+                    const isSavingRowBounds = savingBoundsId === cand.product.id;
+                    const isDragging = draggedNeedRowId === cand.product.id;
+                    const isDragOver =
+                      dragOverNeedRowId === cand.product.id &&
+                      draggedNeedRowId !== null &&
+                      draggedNeedRowId !== cand.product.id;
+                    const isHighlighted = highlightedNeedRowId === cand.product.id;
+                    return (
+                      <tr
+                        key={cand.product.id}
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggedNeedRowId(cand.product.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', cand.product.id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!draggedNeedRowId) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverNeedRowId !== cand.product.id) {
+                            setDragOverNeedRowId(cand.product.id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverNeedRowId === cand.product.id) {
+                            setDragOverNeedRowId(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          handleDropNeedRow(cand.product.id);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedNeedRowId(null);
+                          setDragOverNeedRowId(null);
+                        }}
+                        data-testid={`need-import-row-${cand.product.id}`}
+                        className={`align-middle transition-colors ${
+                          isDragOver
+                            ? 'border-t-2 border-t-blue-600 bg-blue-50/70'
+                            : isHighlighted
+                              ? 'bg-amber-50'
+                              : checked
+                                ? 'hover:bg-blue-50/40'
+                                : 'bg-slate-50/80 opacity-75'
+                        } ${isDragging ? 'opacity-40' : ''}`}
+                      >
+                        <td className="py-3 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`Chọn nhập ${cand.product.name}`}
+                            checked={checked}
+                            onChange={(e) =>
+                              setNeedWorkspace((prev) => ({
+                                ...prev,
+                                selectedMap: {
+                                  ...prev.selectedMap,
                                   [cand.product.id]: e.target.checked,
-                                }))
-                              }
-                              className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                                },
+                              }))
+                            }
+                            className="w-4 h-4 rounded border-slate-300 text-blue-700 cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-3 px-2 text-center text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                          <span
+                            title="Kéo thả để sắp xếp thứ tự dòng"
+                            className="inline-flex items-center justify-center gap-0.5 cursor-grab active:cursor-grabbing select-none"
+                          >
+                            <GripVertical
+                              className="w-3.5 h-3.5 text-slate-400 shrink-0"
+                              aria-hidden="true"
                             />
-                          </td>
-                          <td className="py-3 px-3 text-center text-xs text-slate-500 tabular-nums">
-                            {idx + 1}
-                          </td>
-                          <td className="py-3 px-3">
-                            <p className="font-mono text-xs font-semibold text-slate-900">
-                              {cand.product.sku}
+                            <span>{idx + 1}</span>
+                          </span>
+                        </td>
+                        <td className="py-3 px-3">
+                          <p className="font-mono text-xs font-semibold text-slate-900">
+                            {cand.product.sku}
+                          </p>
+                          {cand.product.barcode && (
+                            <p className="font-mono text-[11px] text-slate-500">
+                              {cand.product.barcode}
                             </p>
-                            {cand.product.barcode && (
-                              <p className="font-mono text-[11px] text-slate-500">
-                                {cand.product.barcode}
-                              </p>
-                            )}
-                          </td>
-                          <td className="py-3 px-3">
-                            <p className="font-semibold text-slate-900">
-                              {cand.product.name}
-                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-3">
+                          <p className="font-semibold text-slate-900">
+                            {cand.product.name}
+                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
                             <span
-                              className={`mt-1 inline-flex items-center px-2 py-0.5 text-[11px] font-medium border rounded-md ${badge.cls}`}
+                              className={`inline-flex items-center px-2 py-0.5 text-[11px] font-medium border rounded-md ${badge.cls}`}
                             >
                               {cand.reason === 'manual-threshold' &&
                               parsedManualThreshold !== null
                                 ? `Tồn <= ${parsedManualThreshold}`
                                 : badge.label}
                             </span>
-                          </td>
-                          <td className="py-3 px-3 text-right text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                            <span>
-                              Tồn:{' '}
-                              {formatVnNumber(cand.product.stock, {
-                                maximumFractionDigits: 2,
-                              })}
-                            </span>
-                            {' · '}
-                            <span>
-                              Đặt:{' '}
-                              {formatVnNumber(cand.product.orderedQuantity ?? 0, {
-                                maximumFractionDigits: 2,
-                              })}
-                            </span>
-                          </td>
-                          <td className="py-3 px-3 text-right whitespace-nowrap">
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-right text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                          <span>
+                            Tồn:{' '}
+                            {formatVnNumber(cand.product.stock, {
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                          {' · '}
+                          <span>
+                            Đặt:{' '}
+                            {formatVnNumber(cand.product.orderedQuantity ?? 0, {
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            disabled={isSavingRowBounds}
+                            aria-label={`Tồn nhỏ nhất ${cand.product.name}`}
+                            placeholder="—"
+                            value={minInputVal}
+                            onChange={(e) => {
+                              const val = sanitizeIntegerVndInput(e.target.value);
+                              setStockBoundsDraftMap((prev) => ({
+                                ...prev,
+                                [cand.product.id]: {
+                                  ...prev[cand.product.id],
+                                  min: val,
+                                },
+                              }));
+                            }}
+                            onBlur={(e) =>
+                              void handleCommitProductStockBounds(
+                                cand.product,
+                                e.target.value,
+                                undefined,
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            className="w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            disabled={isSavingRowBounds}
+                            aria-label={`Tồn lớn nhất ${cand.product.name}`}
+                            placeholder="—"
+                            value={maxInputVal}
+                            onChange={(e) => {
+                              const val = sanitizeIntegerVndInput(e.target.value);
+                              setStockBoundsDraftMap((prev) => ({
+                                ...prev,
+                                [cand.product.id]: {
+                                  ...prev[cand.product.id],
+                                  max: val,
+                                },
+                              }));
+                            }}
+                            onBlur={(e) =>
+                              void handleCommitProductStockBounds(
+                                cand.product,
+                                undefined,
+                                e.target.value,
+                              )
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            className="w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
                             <input
                               type="text"
                               inputMode="numeric"
-                              disabled={isSavingRowBounds}
-                              aria-label={`Tồn nhỏ nhất ${cand.product.name}`}
-                              placeholder="—"
-                              value={minInputVal}
+                              aria-label={`Số lượng cần nhập ${cand.product.name}`}
+                              value={qtyInput}
                               onChange={(e) => {
-                                const val = sanitizeIntegerVndInput(e.target.value);
-                                setStockBoundsDraftMap((prev) => ({
+                                const nextQty = sanitizeIntegerVndInput(
+                                  e.target.value,
+                                );
+                                setNeedWorkspace((prev) => ({
                                   ...prev,
-                                  [cand.product.id]: {
-                                    ...prev[cand.product.id],
-                                    min: val,
+                                  customQtyMap: {
+                                    ...prev.customQtyMap,
+                                    [cand.product.id]: nextQty,
                                   },
                                 }));
                               }}
-                              onBlur={(e) =>
-                                void handleCommitProductStockBounds(
-                                  cand.product,
-                                  e.target.value,
-                                  undefined,
-                                )
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.currentTarget.blur();
-                                }
-                              }}
-                              className="w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60"
+                              className="w-20 min-h-[34px] px-2 py-1 text-right text-sm font-semibold font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
                             />
-                          </td>
-                          <td className="py-3 px-3 text-right whitespace-nowrap">
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              disabled={isSavingRowBounds}
-                              aria-label={`Tồn lớn nhất ${cand.product.name}`}
-                              placeholder="—"
-                              value={maxInputVal}
-                              onChange={(e) => {
-                                const val = sanitizeIntegerVndInput(e.target.value);
-                                setStockBoundsDraftMap((prev) => ({
-                                  ...prev,
-                                  [cand.product.id]: {
-                                    ...prev[cand.product.id],
-                                    max: val,
-                                  },
-                                }));
-                              }}
-                              onBlur={(e) =>
-                                void handleCommitProductStockBounds(
-                                  cand.product,
-                                  undefined,
-                                  e.target.value,
-                                )
+                            <span className="text-xs text-slate-500">
+                              {baseUnit}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                          {formatVnd(cand.lastImportPrice)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold tabular-nums text-blue-700 whitespace-nowrap">
+                          {formatVnd(checked ? lineTotal : 0)}
+                        </td>
+                        <td className="py-3 px-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRemoveNeedImportRow(cand.product.id)
+                            }
+                            title="Xóa dòng khỏi danh sách cần nhập"
+                            aria-label={`Xóa dòng ${cand.product.name}`}
+                            className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+
+                  <tr
+                    data-testid="need-import-blank-row"
+                    className="bg-teal-50/35 align-top"
+                  >
+                    <td className="py-3 px-3 text-center">
+                      <span
+                        aria-hidden="true"
+                        className="inline-block w-4 h-4 rounded border border-dashed border-teal-400 bg-white/70"
+                      />
+                    </td>
+                    <td className="py-3 px-2 text-center text-xs font-semibold text-teal-700 tabular-nums">
+                      +
+                    </td>
+                    <td colSpan={9} className="py-2.5 px-3">
+                      <div className="space-y-2 max-w-2xl">
+                        <div className="relative">
+                          <Search
+                            className="w-4 h-4 text-teal-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                            aria-hidden="true"
+                          />
+                          <input
+                            ref={blankNeedInputRef}
+                            type="search"
+                            data-testid="need-import-blank-row-input"
+                            value={needPickerSearch}
+                            onFocus={() => setIsNeedPickerFocused(true)}
+                            onBlur={() => {
+                              window.setTimeout(() => {
+                                setIsNeedPickerFocused(false);
+                              }, 150);
+                            }}
+                            onChange={(e) => {
+                              setNeedPickerSearch(e.target.value);
+                              setIsNeedPickerFocused(true);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setNeedPickerSearch('');
+                                setIsNeedPickerFocused(false);
+                                e.currentTarget.blur();
+                              } else if (
+                                e.key === 'Enter' &&
+                                blankNeedPickerProducts.length > 0 &&
+                                needPickerSearch.trim().length > 0
+                              ) {
+                                e.preventDefault();
+                                handleSelectBlankNeedProduct(
+                                  blankNeedPickerProducts[0],
+                                );
                               }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.currentTarget.blur();
-                                }
-                              }}
-                              className="w-20 min-h-[34px] px-2 py-1 text-right text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700 disabled:opacity-60"
-                            />
-                          </td>
-                          <td className="py-3 px-3 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                aria-label={`Số lượng cần nhập ${cand.product.name}`}
-                                value={qtyInput}
-                                onChange={(e) =>
-                                  setCustomNeedQtyMap((prev) => ({
-                                    ...prev,
-                                    [cand.product.id]: sanitizeIntegerVndInput(
-                                      e.target.value,
-                                    ),
-                                  }))
-                                }
-                                className="w-20 min-h-[34px] px-2 py-1 text-right text-sm font-semibold font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-blue-700"
-                              />
-                              <span className="text-xs text-slate-500">
-                                {baseUnit}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="py-3 px-3 text-right tabular-nums text-slate-700 whitespace-nowrap">
-                            {formatVnd(cand.lastImportPrice)}
-                          </td>
-                          <td className="py-3 px-3 text-right font-bold tabular-nums text-blue-700 whitespace-nowrap">
-                            {formatVnd(checked ? lineTotal : 0)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                            }}
+                            placeholder="Tìm & chọn mã hàng, mã vạch hoặc tên hàng để thêm (trùng hàng ở trên sẽ tự gộp & chuyển xuống cuối)..."
+                            className="w-full min-h-[38px] pl-9 pr-3 py-1.5 text-sm bg-white border border-dashed border-teal-500 rounded-lg focus:border-solid focus:outline-2 focus:outline-teal-700"
+                          />
+                        </div>
+
+                        {(isNeedPickerFocused || needPickerSearch.trim().length > 0) && (
+                          <div
+                            data-testid="need-import-blank-row-dropdown"
+                            className="max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg divide-y divide-slate-100 shadow-sm"
+                          >
+                            {blankNeedPickerProducts.length === 0 ? (
+                              <p className="px-3 py-3 text-xs text-slate-500 text-center">
+                                Không tìm thấy sản phẩm phù hợp.
+                              </p>
+                            ) : (
+                              blankNeedPickerProducts.map((prod) => {
+                                const existingRow = resolvedNeedRows.find(
+                                  (r) => r.product.id === prod.id,
+                                );
+                                const lastCost =
+                                  latestCostMap.get(prod.id) ??
+                                  Math.max(0, prod.costPrice ?? 0);
+                                return (
+                                  <button
+                                    key={prod.id}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() =>
+                                      handleSelectBlankNeedProduct(prod)
+                                    }
+                                    className="w-full px-3 py-2 text-left hover:bg-teal-50 flex items-center justify-between gap-3 cursor-pointer"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <p className="text-sm font-semibold text-slate-900 truncate">
+                                          {prod.name}
+                                        </p>
+                                        {existingRow && (
+                                          <span className="px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 bg-amber-100 border border-amber-200 rounded">
+                                            Đã có · SL: {existingRow.quantity}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-[11px] font-mono text-slate-500 truncate">
+                                        {prod.sku}
+                                        {prod.barcode ? ` · ${prod.barcode}` : ''}
+                                      </p>
+                                    </div>
+                                    <div className="text-right text-xs tabular-nums shrink-0 text-slate-600">
+                                      <div>
+                                        Tồn:{' '}
+                                        <strong>
+                                          {formatVnNumber(prod.stock, {
+                                            maximumFractionDigits: 2,
+                                          })}
+                                        </strong>
+                                      </div>
+                                      <div className="text-[11px] text-slate-500">
+                                        {formatVnd(lastCost)}
+                                      </div>
+                                    </div>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       ) : (

@@ -920,7 +920,7 @@ export function buildOrderPrintHtml(
           <div class="qr-info">
             <div>Ngân hàng: <strong>${escapeHtml(settings.bankName)}</strong> · STK: <strong>${escapeHtml(settings.bankAccountNumber)}</strong></div>
             <div>Chủ TK: <strong>${escapeHtml(settings.bankAccountName)}</strong></div>
-            <div>Số tiền: <strong>${escapeHtml(formatPrintNumber(qrAmount))} đ</strong> · Nội dung: <strong>${escapeHtml(order.orderCode)}</strong></div>
+            <div>Nội dung: <strong>${escapeHtml(order.orderCode)}</strong></div>
           </div>
         </div>`
       : ''

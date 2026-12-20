@@ -114,12 +114,16 @@ test('buildK80ReceiptLayoutModel computes items, discounts, extra fees, remainin
   );
   assert.equal(forcedInvoice.title, 'HÓA ĐƠN BÁN HÀNG');
 
-  // Print HTML omits orderCode-date meta line and QR heading
+  // Print HTML omits orderCode-date meta line, QR heading, and amount below QR
   const html = buildOrderPrintHtml(sampleOrder, DEFAULT_SHOP_SETTINGS, 'invoice');
   assert.match(html, /HÓA ĐƠN BÁN HÀNG/);
   assert.doesNotMatch(html, /HÓA ĐƠN ĐẶT HÀNG/);
   assert.doesNotMatch(html, /class="doc-meta-line"/);
   assert.doesNotMatch(html, /Quét mã QR chuyển khoản/);
+  const qrFooterMatch = html.match(/<div class="bank-qr-footer">[\s\S]*?<\/div>\s*<\/div>/);
+  assert.ok(qrFooterMatch);
+  assert.doesNotMatch(qrFooterMatch[0], /Số tiền:/);
+  assert.match(qrFooterMatch[0], /Nội dung:\s*<strong>DH-1206-0001<\/strong>/);
 });
 
 test('buildK80ReceiptLayoutModel omits QR block when showBankQr is false or bankAccountNumber is empty', () => {

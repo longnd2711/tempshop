@@ -161,8 +161,16 @@ import {
   getVisibleRevenueModesForRole,
   getYesterdayEveningPreset,
   isOrderCompleted as isAdminOrderCompleted,
+  clearAllNeedImportRows,
+  createEmptyNeedImportWorkspace,
+  dismissNeedImportRow,
   isRetailOrderCashVoucher,
+  loadNeedImportWorkspace,
   loadStoredPurchaseDrafts,
+  orderNeedImportCandidates,
+  reorderNeedImportRowIds,
+  saveNeedImportWorkspace,
+  selectNeedImportRowProduct,
   matchesProductStockFilter,
   normalizeExtraFees,
   normalizeOrderVoucherPaymentMethod,
@@ -309,6 +317,7 @@ import {
   parseOrdersImportWorkbook,
   parseProductsImportWorkbook,
   parsePurchaseOrdersImportWorkbook,
+  buildPurchaseOrderRecordFromDraft,
 } from './adminExcelLogic';
 import {
   buildOrderPrintHtml,
@@ -9411,6 +9420,226 @@ test('autoConvertPosItemPacks converts retail quantities into optimal pack tiers
     'Mực xanh',
   );
   assert.equal(singlePack.converted, false);
+});
+
+test('buildPurchaseOrderRecordFromDraft strips blank rows, resolves supplier/totals, and returns null when empty', () => {
+  const suppliers = [
+    {
+      id: 'sup-1',
+      name: 'VPP Hồng Hà',
+      phone: '0912345678',
+      address: 'Hà Nội',
+      notes: '',
+      totalPurchased: 0,
+      totalPaid: 0,
+      debtAmount: 0,
+    },
+  ];
+  const emptyDraft = {
+    id: 'draft-empty',
+    poCode: 'N6C201000',
+    supplierMode: 'existing' as const,
+    selectedSupplierId: 'sup-1',
+    newSupplier: {
+      name: '',
+      shortName: '',
+      taxCode: '',
+      phone: '',
+      address: '',
+      area: '',
+      paymentTerms: '',
+      bankAccount: '',
+      bankName: '',
+      email: '',
+      supplyCategory: '',
+      notes: '',
+    },
+    note: '',
+    updateCostPrice: true,
+    items: [
+      {
+        productId: '',
+        sku: '',
+        productName: '',
+        unitLabel: 'Cái',
+        conversionFactor: 1,
+        quantity: 1,
+        unitCost: 0,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 0,
+        lineTotal: 0,
+      },
+    ],
+    extraFees: [],
+    paidAmountInput: '',
+    isPaidManual: false,
+    autoCreatePaymentVoucher: false,
+    purchasePaymentMethod: 'transfer' as const,
+    savedAtIso: '2026-12-20T03:00:00.000Z',
+  };
+  assert.equal(buildPurchaseOrderRecordFromDraft(emptyDraft, suppliers), null);
+
+  const validDraft = {
+    ...emptyDraft,
+    id: 'draft-1',
+    poCode: 'N6C201015 HH',
+    note: 'Đơn tạm chờ duyệt',
+    items: [
+      ...emptyDraft.items,
+      {
+        productId: 'p1',
+        sku: 'SKU-1',
+        barcode: '8930000000011',
+        productName: 'Bút bi Thiên Long',
+        unitLabel: 'Hộp',
+        conversionFactor: 20,
+        quantity: 3,
+        unitCost: 50000,
+        discountPercent: 0,
+        discountAmount: 0,
+        netUnitCost: 50000,
+        sellingPrice: 70000,
+        lineTotal: 150000,
+      },
+    ],
+    extraFees: [{ label: 'Giao hàng', amount: 15000 }],
+    paidAmountInput: '100000',
+  };
+  const record = buildPurchaseOrderRecordFromDraft(validDraft, suppliers);
+  assert.ok(record);
+  assert.equal(record.poCode, 'N6C201015 HH');
+  assert.equal(record.supplierName, 'VPP Hồng Hà');
+  assert.equal(record.items.length, 1);
+  assert.equal(record.itemCount, 1);
+  assert.equal(record.extraFeeTotal, 15000);
+  assert.equal(record.totalAmount, 165000);
+  assert.equal(record.paidAmount, 100000);
+  assert.equal(record.note, 'Đơn tạm chờ duyệt');
+});
+
+test('buildNeedImportCandidates includes manualProductIds with reason manual-added without affecting suggested items', () => {
+  const manualProd: Product = {
+    ...sampleProducts[0],
+    id: 'prod-manual-only',
+    sku: 'MANUAL-1',
+    name: 'Sổ tay bìa da cao cấp',
+    stock: 25,
+    orderedQuantity: 0,
+    minStock: 5,
+    maxStock: 30,
+  };
+  const candidates = buildNeedImportCandidates({
+    products: [manualProd],
+    purchaseOrders: [],
+    includeOutOfStock: false,
+    manualStockThreshold: null,
+    manualProductIds: [],
+  });
+  assert.equal(candidates.length, 0);
+
+  const withManual = buildNeedImportCandidates({
+    products: [manualProd],
+    purchaseOrders: [],
+    includeOutOfStock: false,
+    manualStockThreshold: null,
+    manualProductIds: ['prod-manual-only'],
+  });
+  assert.equal(withManual.length, 1);
+  assert.equal(withManual[0].reason, 'manual-added');
+  assert.equal(withManual[0].suggestedQty, 5);
+});
+
+test('Need-Import workspace supports persistence, duplicate merge preserving qty, reorder, dismiss, and clear-all', () => {
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+
+  let state = createEmptyNeedImportWorkspace();
+
+  // Select new product 'p1' -> added, auto-checked, placed at end
+  const addP1 = selectNeedImportRowProduct({
+    state,
+    currentCandidateIds: ['pA', 'pB'],
+    productId: 'p1',
+  });
+  assert.equal(addP1.wasMerged, false);
+  state = addP1.nextState;
+  assert.deepEqual(state.manualProductIds, ['p1']);
+  assert.equal(state.selectedMap.p1, true);
+  assert.deepEqual(state.rowOrderIds, ['pA', 'pB', 'p1']);
+
+  // Set custom qty for 'pA', then select 'pA' again -> merged, qty preserved, auto-checked, moved to end
+  state = {
+    ...state,
+    customQtyMap: { ...state.customQtyMap, pA: '12' },
+    selectedMap: { ...state.selectedMap, pA: false },
+  };
+  const mergePA = selectNeedImportRowProduct({
+    state,
+    currentCandidateIds: ['pA', 'pB', 'p1'],
+    productId: 'pA',
+  });
+  assert.equal(mergePA.wasMerged, true);
+  state = mergePA.nextState;
+  assert.equal(state.customQtyMap.pA, '12');
+  assert.equal(state.selectedMap.pA, true);
+  assert.deepEqual(state.rowOrderIds, ['pB', 'p1', 'pA']);
+
+  // Drag-and-drop reorder moves 'pA' to top
+  const reordered = reorderNeedImportRowIds(state.rowOrderIds, 'pA', 'pB');
+  assert.deepEqual(reordered, ['pA', 'pB', 'p1']);
+  state = { ...state, rowOrderIds: reordered };
+
+  const orderedCandidates = orderNeedImportCandidates(
+    [
+      { product: { ...sampleProducts[0], id: 'p1' }, reason: 'manual-added', netAvailable: 1, suggestedQty: 1, lastImportPrice: 1000 },
+      { product: { ...sampleProducts[0], id: 'pB' }, reason: 'below-min', netAvailable: 0, suggestedQty: 2, lastImportPrice: 1000 },
+      { product: { ...sampleProducts[0], id: 'pA' }, reason: 'below-min', netAvailable: 0, suggestedQty: 3, lastImportPrice: 1000 },
+    ],
+    state.rowOrderIds,
+  );
+  assert.deepEqual(
+    orderedCandidates.map((c) => c.product.id),
+    ['pA', 'pB', 'p1'],
+  );
+
+  // Persist & reload from localStorage
+  saveNeedImportWorkspace(state, mockStorage);
+  const reloaded = loadNeedImportWorkspace(mockStorage);
+  assert.deepEqual(reloaded, state);
+
+  // Dismiss single row removes it from manual/order/qty/selected and adds to dismissed
+  const afterDismiss = dismissNeedImportRow({ state: reloaded, productId: 'pA' });
+  assert.equal(afterDismiss.dismissedProductIds.includes('pA'), true);
+  assert.equal('pA' in afterDismiss.selectedMap, false);
+  assert.equal('pA' in afterDismiss.customQtyMap, false);
+  assert.deepEqual(afterDismiss.rowOrderIds, ['pB', 'p1']);
+
+  // Selecting a dismissed row restores it to the bottom and checks it
+  const afterReAdd = selectNeedImportRowProduct({
+    state: afterDismiss,
+    currentCandidateIds: ['pB', 'p1'],
+    productId: 'pA',
+  });
+  assert.equal(afterReAdd.nextState.dismissedProductIds.includes('pA'), false);
+  assert.equal(afterReAdd.nextState.selectedMap.pA, true);
+  assert.deepEqual(afterReAdd.nextState.rowOrderIds, ['pB', 'p1', 'pA']);
+
+  // Clear all hides all visible rows and clears selections/order/qty
+  const cleared = clearAllNeedImportRows({
+    state: afterReAdd.nextState,
+    currentCandidateIds: ['pB', 'p1', 'pA'],
+  });
+  assert.deepEqual(cleared.manualProductIds, []);
+  assert.deepEqual(cleared.rowOrderIds, []);
+  assert.deepEqual(cleared.selectedMap, {});
+  assert.deepEqual(cleared.customQtyMap, {});
+  assert.deepEqual(cleared.dismissedProductIds.sort(), ['p1', 'pA', 'pB']);
 });
 
 

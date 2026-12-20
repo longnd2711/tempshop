@@ -1482,7 +1482,8 @@ export function getLatestProductImportCostMap(
 export type NeedImportReason =
   | 'below-min'
   | 'out-of-stock'
-  | 'manual-threshold';
+  | 'manual-threshold'
+  | 'manual-added';
 
 export interface NeedImportCandidate {
   product: Product;
@@ -1497,6 +1498,7 @@ export interface BuildNeedImportOptions {
   purchaseOrders: PurchaseOrderRecord[];
   includeOutOfStock?: boolean;
   manualStockThreshold?: number | null;
+  manualProductIds?: string[];
 }
 
 export function buildNeedImportCandidates(
@@ -1507,8 +1509,12 @@ export function buildNeedImportCandidates(
     purchaseOrders,
     includeOutOfStock = false,
     manualStockThreshold = null,
+    manualProductIds = [],
   } = options;
   const costMap = getLatestProductImportCostMap(purchaseOrders, products);
+  const manualIdSet = new Set(
+    manualProductIds.map((id) => id.trim()).filter(Boolean),
+  );
   const hasManualThreshold =
     manualStockThreshold !== null &&
     manualStockThreshold !== undefined &&
@@ -1541,6 +1547,8 @@ export function buildNeedImportCandidates(
       reason = 'out-of-stock';
     } else if (hasManualThreshold && stock <= thresholdValue) {
       reason = 'manual-threshold';
+    } else if (manualIdSet.has(product.id)) {
+      reason = 'manual-added';
     }
 
     if (!reason) continue;
@@ -1556,6 +1564,11 @@ export function buildNeedImportCandidates(
         maxStock,
         packOptions,
       });
+    } else if (reason === 'manual-added') {
+      suggestedQty =
+        maxStock !== null && maxStock > netAvailable
+          ? Math.max(1, Math.ceil(maxStock - netAvailable))
+          : 1;
     } else {
       const targetStock =
         maxStock !== null && maxStock > netAvailable
@@ -1586,7 +1599,13 @@ export function buildNeedImportCandidates(
 
   return candidates.sort((a, b) => {
     const rank = (r: NeedImportReason) =>
-      r === 'below-min' ? 0 : r === 'out-of-stock' ? 1 : 2;
+      r === 'below-min'
+        ? 0
+        : r === 'out-of-stock'
+          ? 1
+          : r === 'manual-threshold'
+            ? 2
+            : 3;
     return (
       rank(a.reason) - rank(b.reason) ||
       a.netAvailable - b.netAvailable ||
@@ -1594,6 +1613,212 @@ export function buildNeedImportCandidates(
       a.product.name.localeCompare(b.product.name, 'vi')
     );
   });
+}
+
+export const NEED_IMPORT_WORKSPACE_STORAGE_KEY = 'vpp_need_import_workspace_v1';
+
+export interface NeedImportWorkspaceState {
+  manualProductIds: string[];
+  dismissedProductIds: string[];
+  rowOrderIds: string[];
+  selectedMap: Record<string, boolean>;
+  customQtyMap: Record<string, string>;
+}
+
+export function createEmptyNeedImportWorkspace(): NeedImportWorkspaceState {
+  return {
+    manualProductIds: [],
+    dismissedProductIds: [],
+    rowOrderIds: [],
+    selectedMap: {},
+    customQtyMap: {},
+  };
+}
+
+function normalizeStringIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function loadNeedImportWorkspace(
+  customStorage?: Pick<Storage, 'getItem'> | null,
+): NeedImportWorkspaceState {
+  const storage =
+    customStorage ??
+    (typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage
+      : null);
+  if (!storage) return createEmptyNeedImportWorkspace();
+  try {
+    const raw = storage.getItem(NEED_IMPORT_WORKSPACE_STORAGE_KEY);
+    if (!raw) return createEmptyNeedImportWorkspace();
+    const parsed = JSON.parse(raw) as Partial<NeedImportWorkspaceState> | null;
+    if (!parsed || typeof parsed !== 'object') {
+      return createEmptyNeedImportWorkspace();
+    }
+    const selectedMap: Record<string, boolean> = {};
+    if (parsed.selectedMap && typeof parsed.selectedMap === 'object') {
+      for (const [k, v] of Object.entries(parsed.selectedMap)) {
+        if (typeof v === 'boolean') selectedMap[k] = v;
+      }
+    }
+    const customQtyMap: Record<string, string> = {};
+    if (parsed.customQtyMap && typeof parsed.customQtyMap === 'object') {
+      for (const [k, v] of Object.entries(parsed.customQtyMap)) {
+        if (typeof v === 'string') customQtyMap[k] = v;
+      }
+    }
+    return {
+      manualProductIds: normalizeStringIdList(parsed.manualProductIds),
+      dismissedProductIds: normalizeStringIdList(parsed.dismissedProductIds),
+      rowOrderIds: normalizeStringIdList(parsed.rowOrderIds),
+      selectedMap,
+      customQtyMap,
+    };
+  } catch {
+    return createEmptyNeedImportWorkspace();
+  }
+}
+
+export function saveNeedImportWorkspace(
+  state: NeedImportWorkspaceState,
+  customStorage?: Pick<Storage, 'setItem'> | null,
+): void {
+  const storage =
+    customStorage ??
+    (typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage
+      : null);
+  if (!storage) return;
+  try {
+    storage.setItem(NEED_IMPORT_WORKSPACE_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+export function orderNeedImportCandidates(
+  candidates: NeedImportCandidate[],
+  rowOrderIds: string[],
+): NeedImportCandidate[] {
+  if (rowOrderIds.length === 0 || candidates.length <= 1) return candidates;
+  const rankMap = new Map<string, number>();
+  rowOrderIds.forEach((id, idx) => {
+    if (!rankMap.has(id)) rankMap.set(id, idx);
+  });
+  return [...candidates].sort((a, b) => {
+    const rankA = rankMap.get(a.product.id);
+    const rankB = rankMap.get(b.product.id);
+    if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+    if (rankA !== undefined) return -1;
+    if (rankB !== undefined) return 1;
+    return 0;
+  });
+}
+
+export function reorderNeedImportRowIds(
+  currentIds: string[],
+  fromId: string,
+  toId: string,
+): string[] {
+  if (!fromId || !toId || fromId === toId) return currentIds;
+  const fromIdx = currentIds.indexOf(fromId);
+  const toIdx = currentIds.indexOf(toId);
+  if (fromIdx === -1 || toIdx === -1) return currentIds;
+  const next = [...currentIds];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
+export function selectNeedImportRowProduct(params: {
+  state: NeedImportWorkspaceState;
+  currentCandidateIds: string[];
+  productId: string;
+}): { nextState: NeedImportWorkspaceState; wasMerged: boolean } {
+  const { state, currentCandidateIds, productId } = params;
+  const cleanId = productId.trim();
+  if (!cleanId) return { nextState: state, wasMerged: false };
+
+  const wasMerged = currentCandidateIds.includes(cleanId);
+  const nextDismissed = state.dismissedProductIds.filter((id) => id !== cleanId);
+  const nextManual = state.manualProductIds.includes(cleanId)
+    ? state.manualProductIds
+    : wasMerged
+      ? state.manualProductIds
+      : [...state.manualProductIds, cleanId];
+
+  const baseOrder = [...currentCandidateIds];
+  for (const id of state.rowOrderIds) {
+    if (!baseOrder.includes(id)) baseOrder.push(id);
+  }
+  const nextOrder = [...baseOrder.filter((id) => id !== cleanId), cleanId];
+
+  return {
+    wasMerged,
+    nextState: {
+      manualProductIds: nextManual,
+      dismissedProductIds: nextDismissed,
+      rowOrderIds: nextOrder,
+      selectedMap: {
+        ...state.selectedMap,
+        [cleanId]: true,
+      },
+      // Preserve existing quantity untouched when merging duplicate row
+      customQtyMap: { ...state.customQtyMap },
+    },
+  };
+}
+
+export function dismissNeedImportRow(params: {
+  state: NeedImportWorkspaceState;
+  productId: string;
+}): NeedImportWorkspaceState {
+  const { state, productId } = params;
+  const cleanId = productId.trim();
+  if (!cleanId) return state;
+
+  const nextSelected = { ...state.selectedMap };
+  delete nextSelected[cleanId];
+  const nextQty = { ...state.customQtyMap };
+  delete nextQty[cleanId];
+
+  return {
+    manualProductIds: state.manualProductIds.filter((id) => id !== cleanId),
+    dismissedProductIds: state.dismissedProductIds.includes(cleanId)
+      ? state.dismissedProductIds
+      : [...state.dismissedProductIds, cleanId],
+    rowOrderIds: state.rowOrderIds.filter((id) => id !== cleanId),
+    selectedMap: nextSelected,
+    customQtyMap: nextQty,
+  };
+}
+
+export function clearAllNeedImportRows(params: {
+  state: NeedImportWorkspaceState;
+  currentCandidateIds: string[];
+}): NeedImportWorkspaceState {
+  const { state, currentCandidateIds } = params;
+  const dismissedSet = new Set([
+    ...state.dismissedProductIds,
+    ...currentCandidateIds,
+  ]);
+  return {
+    manualProductIds: [],
+    dismissedProductIds: Array.from(dismissedSet),
+    rowOrderIds: [],
+    selectedMap: {},
+    customQtyMap: {},
+  };
 }
 
 export function parseNullableStockBound(rawValue: string): number | null {
