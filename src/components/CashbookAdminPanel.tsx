@@ -38,6 +38,7 @@ import {
 } from '../utils/adminExcelLogic';
 import {
   CASH_VOUCHER_CATEGORY_LABELS,
+  buildCashVoucherOrderLookup,
   calculateCashbookSummary,
   calculateCustomerDebtMap,
   calculateSupplierDebtMap,
@@ -54,6 +55,7 @@ import {
   getOrderRemainingDebt,
   getPurchaseOrderPaidAmount,
   getPurchaseOrderRemainingDebt,
+  isRetailOrderCashVoucher,
 } from '../utils/adminLogic';
 import {
   applyCustomerNameToOrderCode,
@@ -140,6 +142,7 @@ export function CashbookAdminPanel({
   const [categoryFilter, setCategoryFilter] = useState<'all' | CashVoucherCategory>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [showRetailOrderVouchers, setShowRetailOrderVouchers] = useState(false);
   const [voucherSortRules, setVoucherSortRules] = useState<SortRule[]>([]);
   const [customerDebtSortRules, setCustomerDebtSortRules] = useState<SortRule[]>([]);
   const [supplierDebtSortRules, setSupplierDebtSortRules] = useState<SortRule[]>([]);
@@ -320,12 +323,33 @@ export function CashbookAdminPanel({
     });
   }, [purchaseOrders, supplierId, isSupplierRefundCategory]);
 
+  const voucherOrderLookup = useMemo(
+    () => buildCashVoucherOrderLookup(orders),
+    [orders],
+  );
+
+  const retailOrderVoucherCount = useMemo(
+    () =>
+      roleScopedVouchers.reduce(
+        (count, v) =>
+          count + (isRetailOrderCashVoucher(v, voucherOrderLookup) ? 1 : 0),
+        0,
+      ),
+    [roleScopedVouchers, voucherOrderLookup],
+  );
+
   const filteredVouchers = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
     const fromMs = dateFrom ? new Date(dateFrom).getTime() : NaN;
     const toMs = dateTo ? new Date(dateTo).getTime() + 59_999 : NaN;
 
     return roleScopedVouchers.filter((v) => {
+      if (
+        !showRetailOrderVouchers &&
+        isRetailOrderCashVoucher(v, voucherOrderLookup)
+      ) {
+        return false;
+      }
       if (typeFilter !== 'all' && v.voucherType !== typeFilter) return false;
       if (categoryFilter !== 'all' && v.category !== categoryFilter) return false;
       if (Number.isFinite(fromMs) || Number.isFinite(toMs)) {
@@ -340,7 +364,16 @@ export function CashbookAdminPanel({
       );
       return hay.includes(norm);
     });
-  }, [roleScopedVouchers, searchQuery, typeFilter, categoryFilter, dateFrom, dateTo]);
+  }, [
+    roleScopedVouchers,
+    voucherOrderLookup,
+    showRetailOrderVouchers,
+    searchQuery,
+    typeFilter,
+    categoryFilter,
+    dateFrom,
+    dateTo,
+  ]);
 
   const customerDebtRows = useMemo(() => {
     const norm = normalizeVietnameseText(searchQuery);
@@ -808,6 +841,24 @@ export function CashbookAdminPanel({
               onChange={(e) => setDateTo(e.target.value)}
               className="min-h-[40px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-800"
             />
+
+            <label className="inline-flex items-center gap-2 min-h-[40px] px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-lg cursor-pointer select-none hover:bg-slate-50 transition-colors">
+              <input
+                type="checkbox"
+                data-testid="cashbook-show-retail-vouchers-checkbox"
+                checked={showRetailOrderVouchers}
+                onChange={(e) => setShowRetailOrderVouchers(e.target.checked)}
+                className="w-4 h-4 accent-blue-700 cursor-pointer shrink-0"
+              />
+              <span className="whitespace-nowrap">
+                Hiện phiếu đơn bán lẻ
+                {retailOrderVoucherCount > 0 ? (
+                  <span className="ml-1 font-mono text-xs text-slate-500 tabular-nums">
+                    ({formatVnNumber(retailOrderVoucherCount, { maximumFractionDigits: 0 })})
+                  </span>
+                ) : null}
+              </span>
+            </label>
           </div>
         )}
       </div>
@@ -927,7 +978,9 @@ export function CashbookAdminPanel({
                 Chưa có phiếu thu chi nào phù hợp
               </p>
               <p className="mt-1 text-sm text-slate-500">
-                Nhấn &quot;Lập phiếu thu&quot; hoặc &quot;Lập phiếu chi&quot; để ghi nhận giao dịch và tự động cập nhật công nợ.
+                {!showRetailOrderVouchers && retailOrderVoucherCount > 0
+                  ? `Đang ẩn ${formatVnNumber(retailOrderVoucherCount, { maximumFractionDigits: 0 })} phiếu thu chi từ đơn hàng bán lẻ. Tích chọn "Hiện phiếu đơn bán lẻ" ở bộ lọc để xem lại.`
+                  : 'Nhấn "Lập phiếu thu" hoặc "Lập phiếu chi" để ghi nhận giao dịch và tự động cập nhật công nợ.'}
               </p>
             </div>
           ) : (

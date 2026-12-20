@@ -17,8 +17,10 @@ import {
   buildCategorySidebarTree,
   extractCategories,
   formatDateTime24hWithWeekday,
+  formatVnNumber,
   generateOrderCode,
   generateUniqueOrderCode,
+  getEffectiveSellingPackOptions,
   normalizeCategoryKey,
   normalizeVietnameseText,
   resolveSellingPackOption,
@@ -623,6 +625,178 @@ export function changePosItemPack(
       : item,
   );
 }
+
+export interface AutoConvertPosItemPacksResult {
+  items: CartItem[];
+  converted: boolean;
+  summaryText?: string;
+}
+
+export function autoConvertPosItemPacks(
+  items: CartItem[],
+  product: Product,
+  variant: string,
+): AutoConvertPosItemPacksResult {
+  const resolvedVariant = variant.trim() || product.variants[0] || 'Tiêu chuẩn';
+  const rawPacks = getEffectiveSellingPackOptions(product).filter(
+    (opt) => Number.isFinite(opt.factor) && opt.factor > 0,
+  );
+
+  if (rawPacks.length <= 1) {
+    return { items, converted: false };
+  }
+
+  const groupIndices: number[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (it.productId === product.id && it.variant === resolvedVariant) {
+      groupIndices.push(i);
+    }
+  }
+  if (groupIndices.length === 0) {
+    return { items, converted: false };
+  }
+
+  // Deduplicate pack options that share the exact same conversion factor
+  // (preferring a label that is already present in the current cart group)
+  const existingLabelSet = new Set(
+    groupIndices.map((idx) => (items[idx].unit || '').trim().toLowerCase()),
+  );
+  const packByFactor = new Map<number, (typeof rawPacks)[number]>();
+  for (const opt of rawPacks) {
+    const factorKey = Number(opt.factor.toFixed(4));
+    const current = packByFactor.get(factorKey);
+    if (
+      !current ||
+      existingLabelSet.has((opt.label || '').trim().toLowerCase())
+    ) {
+      packByFactor.set(factorKey, opt);
+    }
+  }
+
+  const sortedPacks = Array.from(packByFactor.values()).sort(
+    (a, b) => b.factor - a.factor,
+  );
+  if (sortedPacks.length <= 1) {
+    return { items, converted: false };
+  }
+
+  const knownLabelSet = new Set(
+    sortedPacks.map((opt) => (opt.label || '').trim().toLowerCase()),
+  );
+  const pooledIndices = groupIndices.filter((idx) =>
+    knownLabelSet.has((items[idx].unit || '').trim().toLowerCase()),
+  );
+  if (pooledIndices.length === 0) {
+    return { items, converted: false };
+  }
+
+  const pooledIndexSet = new Set(pooledIndices);
+  const existingPriceByUnit = new Map<string, number>();
+  let totalBaseQty = 0;
+
+  for (const idx of pooledIndices) {
+    const it = items[idx];
+    const unitKey = (it.unit || '').trim().toLowerCase();
+    const conv = Math.max(0.01, Number(it.conversionFactor) || 1);
+    totalBaseQty += it.quantity * conv;
+    if (!existingPriceByUnit.has(unitKey)) {
+      existingPriceByUnit.set(unitKey, it.unitPrice);
+    }
+  }
+  totalBaseQty = Number(totalBaseQty.toFixed(4));
+
+  if (!Number.isFinite(totalBaseQty) || totalBaseQty <= 0) {
+    return { items, converted: false };
+  }
+
+  const allocated: Array<{ pack: (typeof sortedPacks)[number]; qty: number }> = [];
+  let remaining = totalBaseQty;
+
+  for (let i = 0; i < sortedPacks.length - 1; i += 1) {
+    const pack = sortedPacks[i];
+    const count = Math.floor((remaining + 1e-9) / pack.factor);
+    if (count > 0) {
+      allocated.push({ pack, qty: count });
+      remaining = Math.max(0, Number((remaining - count * pack.factor).toFixed(4)));
+    }
+  }
+
+  const smallestPack = sortedPacks[sortedPacks.length - 1];
+  if (remaining > 1e-6) {
+    const remQty = Number((remaining / smallestPack.factor).toFixed(2));
+    if (remQty > 0) {
+      allocated.push({ pack: smallestPack, qty: remQty });
+    }
+  }
+
+  if (allocated.length === 0) {
+    return { items, converted: false };
+  }
+
+  // Check if current pooled lines already match the allocated pack breakdown
+  const currentSignature = pooledIndices
+    .map((idx) => {
+      const it = items[idx];
+      return `${(it.unit || '').trim().toLowerCase()}:${Number(it.quantity.toFixed(2))}`;
+    })
+    .join('|');
+  const nextSignature = allocated
+    .map((entry) => `${entry.pack.label.trim().toLowerCase()}:${Number(entry.qty.toFixed(2))}`)
+    .join('|');
+
+  if (currentSignature === nextSignature) {
+    return { items, converted: false };
+  }
+
+  const baseCost = Math.max(0, Number(product.costPrice) || 0);
+  const convertedItems: CartItem[] = allocated.map(({ pack, qty }) => {
+    const unitKey = pack.label.trim().toLowerCase();
+    const preservedPrice = existingPriceByUnit.get(unitKey);
+    const unitPrice =
+      preservedPrice !== undefined
+        ? Math.max(0, Math.round(preservedPrice))
+        : Math.max(0, Math.round(pack.sellingPrice));
+    return {
+      productId: product.id,
+      sku: product.sku,
+      name: product.name,
+      categoryLabel: product.categoryLabel || product.category,
+      unit: pack.label,
+      variant: resolvedVariant,
+      unitPrice,
+      costPrice: Math.max(0, Math.round(baseCost * pack.factor)),
+      conversionFactor: pack.factor,
+      quantity: Number(qty.toFixed(2)),
+      image: product.image,
+    };
+  });
+
+  const insertAt = pooledIndices[0];
+  const nextItems: CartItem[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    if (i === insertAt) {
+      nextItems.push(...convertedItems);
+    }
+    if (!pooledIndexSet.has(i)) {
+      nextItems.push(items[i]);
+    }
+  }
+
+  const breakdownText = convertedItems
+    .map(
+      (it) =>
+        `${formatVnNumber(it.quantity, { maximumFractionDigits: 2 })} ${it.unit}`,
+    )
+    .join(' + ');
+
+  return {
+    items: nextItems,
+    converted: true,
+    summaryText: `Đã tự quy đổi ${product.name}: ${breakdownText}`,
+  };
+}
+
 
 export function findExactProductByCode(
   products: Product[],

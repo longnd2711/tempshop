@@ -63,6 +63,7 @@ import {
 import {
   addPosItemToDraft,
   analyzePosQtyInputChange,
+  autoConvertPosItemPacks,
   buildCompletedPosOrderRecord,
   buildOrderRecordFromPosTab,
   buildPosMainCategoryGroups,
@@ -1091,14 +1092,24 @@ export function StaffPosPanel({
     }
     const resolvedVariant = variant.trim() || product.variants[0] || 'Tiêu chuẩn';
     const resolvedPack = packOption ?? resolveSellingPackOption(product);
+    let conversionNotice: string | undefined;
     updateActiveTab((tab) => {
-      const nextItems = addPosItemToDraft(
+      const addedItems = addPosItemToDraft(
         tab.items,
         product,
         resolvedVariant,
         quantity,
         resolvedPack,
       );
+      const conversion = autoConvertPosItemPacks(
+        addedItems,
+        product,
+        resolvedVariant,
+      );
+      if (conversion.converted && conversion.summaryText) {
+        conversionNotice = conversion.summaryText;
+      }
+      const nextItems = conversion.items;
       const nextTotals = calculatePosOrderTotals(
         nextItems,
         tab.discountAmount,
@@ -1111,6 +1122,9 @@ export function StaffPosPanel({
         discountPercent: nextTotals.discountPercent,
       };
     });
+    if (conversionNotice) {
+      setScanFeedback(conversionNotice);
+    }
     setCategoryFilter('all');
     setIsMobileFilterOpen(false);
     setProductQuery('');
@@ -1349,16 +1363,29 @@ export function StaffPosPanel({
     variant: string,
     nextQuantity: number,
     unit?: string,
+    options?: { autoConvertPacks?: boolean },
   ) => {
     if (isPosOrderLocked) return;
+    let conversionNotice: string | undefined;
+    const matchedProduct = options?.autoConvertPacks
+      ? products.find((p) => p.id === productId)
+      : undefined;
     updateActiveTab((tab) => {
-      const nextItems = setPosItemQuantity(
+      const updatedItems = setPosItemQuantity(
         tab.items,
         productId,
         variant,
         nextQuantity,
         unit,
       );
+      const conversion =
+        matchedProduct && nextQuantity > 0
+          ? autoConvertPosItemPacks(updatedItems, matchedProduct, variant)
+          : { items: updatedItems, converted: false as const };
+      if (conversion.converted && conversion.summaryText) {
+        conversionNotice = conversion.summaryText;
+      }
+      const nextItems = conversion.items;
       const nextTotals = calculatePosOrderTotals(
         nextItems,
         tab.discountAmount,
@@ -1371,6 +1398,9 @@ export function StaffPosPanel({
         discountPercent: nextTotals.discountPercent,
       };
     });
+    if (conversionNotice) {
+      setScanFeedback(conversionNotice);
+    }
   };
 
   const handleChangeLinePack = (item: CartItem, nextUnitLabel: string) => {
@@ -3110,7 +3140,7 @@ export function StaffPosPanel({
           ) : (
             <ul
               data-testid="pos-cart-items"
-              className="divide-y divide-slate-200 max-h-[260px] overflow-y-auto border border-slate-200 rounded-xl"
+              className="divide-y divide-slate-200 max-h-[390px] overflow-y-auto border border-slate-200 rounded-xl"
             >
               {activeTab.items.map((item) => {
                 const matchedProduct = products.find((p) => p.id === item.productId);
@@ -3124,18 +3154,172 @@ export function StaffPosPanel({
                 return (
                 <li
                   key={`${item.productId}-${item.variant}-${item.unit}`}
-                  className="p-3 flex items-start justify-between gap-2.5"
+                  className="p-3 space-y-2"
                 >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-slate-900 leading-snug">
+                  {/* Row 1: Full-width single-line product name + variant + conversion hint */}
+                  <div className="flex items-baseline gap-1.5 min-w-0">
+                    <p
+                      title={item.name}
+                      className="text-sm font-semibold text-slate-900 leading-snug truncate min-w-0 flex-1"
+                    >
                       {item.name}
                     </p>
-                    {userRole === 'admin' || userRole === 'manager' ? (
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 tabular-nums">
-                        {item.variant && item.variant !== 'Tiêu chuẩn'
-                          ? `${item.variant} · `
-                          : ''}
-                        <span>Đơn giá:</span>
+                    {item.variant && item.variant !== 'Tiêu chuẩn' && (
+                      <span className="text-[11px] font-medium text-slate-500 whitespace-nowrap shrink-0">
+                        · {item.variant}
+                      </span>
+                    )}
+                    {conv > 1 && (
+                      <span className="text-[11px] text-slate-400 tabular-nums whitespace-nowrap shrink-0">
+                        (x{formatVnNumber(conv, { maximumFractionDigits: 2 })}{' '}
+                        {baseUnitLabel})
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Row 2: Qty + Unit group | Unit Price + (auto right-aligned) Total & Delete group */}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isPosOrderLocked}
+                        onClick={() =>
+                          handleUpdateLineQty(
+                            item.productId,
+                            item.variant,
+                            item.quantity - 1,
+                            item.unit,
+                            { autoConvertPacks: true },
+                          )
+                        }
+                        aria-label={`Giảm số lượng ${item.name} (${item.unit})`}
+                        className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+                      >
+                        <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        disabled={isPosOrderLocked}
+                        aria-label={`Số lượng ${item.name} (${item.unit})`}
+                        value={lineQtyDraftMap[qtyDraftKey] ?? String(item.quantity)}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onChange={(e) => {
+                          const sanitized = sanitizeDecimalDraftInput(
+                            e.target.value,
+                            { maxDecimals: 2 },
+                          );
+                          setLineQtyDraftMap((prev) => ({
+                            ...prev,
+                            [qtyDraftKey]: sanitized,
+                          }));
+                          const parsed = Number(sanitized);
+                          if (
+                            sanitized !== '' &&
+                            Number.isFinite(parsed) &&
+                            parsed > 0
+                          ) {
+                            handleUpdateLineQty(
+                              item.productId,
+                              item.variant,
+                              parsed,
+                              item.unit,
+                            );
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        onBlur={(e) => {
+                          const raw = e.target.value;
+                          const parsed = Number(raw);
+                          if (raw !== '' && Number.isFinite(parsed) && parsed > 0) {
+                            handleUpdateLineQty(
+                              item.productId,
+                              item.variant,
+                              parsed,
+                              item.unit,
+                              { autoConvertPacks: true },
+                            );
+                          }
+                          setLineQtyDraftMap((prev) => {
+                            if (prev[qtyDraftKey] === undefined) return prev;
+                            const next = { ...prev };
+                            delete next[qtyDraftKey];
+                            return next;
+                          });
+                        }}
+                        className="w-12 h-8 px-1.5 text-center text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 shrink-0"
+                      />
+
+                      <button
+                        type="button"
+                        disabled={isPosOrderLocked}
+                        onClick={() =>
+                          handleUpdateLineQty(
+                            item.productId,
+                            item.variant,
+                            item.quantity + 1,
+                            item.unit,
+                            { autoConvertPacks: true },
+                          )
+                        }
+                        aria-label={`Tăng số lượng ${item.name} (${item.unit})`}
+                        className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+
+                      {packOptions.length > 1 && (
+                        <div className="relative inline-flex items-center h-8 px-2 text-xs font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-800 hover:bg-slate-100 focus-within:outline-2 focus-within:outline-blue-700 shrink-0">
+                          <span className="truncate max-w-[76px] pointer-events-none">
+                            {item.unit}
+                          </span>
+                          <ChevronDown
+                            className="w-3.5 h-3.5 ml-1 text-slate-500 shrink-0 pointer-events-none"
+                            aria-hidden="true"
+                          />
+                          <select
+                            aria-label={`Đổi quy cách ${item.name} (${item.unit})`}
+                            disabled={isPosOrderLocked}
+                            value={
+                              packOptions.some(
+                                (opt) =>
+                                  opt.label.trim().toLowerCase() ===
+                                  item.unit.trim().toLowerCase(),
+                              )
+                                ? packOptions.find(
+                                    (opt) =>
+                                      opt.label.trim().toLowerCase() ===
+                                      item.unit.trim().toLowerCase(),
+                                  )?.label ?? item.unit
+                                : item.unit
+                            }
+                            onChange={(e) =>
+                              handleChangeLinePack(item, e.target.value)
+                            }
+                            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            {packOptions.map((opt) => (
+                              <option key={opt.label} value={opt.label}>
+                                {opt.label}
+                                {opt.factor !== 1
+                                  ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
+                                  : ''}
+                                {` · ${formatVnd(opt.sellingPrice)}`}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-1 min-w-[175px]">
+                      {userRole === 'admin' || userRole === 'manager' ? (
                         <input
                           type="text"
                           inputMode="numeric"
@@ -3172,164 +3356,36 @@ export function StaffPosPanel({
                               return next;
                             });
                           }}
-                          className="w-24 h-6 px-1.5 text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
+                          className="w-20 h-8 px-1.5 text-right text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100 shrink-0"
                         />
-                        <span>/{item.unit}</span>
-                        {conv > 1 && (
-                          <span className="text-slate-400">
-                            (x{formatVnNumber(conv, { maximumFractionDigits: 2 })}{' '}
-                            {baseUnitLabel})
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                        {item.variant && item.variant !== 'Tiêu chuẩn'
-                          ? `${item.variant} · `
-                          : ''}
-                        {formatVnd(item.unitPrice)}/{item.unit}
-                        {conv > 1 && (
-                          <span className="text-slate-400">
-                            {' '}
-                            (x{formatVnNumber(conv, { maximumFractionDigits: 2 })}{' '}
-                            {baseUnitLabel})
-                          </span>
-                        )}
-                      </p>
-                    )}
+                      ) : (
+                        <span className="text-xs font-medium text-slate-600 tabular-nums whitespace-nowrap shrink-0">
+                          {formatVnd(item.unitPrice)}
+                        </span>
+                      )}
 
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={isPosOrderLocked}
-                        onClick={() =>
-                          handleUpdateLineQty(
-                            item.productId,
-                            item.variant,
-                            item.quantity - 1,
-                            item.unit,
-                          )
-                        }
-                        aria-label={`Giảm số lượng ${item.name} (${item.unit})`}
-                        className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                      >
-                        <Minus className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        disabled={isPosOrderLocked}
-                        aria-label={`Số lượng ${item.name} (${item.unit})`}
-                        value={lineQtyDraftMap[qtyDraftKey] ?? String(item.quantity)}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onChange={(e) => {
-                          const sanitized = sanitizeDecimalDraftInput(
-                            e.target.value,
-                            { maxDecimals: 2 },
-                          );
-                          setLineQtyDraftMap((prev) => ({
-                            ...prev,
-                            [qtyDraftKey]: sanitized,
-                          }));
-                          const parsed = Number(sanitized);
-                          if (
-                            sanitized !== '' &&
-                            Number.isFinite(parsed) &&
-                            parsed > 0
-                          ) {
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                        <span className="text-sm font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatVnd(Math.round(item.unitPrice * item.quantity))}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isPosOrderLocked}
+                          onClick={() =>
                             handleUpdateLineQty(
                               item.productId,
                               item.variant,
-                              parsed,
+                              0,
                               item.unit,
-                            );
-                          }
-                        }}
-                        onBlur={() => {
-                          setLineQtyDraftMap((prev) => {
-                            if (prev[qtyDraftKey] === undefined) return prev;
-                            const next = { ...prev };
-                            delete next[qtyDraftKey];
-                            return next;
-                          });
-                        }}
-                        className="w-16 h-8 px-2 text-center text-xs font-mono font-semibold tabular-nums border border-slate-300 rounded-md text-slate-900 focus:outline-2 focus:outline-blue-700 disabled:bg-slate-100"
-                      />
-
-                      <button
-                        type="button"
-                        disabled={isPosOrderLocked}
-                        onClick={() =>
-                          handleUpdateLineQty(
-                            item.productId,
-                            item.variant,
-                            item.quantity + 1,
-                            item.unit,
-                          )
-                        }
-                        aria-label={`Tăng số lượng ${item.name} (${item.unit})`}
-                        className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                      >
-                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-
-                      {packOptions.length > 1 && (
-                        <select
-                          aria-label={`Đổi quy cách ${item.name} (${item.unit})`}
-                          disabled={isPosOrderLocked}
-                          value={
-                            packOptions.some(
-                              (opt) =>
-                                opt.label.trim().toLowerCase() ===
-                                item.unit.trim().toLowerCase(),
                             )
-                              ? packOptions.find(
-                                  (opt) =>
-                                    opt.label.trim().toLowerCase() ===
-                                    item.unit.trim().toLowerCase(),
-                                )?.label ?? item.unit
-                              : item.unit
                           }
-                          onChange={(e) =>
-                            handleChangeLinePack(item, e.target.value)
-                          }
-                          className="h-8 px-2 text-xs font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-800 focus:outline-2 focus:outline-blue-700 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          aria-label={`Xóa ${item.name} (${item.unit}) khỏi đơn`}
+                          className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
                         >
-                          {packOptions.map((opt) => (
-                            <option key={opt.label} value={opt.label}>
-                              {opt.label}
-                              {opt.factor !== 1
-                                ? ` (x${formatVnNumber(opt.factor, { maximumFractionDigits: 2 })})`
-                                : ''}
-                              {` · ${formatVnd(opt.sellingPrice)}`}
-                            </option>
-                          ))}
-                        </select>
-                      )}
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-
-                  <div className="text-right shrink-0 flex flex-col items-end gap-2">
-                    <button
-                      type="button"
-                      disabled={isPosOrderLocked}
-                      onClick={() =>
-                        handleUpdateLineQty(
-                          item.productId,
-                          item.variant,
-                          0,
-                          item.unit,
-                        )
-                      }
-                      aria-label={`Xóa ${item.name} (${item.unit}) khỏi đơn`}
-                      className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                    >
-                      <Trash2 className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                    <span className="text-sm font-bold text-slate-900 tabular-nums">
-                      {formatVnd(Math.round(item.unitPrice * item.quantity))}
-                    </span>
                   </div>
                 </li>
                 );
