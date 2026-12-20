@@ -265,6 +265,7 @@ import {
   resolvePosListHighlightIndex,
   resolvePosPostAddFocusTarget,
   resolvePosQtyInputCommit,
+  resolvePosQuickJumpTarget,
   resolvePosScannedProduct,
   resolvePosSearchEnterAction,
   findExpiredPosTabs,
@@ -9085,5 +9086,93 @@ test('multi-pack selling options, custom pack prices, POS/Wholesale pricing, and
   assert.equal(stockDelta[0].productId, 'env-1');
   assert.equal(stockDelta[0].deltaQty, 600);
 });
+
+test('resolvePosQuickJumpTarget steps smoothly across stacked mobile sections, iPad landscape columns, and clamped bottoms', () => {
+  // 1-column phone/iPad portrait layout: 5 distinct vertical stops
+  const mobileAnchors = (scrollY: number) => [
+    { id: 'search' as const, label: 'Tìm kiếm hàng', rectTop: 150 - scrollY },
+    { id: 'order' as const, label: 'Nội dung đơn hàng', rectTop: 850 - scrollY },
+    { id: 'incomplete' as const, label: 'Đơn chưa hoàn tất', rectTop: 1450 - scrollY },
+    { id: 'completed' as const, label: 'Đơn hoàn tất gần đây', rectTop: 1950 - scrollY },
+    { id: 'deleted' as const, label: 'Đơn đã xóa gần đây', rectTop: 2350 - scrollY },
+  ];
+
+  // At top (y=0), Up is disabled and Down jumps directly to Order Content (850 - 64 - 8 = 778)
+  const atTop = resolvePosQuickJumpTarget({
+    anchors: mobileAnchors(0),
+    currentScrollY: 0,
+    headerHeight: 64,
+    maxScrollY: 2200,
+  });
+  assert.equal(atTop.canGoUp, false);
+  assert.equal(atTop.canGoDown, true);
+  assert.equal(atTop.downStop?.id, 'order');
+  assert.equal(atTop.downStop?.targetScrollY, 778);
+
+  // At Order Content (y=778), Up goes back to Search (78) and Down goes to Incomplete Orders (1378)
+  const atOrder = resolvePosQuickJumpTarget({
+    anchors: mobileAnchors(778),
+    currentScrollY: 778,
+    headerHeight: 64,
+    maxScrollY: 2200,
+  });
+  assert.equal(atOrder.upStop?.id, 'search');
+  assert.equal(atOrder.upStop?.targetScrollY, 78);
+  assert.equal(atOrder.downStop?.id, 'incomplete');
+  assert.equal(atOrder.downStop?.targetScrollY, 1378);
+
+  // At Completed Orders (y=1878), Up goes directly to Incomplete Orders (1378)
+  const atCompleted = resolvePosQuickJumpTarget({
+    anchors: mobileAnchors(1878),
+    currentScrollY: 1878,
+    headerHeight: 64,
+    maxScrollY: 2200,
+  });
+  assert.equal(atCompleted.upStop?.id, 'incomplete');
+  assert.equal(atCompleted.upStop?.targetScrollY, 1378);
+  assert.equal(atCompleted.downStop?.id, 'deleted');
+  assert.equal(atCompleted.downStop?.targetScrollY, 2200); // clamped to maxScrollY
+
+  // At page bottom (y=2200), Down is disabled and Up returns cleanly to Completed Orders (1878)
+  const atBottom = resolvePosQuickJumpTarget({
+    anchors: mobileAnchors(2200),
+    currentScrollY: 2200,
+    headerHeight: 64,
+    maxScrollY: 2200,
+  });
+  assert.equal(atBottom.canGoDown, false);
+  assert.equal(atBottom.upStop?.id, 'completed');
+
+  // iPad landscape 2-column layout: Search and Order share nearly the same Y -> merged cleanly
+  const ipadLandscape = resolvePosQuickJumpTarget({
+    anchors: [
+      { id: 'search', label: 'Tìm kiếm hàng', rectTop: 150 },
+      { id: 'order', label: 'Nội dung đơn hàng', rectTop: 156 },
+      { id: 'incomplete', label: 'Đơn chưa hoàn tất', rectTop: 780 },
+      { id: 'completed', label: 'Đơn hoàn tất gần đây', rectTop: 1220 },
+    ],
+    currentScrollY: 0,
+    headerHeight: 64,
+    maxScrollY: 1400,
+  });
+  assert.equal(ipadLandscape.stops.length, 3);
+  assert.equal(ipadLandscape.downStop?.id, 'incomplete');
+  assert.equal(ipadLandscape.downStop?.targetScrollY, 708);
+
+  // Order-top framing mode scrolls reopened order cleanly beneath sticky header
+  assert.equal(
+    computePosSectionScrollTarget({
+      sectionTop: -520,
+      sectionBottom: 120,
+      currentScrollY: 1450,
+      viewportHeight: 844,
+      headerHeight: 56,
+      bottomBarReserve: 128,
+      mode: 'order-top',
+    }),
+    866,
+  );
+});
+
 
 

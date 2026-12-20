@@ -7,6 +7,8 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Banknote,
   Barcode,
   CheckCircle2,
@@ -92,6 +94,7 @@ import {
   resolvePosListHighlightIndex,
   resolvePosPostAddFocusTarget,
   resolvePosQtyInputCommit,
+  resolvePosQuickJumpTarget,
   resolvePosScannedProduct,
   resolvePosSearchEnterAction,
   savePosTabsState,
@@ -104,6 +107,8 @@ import {
   touchPosTabActivity,
   type PosIncompleteOrderFilter,
   type PosPostAddTrigger,
+  type PosQuickJumpAnchor,
+  type PosQuickJumpResolution,
 } from '../utils/posLogic';
 import {
   closeProcessedPosTabs,
@@ -385,11 +390,22 @@ export function StaffPosPanel({
   const customerNameInputRef = useRef<HTMLInputElement>(null);
   const customerComboboxRef = useRef<HTMLDivElement>(null);
   const productSectionRef = useRef<HTMLDivElement>(null);
+  const orderFormRef = useRef<HTMLFormElement>(null);
+  const incompleteOrdersSectionRef = useRef<HTMLDivElement>(null);
+  const completedOrdersSectionRef = useRef<HTMLDivElement>(null);
+  const deletedOrdersSectionRef = useRef<HTMLDivElement>(null);
   const customerSectionRef = useRef<HTMLDivElement>(null);
   const actionBarRef = useRef<HTMLDivElement>(null);
   const suppressSearchAutoScrollRef = useRef(false);
   const productRowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const customerOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [quickJumpNav, setQuickJumpNav] = useState<PosQuickJumpResolution>({
+    stops: [],
+    upStop: null,
+    downStop: null,
+    canGoUp: false,
+    canGoDown: false,
+  });
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
@@ -487,6 +503,9 @@ export function StaffPosPanel({
       text: `Đã mở đơn ${pendingOrderToLoad.order.orderCode} sang tab bán hàng để xử lý.`,
     });
     onConsumePendingOrderToLoad?.();
+    window.requestAnimationFrame(() => {
+      alignPosSection('order-top');
+    });
   }, [pendingOrderToLoad, onConsumePendingOrderToLoad]);
 
   const categoryGroupsState = useMemo(
@@ -837,21 +856,30 @@ export function StaffPosPanel({
     );
   };
 
-  const alignPosSection = (mode: 'product-top' | 'customer-focus') => {
+  const getStickyHeaderHeight = () => {
+    if (typeof window === 'undefined') return 64;
+    const headerEl = document.querySelector('header');
+    return headerEl
+      ? Math.round(headerEl.getBoundingClientRect().height)
+      : window.innerWidth >= 768
+        ? 64
+        : 56;
+  };
+
+  const alignPosSection = (
+    mode: 'product-top' | 'order-top' | 'customer-focus',
+  ) => {
     if (typeof window === 'undefined') return;
     window.requestAnimationFrame(() => {
       const targetEl =
         mode === 'product-top'
           ? productSectionRef.current
-          : customerSectionRef.current;
+          : mode === 'order-top'
+            ? orderFormRef.current
+            : customerSectionRef.current;
       if (!targetEl) return;
       const rect = targetEl.getBoundingClientRect();
-      const headerEl = document.querySelector('header');
-      const headerHeight = headerEl
-        ? Math.round(headerEl.getBoundingClientRect().height)
-        : window.innerWidth >= 768
-          ? 64
-          : 56;
+      const headerHeight = getStickyHeaderHeight();
       const actionBarHeight = actionBarRef.current
         ? Math.round(actionBarRef.current.getBoundingClientRect().height) + 20
         : window.innerWidth >= 1024
@@ -870,6 +898,110 @@ export function StaffPosPanel({
         window.scrollTo({ top: targetScrollY, behavior: 'smooth' });
       }
     });
+  };
+
+  const computeLiveQuickJump = (): PosQuickJumpResolution => {
+    if (typeof window === 'undefined') {
+      return {
+        stops: [],
+        upStop: null,
+        downStop: null,
+        canGoUp: false,
+        canGoDown: false,
+      };
+    }
+
+    const anchors: PosQuickJumpAnchor[] = [];
+    if (productSectionRef.current) {
+      anchors.push({
+        id: 'search',
+        label: 'Tìm kiếm hàng',
+        rectTop: productSectionRef.current.getBoundingClientRect().top,
+      });
+    }
+    if (orderFormRef.current) {
+      anchors.push({
+        id: 'order',
+        label: 'Nội dung đơn hàng',
+        rectTop: orderFormRef.current.getBoundingClientRect().top,
+      });
+    }
+    if (incompleteOrdersSectionRef.current) {
+      anchors.push({
+        id: 'incomplete',
+        label: 'Đơn chưa hoàn tất',
+        rectTop: incompleteOrdersSectionRef.current.getBoundingClientRect().top,
+      });
+    }
+    if (completedOrdersSectionRef.current) {
+      anchors.push({
+        id: 'completed',
+        label: 'Đơn hoàn tất gần đây',
+        rectTop: completedOrdersSectionRef.current.getBoundingClientRect().top,
+      });
+    }
+    if (deletedOrdersSectionRef.current) {
+      anchors.push({
+        id: 'deleted',
+        label: 'Đơn đã xóa gần đây',
+        rectTop: deletedOrdersSectionRef.current.getBoundingClientRect().top,
+      });
+    }
+
+    const maxScrollY = Math.max(
+      0,
+      document.documentElement.scrollHeight - window.innerHeight,
+    );
+
+    return resolvePosQuickJumpTarget({
+      anchors,
+      currentScrollY: window.scrollY,
+      headerHeight: getStickyHeaderHeight(),
+      maxScrollY,
+    });
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let frameId: number | null = null;
+    const scheduleSync = () => {
+      if (frameId !== null) return;
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        setQuickJumpNav(computeLiveQuickJump());
+      });
+    };
+
+    scheduleSync();
+    window.addEventListener('scroll', scheduleSync, { passive: true });
+    window.addEventListener('resize', scheduleSync, { passive: true });
+    return () => {
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId);
+      }
+      window.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+    };
+  }, [
+    tabs.length,
+    activeTab.id,
+    activeTab.items.length,
+    incompleteOrders.length,
+    recentCompletedOrders.length,
+    recentDeletedOrders.length,
+    canRestoreDeleted,
+    showCustomerDetailsByTab,
+    errors.phone,
+    errors.address,
+  ]);
+
+  const handlePosQuickJump = (direction: 'up' | 'down') => {
+    if (typeof window === 'undefined') return;
+    const live = computeLiveQuickJump();
+    setQuickJumpNav(live);
+    const target = direction === 'up' ? live.upStop : live.downStop;
+    if (!target) return;
+    window.scrollTo({ top: target.targetScrollY, behavior: 'smooth' });
   };
 
   const focusSearchInput = () => {
@@ -1793,25 +1925,82 @@ export function StaffPosPanel({
     setIsPrintingOnly(true);
     setSubmitMessage(null);
     try {
-      const orderToPrint =
-        isPosOrderLocked && activeSourceOrder
-          ? activeSourceOrder
-          : buildOrderRecordFromPosTab(activeTab, {
-              markConfirmedAndPaid: false,
-            });
-      const finalOrderCode = orderToPrint.orderCode || activeTab.orderCode;
+      let orderRecord: OrderRecord;
+      let isSynced = true;
+      let customerErrorMsg: string | undefined;
+
+      if (isPosOrderLocked && activeSourceOrder) {
+        orderRecord = activeSourceOrder;
+      } else {
+        const { tabWithCustomer, customerError } =
+          await persistPosCustomerForTab(activeTab);
+        customerErrorMsg = customerError;
+
+        const draftOrder = buildOrderRecordFromPosTab(tabWithCustomer, {
+          markConfirmedAndPaid: false,
+        });
+        const intermediateOrder: OrderRecord = {
+          ...draftOrder,
+          paidAmount: draftOrder.isPaid
+            ? draftOrder.total
+            : activeSourceOrder
+              ? Math.min(draftOrder.total, getOrderPaidAmount(activeSourceOrder))
+              : 0,
+        };
+
+        const isEditingExistingOrder = Boolean(
+          tabWithCustomer.sourceOrderCode && onUpdateOrder,
+        );
+        const result = isEditingExistingOrder
+          ? await onUpdateOrder!(intermediateOrder)
+          : await onCreateOrder(intermediateOrder);
+
+        isSynced = result.synced;
+        if (result.synced) {
+          await onRefreshCustomers?.();
+        }
+
+        orderRecord = result.order ?? intermediateOrder;
+
+        if (!tabWithCustomer.sourceOrderCode && orderRecord.orderCode) {
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === activeTab.id
+                ? {
+                    ...t,
+                    sourceOrderCode: orderRecord.orderCode,
+                    sourceOrderId: orderRecord.id,
+                    lastActivityAtIso: new Date().toISOString(),
+                  }
+                : t,
+            ),
+          );
+        }
+      }
+
+      const finalOrderCode = orderRecord.orderCode || activeTab.orderCode;
       const printResult = await executeSmartOrderPrint(
-        orderToPrint,
+        orderRecord,
         shopSettings,
-        resolveOrderDocumentMode(orderToPrint.isDelivered),
+        resolveOrderDocumentMode(orderRecord.isDelivered),
         { forcePrint: true },
       );
 
+      const printSuffix = printResult.triggered
+        ? printResult.ok
+          ? printResult.channel === 'browser'
+            ? ', mở lệnh in hóa đơn'
+            : `, ${printResult.message.charAt(0).toLowerCase()}${printResult.message.slice(1).replace(/\.$/, '')}`
+          : ` (Lỗi in LAN: ${printResult.message})`
+        : '';
+
       setSubmitMessage({
-        type: printResult.ok ? 'success' : 'warning',
-        text: printResult.ok
-          ? `Đã gửi lệnh in đơn ${finalOrderCode} (${formatVnd(orderToPrint.total)}) — đơn hiện tại vẫn giữ nguyên trên tab để tiếp tục thao tác.`
-          : `Không thể in đơn ${finalOrderCode}: ${printResult.message}`,
+        type: printResult.triggered && !printResult.ok ? 'warning' : 'success',
+        text: isSynced
+          ? `Đã tự động lưu & in đơn ${finalOrderCode} (${formatVnd(orderRecord.total)})${printSuffix} — đơn hiện tại vẫn giữ nguyên trên tab để tiếp tục thao tác.`
+          : `Đã lưu tạm đơn ${finalOrderCode} trên máy${printSuffix} và in — đơn hiện tại vẫn giữ nguyên trên tab${
+              customerErrorMsg ? ` (${customerErrorMsg})` : ''
+            }.`,
       });
     } finally {
       setIsPrintingOnly(false);
@@ -1851,6 +2040,9 @@ export function StaffPosPanel({
     setSubmitMessage({
       type: 'success',
       text: reopenedLabel,
+    });
+    window.requestAnimationFrame(() => {
+      alignPosSection('order-top');
     });
   };
 
@@ -2825,9 +3017,11 @@ export function StaffPosPanel({
         {/* Right column: Active tab draft form + Recent orders queue below */}
         <div className="lg:col-span-5 space-y-5">
         <form
+          ref={orderFormRef}
+          data-testid="pos-order-form-section"
           onSubmit={(e) => e.preventDefault()}
           noValidate
-          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
+          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4 scroll-mt-16 md:scroll-mt-20"
         >
           <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200">
             <div className="min-w-0">
@@ -3915,7 +4109,11 @@ export function StaffPosPanel({
           </div>
 
           {/* Part 1: Incomplete orders */}
-          <div className="space-y-2.5">
+          <div
+            ref={incompleteOrdersSectionRef}
+            data-testid="pos-incomplete-orders-section"
+            className="space-y-2.5 scroll-mt-16 md:scroll-mt-20"
+          >
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">
                 1. Chưa hoàn tất ({totalIncompleteOrderCount})
@@ -4184,7 +4382,11 @@ export function StaffPosPanel({
           </div>
 
           {/* Part 2: 5 most recent completed orders */}
-          <div className="pt-3 border-t border-slate-200 space-y-2">
+          <div
+            ref={completedOrdersSectionRef}
+            data-testid="pos-recent-completed-section"
+            className="pt-3 border-t border-slate-200 space-y-2 scroll-mt-16 md:scroll-mt-20"
+          >
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-bold uppercase tracking-wide text-emerald-800">
                 2. 5 đơn hàng đã hoàn tất gần đây
@@ -4290,7 +4492,11 @@ export function StaffPosPanel({
 
           {/* Part 3: 5 most recent deleted orders (Manager / Admin only) */}
           {canRestoreDeleted && (
-          <div className="pt-3 border-t border-slate-200 space-y-2">
+          <div
+            ref={deletedOrdersSectionRef}
+            data-testid="pos-recent-deleted-section"
+            className="pt-3 border-t border-slate-200 space-y-2 scroll-mt-16 md:scroll-mt-20"
+          >
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-bold uppercase tracking-wide text-rose-800">
                 3. 5 đơn hàng đã xóa gần đây
@@ -4829,6 +5035,51 @@ export function StaffPosPanel({
           </div>
         </div>
       )}
+      {/* Floating Left-Edge Quick Up/Down Navigation for Phone & iPad (Portrait/Landscape < 1280px) */}
+      <nav
+        aria-label="Di chuyển nhanh giữa các phần POS"
+        data-testid="pos-quick-nav"
+        className="xl:hidden fixed left-1.5 sm:left-2.5 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-1.5"
+      >
+        <button
+          type="button"
+          data-testid="pos-quick-nav-up"
+          disabled={!quickJumpNav.canGoUp}
+          onClick={() => handlePosQuickJump('up')}
+          aria-label={
+            quickJumpNav.upStop
+              ? `Cuộn lên: ${quickJumpNav.upStop.label}`
+              : 'Đã ở đầu trang POS'
+          }
+          title={
+            quickJumpNav.upStop
+              ? `Lên: ${quickJumpNav.upStop.label}`
+              : 'Đã ở đầu trang'
+          }
+          className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/90 backdrop-blur-xs border border-slate-300 shadow-md text-slate-700 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 active:scale-95 transition-all inline-flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+        >
+          <ArrowUp className="w-4 h-4 sm:w-5 sm:h-5" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          data-testid="pos-quick-nav-down"
+          disabled={!quickJumpNav.canGoDown}
+          onClick={() => handlePosQuickJump('down')}
+          aria-label={
+            quickJumpNav.downStop
+              ? `Cuộn xuống: ${quickJumpNav.downStop.label}`
+              : 'Đã ở cuối trang POS'
+          }
+          title={
+            quickJumpNav.downStop
+              ? `Xuống: ${quickJumpNav.downStop.label}`
+              : 'Đã ở cuối trang'
+          }
+          className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/90 backdrop-blur-xs border border-slate-300 shadow-md text-slate-700 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 active:scale-95 transition-all inline-flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+        >
+          <ArrowDown className="w-4 h-4 sm:w-5 sm:h-5" aria-hidden="true" />
+        </button>
+      </nav>
     </div>
   );
 }

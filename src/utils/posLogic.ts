@@ -1446,7 +1446,7 @@ export interface PosViewportScrollParams {
   viewportHeight: number;
   headerHeight: number;
   bottomBarReserve: number;
-  mode: 'product-top' | 'customer-focus';
+  mode: 'product-top' | 'order-top' | 'customer-focus';
 }
 
 export function computePosSectionScrollTarget(
@@ -1475,7 +1475,7 @@ export function computePosSectionScrollTarget(
   const safeHeader = Math.max(0, headerHeight);
   const topLimit = safeHeader + 8;
 
-  if (mode === 'product-top') {
+  if (mode === 'product-top' || mode === 'order-top') {
     if (sectionTop >= safeHeader - 8 && sectionTop <= safeHeader + 36) {
       return null;
     }
@@ -1511,3 +1511,122 @@ export function computePosSectionScrollTarget(
   }
   return Math.max(0, Math.round(currentScrollY + delta));
 }
+
+export type PosQuickJumpSectionId =
+  | 'search'
+  | 'order'
+  | 'incomplete'
+  | 'completed'
+  | 'deleted';
+
+export interface PosQuickJumpAnchor {
+  id: PosQuickJumpSectionId;
+  label: string;
+  rectTop: number;
+}
+
+export interface PosQuickJumpStop {
+  id: PosQuickJumpSectionId;
+  label: string;
+  targetScrollY: number;
+}
+
+export interface PosQuickJumpResolution {
+  stops: PosQuickJumpStop[];
+  upStop: PosQuickJumpStop | null;
+  downStop: PosQuickJumpStop | null;
+  canGoUp: boolean;
+  canGoDown: boolean;
+}
+
+export function resolvePosQuickJumpTarget(params: {
+  anchors: PosQuickJumpAnchor[];
+  currentScrollY: number;
+  headerHeight: number;
+  maxScrollY: number;
+}): PosQuickJumpResolution {
+  const { anchors, currentScrollY, headerHeight, maxScrollY } = params;
+  const safeCurrentScrollY = Number.isFinite(currentScrollY)
+    ? Math.max(0, currentScrollY)
+    : 0;
+  const safeHeader = Number.isFinite(headerHeight)
+    ? Math.max(0, headerHeight)
+    : 0;
+  const safeMaxScrollY = Number.isFinite(maxScrollY)
+    ? Math.max(0, Math.round(maxScrollY))
+    : Number.MAX_SAFE_INTEGER;
+  const topOffset = safeHeader + 8;
+
+  const rawStops = anchors
+    .filter((anchor) => Number.isFinite(anchor.rectTop))
+    .map((anchor) => {
+      const rawScrollY = Math.max(
+        0,
+        Math.round(safeCurrentScrollY + anchor.rectTop - topOffset),
+      );
+      return {
+        id: anchor.id,
+        label: anchor.label,
+        targetScrollY: Math.min(safeMaxScrollY, rawScrollY),
+      };
+    })
+    .sort((a, b) => a.targetScrollY - b.targetScrollY);
+
+  const stops: PosQuickJumpStop[] = [];
+  for (const candidate of rawStops) {
+    const previous = stops[stops.length - 1];
+    if (!previous || candidate.targetScrollY - previous.targetScrollY > 40) {
+      stops.push(candidate);
+    }
+  }
+
+  if (stops.length === 0) {
+    return {
+      stops: [],
+      upStop: null,
+      downStop: null,
+      canGoUp: false,
+      canGoDown: false,
+    };
+  }
+
+  const firstStop = stops[0];
+  if (safeCurrentScrollY <= firstStop.targetScrollY + 28) {
+    const downStop = stops[1] ?? null;
+    return {
+      stops,
+      upStop: null,
+      downStop,
+      canGoUp: false,
+      canGoDown: downStop !== null,
+    };
+  }
+
+  const upTolerance = 48;
+  const downTolerance = 28;
+
+  let upStop: PosQuickJumpStop | null = null;
+  for (let i = stops.length - 1; i >= 0; i -= 1) {
+    if (stops[i].targetScrollY < safeCurrentScrollY - upTolerance) {
+      upStop = stops[i];
+      break;
+    }
+  }
+
+  let downStop: PosQuickJumpStop | null = null;
+  for (let i = 0; i < stops.length; i += 1) {
+    if (stops[i].targetScrollY > safeCurrentScrollY + downTolerance) {
+      downStop = stops[i];
+      break;
+    }
+  }
+
+  return {
+    stops,
+    upStop,
+    downStop,
+    canGoUp: upStop !== null,
+    canGoDown: downStop !== null,
+  };
+}
+
