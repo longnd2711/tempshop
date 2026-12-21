@@ -1410,10 +1410,22 @@ export function calculateSuggestedImportQuantity(
   return findMinimumPackSumAtLeast(rawNeeded, validFactors);
 }
 
-export function getLatestProductImportCostMap(
+export interface ProductLatestImportPricing {
+  baseNetCost: number;
+  baseGrossCost: number;
+  baseDiscountAmount: number;
+  discountPercent: number;
+  lastUnitCost: number;
+  lastDiscountAmount: number;
+  lastConversionFactor: number;
+  lastUnitLabel: string;
+  hasHistory: boolean;
+}
+
+export function getLatestProductImportPricingMap(
   purchaseOrders: PurchaseOrderRecord[],
   products: Product[],
-): Map<string, number> {
+): Map<string, ProductLatestImportPricing> {
   const sortedOrders = purchaseOrders
     .map((po, idx) => ({
       po,
@@ -1432,51 +1444,212 @@ export function getLatestProductImportCostMap(
       return a.idx - b.idx;
     });
 
-  const costByProductId = new Map<string, number>();
-  const costBySku = new Map<string, number>();
+  const pricingByProductId = new Map<string, ProductLatestImportPricing>();
+  const pricingBySku = new Map<string, ProductLatestImportPricing>();
 
   for (const { po } of sortedOrders) {
     if (po.status === 'cancelled') continue;
     for (const item of po.items) {
-      const unitCost = Math.max(0, Number(item.unitCost) || 0);
-      const discountAmt = Math.min(
-        unitCost,
+      const rawGross = Math.max(0, Number(item.unitCost) || 0);
+      const rawDiscountPct = Math.min(
+        100,
+        Math.max(0, Number(item.discountPercent) || 0),
+      );
+      let rawDiscountAmt = Math.min(
+        rawGross,
         Math.max(0, Number(item.discountAmount) || 0),
       );
+      if (rawDiscountAmt === 0 && rawDiscountPct > 0 && rawGross > 0) {
+        rawDiscountAmt = Math.min(
+          rawGross,
+          Math.round((rawGross * rawDiscountPct) / 100),
+        );
+      }
       const rawNet =
         item.netUnitCost !== undefined && Number.isFinite(Number(item.netUnitCost))
           ? Math.max(0, Number(item.netUnitCost))
-          : Math.max(0, unitCost - discountAmt);
+          : Math.max(0, rawGross - rawDiscountAmt);
       const conv = Math.max(0.01, Number(item.conversionFactor) || 1);
-      const baseNetCost = Math.round(rawNet / conv);
+      const computedPct =
+        rawDiscountPct > 0
+          ? Math.round(rawDiscountPct * 100 * (1 + Number.EPSILON)) / 100
+          : rawGross > 0 && rawDiscountAmt > 0
+            ? Math.round(
+                (rawDiscountAmt / rawGross) * 100 * 100 * (1 + Number.EPSILON),
+              ) / 100
+            : 0;
+
+      const entry: ProductLatestImportPricing = {
+        baseNetCost: Math.round(rawNet / conv),
+        baseGrossCost: rawGross / conv,
+        baseDiscountAmount: rawDiscountAmt / conv,
+        discountPercent: computedPct,
+        lastUnitCost: rawGross,
+        lastDiscountAmount: rawDiscountAmt,
+        lastConversionFactor: conv,
+        lastUnitLabel: item.unitLabel ?? '',
+        hasHistory: true,
+      };
 
       const pid = (item.productId ?? '').trim();
       const sku = (item.sku ?? '').trim().toUpperCase();
 
-      if (pid && !costByProductId.has(pid)) {
-        costByProductId.set(pid, baseNetCost);
+      if (pid && !pricingByProductId.has(pid)) {
+        pricingByProductId.set(pid, entry);
       }
-      if (sku && !costBySku.has(sku)) {
-        costBySku.set(sku, baseNetCost);
+      if (sku && !pricingBySku.has(sku)) {
+        pricingBySku.set(sku, entry);
       }
     }
   }
 
-  const result = new Map<string, number>();
+  const result = new Map<string, ProductLatestImportPricing>();
   for (const product of products) {
-    const fromId = costByProductId.get(product.id);
+    const fromId = pricingByProductId.get(product.id);
     const fromSku = product.sku
-      ? costBySku.get(product.sku.trim().toUpperCase())
+      ? pricingBySku.get(product.sku.trim().toUpperCase())
       : undefined;
-    const resolved =
-      fromId !== undefined
-        ? fromId
-        : fromSku !== undefined
-          ? fromSku
-          : Math.max(0, Number(product.costPrice ?? 0) || 0);
-    result.set(product.id, resolved);
+    if (fromId !== undefined) {
+      result.set(product.id, fromId);
+    } else if (fromSku !== undefined) {
+      result.set(product.id, fromSku);
+    } else {
+      const fallbackCost = Math.max(0, Number(product.costPrice ?? 0) || 0);
+      result.set(product.id, {
+        baseNetCost: fallbackCost,
+        baseGrossCost: fallbackCost,
+        baseDiscountAmount: 0,
+        discountPercent: 0,
+        lastUnitCost: fallbackCost,
+        lastDiscountAmount: 0,
+        lastConversionFactor: 1,
+        lastUnitLabel: product.baseUnit ?? product.unit ?? 'Cái',
+        hasHistory: false,
+      });
+    }
   }
   return result;
+}
+
+export function getLatestProductImportCostMap(
+  purchaseOrders: PurchaseOrderRecord[],
+  products: Product[],
+): Map<string, number> {
+  const pricingMap = getLatestProductImportPricingMap(purchaseOrders, products);
+  const result = new Map<string, number>();
+  pricingMap.forEach((pricing, productId) => {
+    result.set(productId, pricing.baseNetCost);
+  });
+  return result;
+}
+
+export function resolveUnitPricingForPack(params: {
+  latestPricing?: ProductLatestImportPricing | null;
+  fallbackBaseCost?: number;
+  conversionFactor: number;
+}): {
+  unitCost: number;
+  discountPercent: number;
+  discountAmount: number;
+  netUnitCost: number;
+} {
+  const conv = Math.max(0.01, Number(params.conversionFactor) || 1);
+  const latest = params.latestPricing;
+  if (latest && latest.baseGrossCost > 0) {
+    const isSamePack = Math.abs(conv - latest.lastConversionFactor) < 0.001;
+    const unitCost = Math.max(
+      0,
+      Math.round(isSamePack ? latest.lastUnitCost : latest.baseGrossCost * conv),
+    );
+    const scaledDiscountAmt = Math.max(
+      0,
+      Math.round(
+        isSamePack ? latest.lastDiscountAmount : latest.baseDiscountAmount * conv,
+      ),
+    );
+    if (scaledDiscountAmt > 0) {
+      const synced = syncDiscountFromAmount(unitCost, scaledDiscountAmt);
+      return {
+        unitCost,
+        discountPercent: synced.discountPercent,
+        discountAmount: synced.discountAmount,
+        netUnitCost: synced.netUnitCost,
+      };
+    }
+    if (latest.discountPercent > 0) {
+      const synced = syncDiscountFromPercent(unitCost, latest.discountPercent);
+      return {
+        unitCost,
+        discountPercent: synced.discountPercent,
+        discountAmount: synced.discountAmount,
+        netUnitCost: synced.netUnitCost,
+      };
+    }
+    return {
+      unitCost,
+      discountPercent: 0,
+      discountAmount: 0,
+      netUnitCost: unitCost,
+    };
+  }
+
+  const fallbackBase = Math.max(0, Number(params.fallbackBaseCost) || 0);
+  const unitCost = fallbackBase > 0 ? Math.round(fallbackBase * conv) : 0;
+  return {
+    unitCost,
+    discountPercent: 0,
+    discountAmount: 0,
+    netUnitCost: unitCost,
+  };
+}
+
+export function reorderArrayByIndex<T>(
+  items: T[],
+  fromIdx: number,
+  toIdx: number,
+): T[] {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= items.length ||
+    toIdx >= items.length ||
+    fromIdx === toIdx
+  ) {
+    return items.slice();
+  }
+  const next = items.slice();
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
+export function remapRowIndexMapAfterReorder<T>(
+  prev: Record<number, T>,
+  length: number,
+  fromIdx: number,
+  toIdx: number,
+): Record<number, T> {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= length ||
+    toIdx >= length ||
+    fromIdx === toIdx
+  ) {
+    return prev;
+  }
+  const perm = reorderArrayByIndex(
+    Array.from({ length }, (_, i) => i),
+    fromIdx,
+    toIdx,
+  );
+  const next: Record<number, T> = {};
+  perm.forEach((oldIdx, newIdx) => {
+    if (Object.prototype.hasOwnProperty.call(prev, oldIdx)) {
+      next[newIdx] = prev[oldIdx];
+    }
+  });
+  return next;
 }
 
 export type NeedImportReason =
@@ -4250,8 +4423,9 @@ export function resolvePurchaseRowOnProductSelect(params: {
   currentRow: PurchaseOrderItem;
   product: Product;
   latestCostMap: Map<string, number>;
+  latestPricingMap?: Map<string, ProductLatestImportPricing>;
 }): PurchaseOrderItem {
-  const { currentRow, product, latestCostMap } = params;
+  const { currentRow, product, latestCostMap, latestPricingMap } = params;
   const packOpts = getEffectivePurchasePackOptions(product);
   const firstPack = packOpts[0] ?? {
     label: product.baseUnit ?? product.unit ?? 'Cái',
@@ -4262,18 +4436,32 @@ export function resolvePurchaseRowOnProductSelect(params: {
 
   const preserveManualCost =
     Boolean(currentRow.manualUnitCost) && Number(currentRow.unitCost) > 0;
-  const baseCost = latestCostMap.get(product.id) ?? product.costPrice ?? 0;
-  const nextUnitCost = preserveManualCost
-    ? Math.max(0, Math.round(Number(currentRow.unitCost)))
-    : baseCost > 0
-      ? Math.round(baseCost * conversionFactor)
-      : 0;
+  let nextUnitCost: number;
+  let synced: {
+    discountPercent: number;
+    discountAmount: number;
+    netUnitCost: number;
+  };
+  if (preserveManualCost) {
+    nextUnitCost = Math.max(0, Math.round(Number(currentRow.unitCost)));
+    synced =
+      currentRow.discountAmount > 0
+        ? syncDiscountFromAmount(nextUnitCost, currentRow.discountAmount)
+        : syncDiscountFromPercent(nextUnitCost, currentRow.discountPercent || 0);
+  } else {
+    const resolvedPricing = resolveUnitPricingForPack({
+      latestPricing: latestPricingMap?.get(product.id),
+      fallbackBaseCost: latestCostMap.get(product.id) ?? product.costPrice ?? 0,
+      conversionFactor,
+    });
+    nextUnitCost = resolvedPricing.unitCost;
+    synced = {
+      discountPercent: resolvedPricing.discountPercent,
+      discountAmount: resolvedPricing.discountAmount,
+      netUnitCost: resolvedPricing.netUnitCost,
+    };
+  }
   const nextSellingPrice = Math.max(0, Math.round(Number(product.price) || 0));
-
-  const synced = syncDiscountFromPercent(
-    nextUnitCost,
-    currentRow.discountPercent || 0,
-  );
   const { netUnitCost, lineTotal } = computePurchaseLineTotal(
     qty,
     nextUnitCost,

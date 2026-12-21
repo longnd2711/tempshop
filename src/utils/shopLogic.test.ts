@@ -151,6 +151,7 @@ import {
   getCustomerMergeableUnpaidOrders,
   getEffectivePurchasePackOptions,
   getLatestProductImportCostMap,
+  getLatestProductImportPricingMap,
   getOrderDefaultDateRangePreset,
   getOrderPermissionLockReason,
   getOrderQuickDateRangePreset,
@@ -184,12 +185,15 @@ import {
   parsePurchaseIntegerInput,
   parseVariantsInput,
   PURCHASE_DRAFTS_STORAGE_KEY,
+  remapRowIndexMapAfterReorder,
   removePurchaseOrderDraft,
+  reorderArrayByIndex,
   resolveAllowedAdminTab,
   resolvePosTabUnpaidMergeInfo,
   resolveProductVatPercent,
   resolvePurchaseItemIdentity,
   resolvePurchaseRowOnProductSelect,
+  resolveUnitPricingForPack,
   REVENUE_PERIOD_LABELS,
   scrubOrderCostPricesForRole,
   scrubProductCostPricesForRole,
@@ -9640,6 +9644,264 @@ test('Need-Import workspace supports persistence, duplicate merge preserving qty
   assert.deepEqual(cleared.selectedMap, {});
   assert.deepEqual(cleared.customQtyMap, {});
   assert.deepEqual(cleared.dismissedProductIds.sort(), ['p1', 'pA', 'pB']);
+});
+
+test('getLatestProductImportPricingMap & resolveUnitPricingForPack preserve gross cost and prioritize cash discount', () => {
+  const prods: Product[] = [
+    {
+      id: 'p-gross',
+      sku: 'GROSS-01',
+      name: 'Bút dạ quang',
+      category: 'Bút',
+      categoryLabel: 'Bút',
+      price: 12000,
+      costPrice: 7000,
+      unit: 'Cái',
+      baseUnit: 'Cái',
+      stock: 5,
+      popularRank: 1,
+      variants: ['Chuẩn'],
+      image: '',
+      description: '',
+      purchasePackOptions: [
+        { label: 'Cái', factor: 1 },
+        { label: 'Hộp', factor: 10 },
+        { label: 'Thùng', factor: 20 },
+      ],
+    },
+    {
+      id: 'p-pct-only',
+      sku: 'PCT-01',
+      name: 'Kéo văn phòng',
+      category: 'Dụng cụ',
+      categoryLabel: 'Dụng cụ',
+      price: 25000,
+      costPrice: 15000,
+      unit: 'Cái',
+      baseUnit: 'Cái',
+      stock: 2,
+      popularRank: 2,
+      variants: ['Chuẩn'],
+      image: '',
+      description: '',
+    },
+    {
+      id: 'p-no-history',
+      sku: 'NEW-01',
+      name: 'Sản phẩm chưa nhập',
+      category: 'Khác',
+      categoryLabel: 'Khác',
+      price: 10000,
+      costPrice: 6500,
+      unit: 'Cái',
+      baseUnit: 'Cái',
+      stock: 0,
+      popularRank: 3,
+      variants: ['Chuẩn'],
+      image: '',
+      description: '',
+    },
+  ];
+
+  const poList: PurchaseOrderRecord[] = [
+    {
+      id: 'po-cancelled',
+      poCode: 'NH-03',
+      supplierName: 'NCC C',
+      status: 'cancelled',
+      note: '',
+      totalAmount: 100000,
+      itemCount: 1,
+      importedAt: '20/12/2026',
+      importedAtIso: '2026-12-20T10:00:00Z',
+      createdByEmail: 'admin@test.vn',
+      items: [
+        {
+          productId: 'p-gross',
+          sku: 'GROSS-01',
+          productName: 'Bút dạ quang',
+          unitLabel: 'Cái',
+          conversionFactor: 1,
+          quantity: 1,
+          unitCost: 99999,
+          discountPercent: 0,
+          discountAmount: 0,
+          netUnitCost: 99999,
+          lineTotal: 99999,
+        },
+      ],
+    },
+    {
+      id: 'po-latest',
+      poCode: 'NH-02',
+      supplierName: 'NCC B',
+      note: '',
+      totalAmount: 170000,
+      itemCount: 2,
+      importedAt: '15/12/2026',
+      importedAtIso: '2026-12-15T10:00:00Z',
+      createdByEmail: 'admin@test.vn',
+      items: [
+        {
+          productId: 'p-gross',
+          sku: 'GROSS-01',
+          productName: 'Bút dạ quang',
+          unitLabel: 'Thùng',
+          conversionFactor: 20,
+          quantity: 1,
+          unitCost: 200000,
+          discountPercent: 15,
+          discountAmount: 30000,
+          netUnitCost: 170000,
+          lineTotal: 170000,
+        },
+        {
+          productId: 'p-pct-only',
+          sku: 'PCT-01',
+          productName: 'Kéo văn phòng',
+          unitLabel: 'Cái',
+          conversionFactor: 1,
+          quantity: 5,
+          unitCost: 20000,
+          discountPercent: 10,
+          discountAmount: 0,
+          netUnitCost: 18000,
+          lineTotal: 90000,
+        },
+      ],
+    },
+    {
+      id: 'po-older',
+      poCode: 'NH-01',
+      supplierName: 'NCC A',
+      note: '',
+      totalAmount: 100000,
+      itemCount: 1,
+      importedAt: '01/12/2026',
+      importedAtIso: '2026-12-01T10:00:00Z',
+      createdByEmail: 'admin@test.vn',
+      items: [
+        {
+          productId: 'p-gross',
+          sku: 'GROSS-01',
+          productName: 'Bút dạ quang',
+          unitLabel: 'Cái',
+          conversionFactor: 1,
+          quantity: 10,
+          unitCost: 10000,
+          discountPercent: 0,
+          discountAmount: 0,
+          netUnitCost: 10000,
+          lineTotal: 100000,
+        },
+      ],
+    },
+  ];
+
+  const pricingMap = getLatestProductImportPricingMap(poList, prods);
+  const grossPricing = pricingMap.get('p-gross')!;
+  assert.equal(grossPricing.hasHistory, true);
+  assert.equal(grossPricing.baseGrossCost, 10000);
+  assert.equal(grossPricing.baseDiscountAmount, 1500);
+  assert.equal(grossPricing.baseNetCost, 8500);
+  assert.equal(grossPricing.discountPercent, 15);
+  assert.equal(grossPricing.lastConversionFactor, 20);
+
+  // Same pack (x20) restores exact unitCost & cash discount without rounding drift
+  const samePack = resolveUnitPricingForPack({
+    latestPricing: grossPricing,
+    conversionFactor: 20,
+  });
+  assert.deepEqual(samePack, {
+    unitCost: 200000,
+    discountPercent: 15,
+    discountAmount: 30000,
+    netUnitCost: 170000,
+  });
+
+  // Switching pack (x20 -> x10) scales cash discount first
+  const halfPack = resolveUnitPricingForPack({
+    latestPricing: grossPricing,
+    conversionFactor: 10,
+  });
+  assert.deepEqual(halfPack, {
+    unitCost: 100000,
+    discountPercent: 15,
+    discountAmount: 15000,
+    netUnitCost: 85000,
+  });
+
+  // Legacy item with discountPercent only derives cash discountAmount
+  const pctPricing = pricingMap.get('p-pct-only')!;
+  assert.equal(pctPricing.baseGrossCost, 20000);
+  assert.equal(pctPricing.baseDiscountAmount, 2000);
+  assert.equal(pctPricing.discountPercent, 10);
+  assert.equal(pctPricing.baseNetCost, 18000);
+
+  // No history falls back cleanly to product.costPrice with 0 discount
+  const noHistoryPricing = pricingMap.get('p-no-history')!;
+  assert.equal(noHistoryPricing.hasHistory, false);
+  assert.equal(noHistoryPricing.baseGrossCost, 6500);
+  assert.equal(noHistoryPricing.baseNetCost, 6500);
+  assert.equal(noHistoryPricing.baseDiscountAmount, 0);
+
+  // resolvePurchaseRowOnProductSelect auto-fills pre-discount unitCost + discount (no double discount!)
+  const costMap = getLatestProductImportCostMap(poList, prods);
+  const autoRow = resolvePurchaseRowOnProductSelect({
+    currentRow: {
+      productId: '',
+      sku: '',
+      productName: '',
+      unitLabel: 'Cái',
+      conversionFactor: 1,
+      quantity: 4,
+      unitCost: 0,
+      discountPercent: 0,
+      discountAmount: 0,
+      netUnitCost: 0,
+      lineTotal: 0,
+    },
+    product: prods[0],
+    latestCostMap: costMap,
+    latestPricingMap: pricingMap,
+  });
+  assert.equal(autoRow.unitCost, 10000);
+  assert.equal(autoRow.discountAmount, 1500);
+  assert.equal(autoRow.discountPercent, 15);
+  assert.equal(autoRow.netUnitCost, 8500);
+  assert.equal(autoRow.lineTotal, 34000);
+});
+
+test('reorderArrayByIndex and remapRowIndexMapAfterReorder keep sparse row maps aligned', () => {
+  const rows = ['A', '', 'C', 'D'];
+  const searchMap: Record<number, string> = { 0: 'Alpha', 2: 'Charlie', 3: 'Delta' };
+  const customUomMap: Record<number, boolean> = { 2: true };
+  const qtyMap: Record<number, string> = { 1: '99', 3: '5' };
+
+  // Drag blank row at index 1 down to index 3 -> ['A', 'C', 'D', '']
+  const movedDown = reorderArrayByIndex(rows, 1, 3);
+  assert.deepEqual(movedDown, ['A', 'C', 'D', '']);
+  assert.deepEqual(remapRowIndexMapAfterReorder(searchMap, 4, 1, 3), {
+    0: 'Alpha',
+    1: 'Charlie',
+    2: 'Delta',
+  });
+  assert.deepEqual(remapRowIndexMapAfterReorder(customUomMap, 4, 1, 3), {
+    1: true,
+  });
+  assert.deepEqual(remapRowIndexMapAfterReorder(qtyMap, 4, 1, 3), {
+    2: '5',
+    3: '99',
+  });
+
+  // Drag row at index 3 up to index 0 -> ['D', 'A', '', 'C']
+  const movedUp = reorderArrayByIndex(rows, 3, 0);
+  assert.deepEqual(movedUp, ['D', 'A', '', 'C']);
+  assert.deepEqual(remapRowIndexMapAfterReorder(searchMap, 4, 3, 0), {
+    0: 'Delta',
+    1: 'Alpha',
+    3: 'Charlie',
+  });
 });
 
 

@@ -69,7 +69,7 @@ import {
   generatePurchaseCode,
   generateVoucherCode,
   getEffectivePurchasePackOptions,
-  getLatestProductImportCostMap,
+  getLatestProductImportPricingMap,
   getPurchaseOrderRemainingDebt,
   loadNeedImportWorkspace,
   loadStoredPurchaseDrafts,
@@ -79,10 +79,13 @@ import {
   parseNullableStockBound,
   parseNullableVatPercent,
   parsePurchaseIntegerInput,
+  remapRowIndexMapAfterReorder,
   removePurchaseOrderDraft,
+  reorderArrayByIndex,
   reorderNeedImportRowIds,
   resolvePurchaseItemIdentity,
   resolvePurchaseRowOnProductSelect,
+  resolveUnitPricingForPack,
   saveNeedImportWorkspace,
   selectNeedImportRowProduct,
   syncDiscountFromAmount,
@@ -345,6 +348,12 @@ export function PurchasesAdminPanel({
   const [discountPctInputMap, setDiscountPctInputMap] = useState<
     Record<number, string>
   >({});
+  const [draggedDraftRowIdx, setDraggedDraftRowIdx] = useState<number | null>(
+    null,
+  );
+  const [dragOverDraftRowIdx, setDragOverDraftRowIdx] = useState<number | null>(
+    null,
+  );
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -410,10 +419,18 @@ export function PurchasesAdminPanel({
     [purchaseOrders],
   );
 
-  const latestCostMap = useMemo(
-    () => getLatestProductImportCostMap(purchaseOrders, products),
+  const latestPricingMap = useMemo(
+    () => getLatestProductImportPricingMap(purchaseOrders, products),
     [purchaseOrders, products],
   );
+
+  const latestCostMap = useMemo(() => {
+    const map = new Map<string, number>();
+    latestPricingMap.forEach((pricing, productId) => {
+      map.set(productId, pricing.baseNetCost);
+    });
+    return map;
+  }, [latestPricingMap]);
 
   const parsedManualThreshold = useMemo(() => {
     const trimmed = manualThresholdInput.trim();
@@ -966,6 +983,7 @@ export function PurchasesAdminPanel({
               currentRow: item,
               product: prod,
               latestCostMap,
+              latestPricingMap,
             })
           : item,
       ),
@@ -977,6 +995,12 @@ export function PurchasesAdminPanel({
       return next;
     });
     setConversionInputMap((prev) => {
+      if (prev[rowIdx] === undefined) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
+    setDiscountPctInputMap((prev) => {
       if (prev[rowIdx] === undefined) return prev;
       const next = { ...prev };
       delete next[rowIdx];
@@ -1090,6 +1114,13 @@ export function PurchasesAdminPanel({
             currentRow: item,
             product: matchedProd,
             latestCostMap,
+            latestPricingMap,
+          });
+          setDiscountPctInputMap((prev) => {
+            if (prev[rowIdx] === undefined) return prev;
+            const next = { ...prev };
+            delete next[rowIdx];
+            return next;
           });
           nextSearchName = matchedProd.name;
           return {
@@ -1162,20 +1193,24 @@ export function PurchasesAdminPanel({
           label: matchedProd.baseUnit ?? matchedProd.unit ?? 'Cái',
           factor: 1,
         };
-        const baseCost =
-          latestCostMap.get(matchedProd.id) ?? matchedProd.costPrice ?? 0;
-        const nextUnitCost =
-          item.unitCost > 0
-            ? item.unitCost
-            : baseCost > 0
-              ? Math.round(
-                  baseCost *
-                    Math.max(
-                      0.01,
-                      keepCurrentPack ? item.conversionFactor : firstPack.factor,
-                    ),
-                )
-              : 0;
+        const targetConv = Math.max(
+          0.01,
+          keepCurrentPack ? item.conversionFactor : firstPack.factor,
+        );
+        let nextUnitCost = item.unitCost;
+        let nextDiscountPercent = item.discountPercent;
+        let nextDiscountAmount = item.discountAmount;
+        if (item.unitCost <= 0) {
+          const resolvedPricing = resolveUnitPricingForPack({
+            latestPricing: latestPricingMap.get(matchedProd.id),
+            fallbackBaseCost:
+              latestCostMap.get(matchedProd.id) ?? matchedProd.costPrice ?? 0,
+            conversionFactor: targetConv,
+          });
+          nextUnitCost = resolvedPricing.unitCost;
+          nextDiscountPercent = resolvedPricing.discountPercent;
+          nextDiscountAmount = resolvedPricing.discountAmount;
+        }
         const nextSelling =
           item.sellingPrice !== undefined && item.sellingPrice > 0
             ? item.sellingPrice
@@ -1183,7 +1218,7 @@ export function PurchasesAdminPanel({
         const { netUnitCost, lineTotal } = computePurchaseLineTotal(
           item.quantity,
           nextUnitCost,
-          item.discountAmount,
+          nextDiscountAmount,
         );
         return {
           ...item,
@@ -1193,10 +1228,10 @@ export function PurchasesAdminPanel({
           newProductBarcode: undefined,
           productName: nextName,
           unitLabel: keepCurrentPack ? item.unitLabel : firstPack.label,
-          conversionFactor: keepCurrentPack
-            ? item.conversionFactor
-            : Math.max(0.01, firstPack.factor),
+          conversionFactor: targetConv,
           unitCost: nextUnitCost,
+          discountPercent: nextDiscountPercent,
+          discountAmount: nextDiscountAmount,
           netUnitCost,
           sellingPrice: nextSelling,
           lineTotal,
@@ -1319,6 +1354,12 @@ export function PurchasesAdminPanel({
       delete next[rowIdx];
       return next;
     });
+    setDiscountPctInputMap((prev) => {
+      if (prev[rowIdx] === undefined) return prev;
+      const next = { ...prev };
+      delete next[rowIdx];
+      return next;
+    });
     setDraftItems((prev) =>
       prev.map((item, idx) => {
         if (idx !== rowIdx) return item;
@@ -1328,30 +1369,41 @@ export function PurchasesAdminPanel({
         const chosen = packOpts[packIdx] ?? packOpts[0];
         if (!chosen) return item;
         const nextConv = Math.max(0.01, chosen.factor);
-        const baseCost = latestCostMap.get(prod.id) ?? prod.costPrice ?? 0;
         const preserveManual =
           Boolean(item.manualUnitCost) && Number(item.unitCost) > 0;
-        const nextUnitCost = preserveManual
-          ? Math.max(0, Math.round(Number(item.unitCost)))
-          : baseCost > 0
-            ? Math.round(baseCost * nextConv)
-            : item.unitCost;
-        const synced = syncDiscountFromPercent(
-          nextUnitCost,
-          item.discountPercent || 0,
-        );
+        let nextUnitCost: number;
+        let nextDiscountPercent: number;
+        let nextDiscountAmount: number;
+        if (preserveManual) {
+          nextUnitCost = Math.max(0, Math.round(Number(item.unitCost)));
+          const synced =
+            item.discountAmount > 0
+              ? syncDiscountFromAmount(nextUnitCost, item.discountAmount)
+              : syncDiscountFromPercent(nextUnitCost, item.discountPercent || 0);
+          nextDiscountPercent = synced.discountPercent;
+          nextDiscountAmount = synced.discountAmount;
+        } else {
+          const resolvedPricing = resolveUnitPricingForPack({
+            latestPricing: latestPricingMap.get(prod.id),
+            fallbackBaseCost: latestCostMap.get(prod.id) ?? prod.costPrice ?? 0,
+            conversionFactor: nextConv,
+          });
+          nextUnitCost = resolvedPricing.unitCost;
+          nextDiscountPercent = resolvedPricing.discountPercent;
+          nextDiscountAmount = resolvedPricing.discountAmount;
+        }
         const { netUnitCost, lineTotal } = computePurchaseLineTotal(
           item.quantity,
           nextUnitCost,
-          synced.discountAmount,
+          nextDiscountAmount,
         );
         return {
           ...item,
           unitLabel: chosen.label,
           conversionFactor: nextConv,
           unitCost: nextUnitCost,
-          discountPercent: synced.discountPercent,
-          discountAmount: synced.discountAmount,
+          discountPercent: nextDiscountPercent,
+          discountAmount: nextDiscountAmount,
           netUnitCost,
           lineTotal,
         };
@@ -1676,10 +1728,46 @@ export function PurchasesAdminPanel({
     setQtyInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
     setConversionInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
     setDiscountPctInputMap((prev) => shiftRowIndexMapAfterRemove(prev, idx));
+    setDraggedDraftRowIdx(null);
+    setDragOverDraftRowIdx(null);
     setDraftItems((prev) => {
       const filtered = prev.filter((_, i) => i !== idx);
       return filtered.length > 0 ? filtered : [createEmptyPurchaseDraftRow()];
     });
+  };
+
+  const handleDropDraftRow = (targetIdx: number) => {
+    const fromIdx = draggedDraftRowIdx;
+    setDraggedDraftRowIdx(null);
+    setDragOverDraftRowIdx(null);
+    if (
+      fromIdx === null ||
+      fromIdx === targetIdx ||
+      fromIdx < 0 ||
+      targetIdx < 0 ||
+      fromIdx >= draftItems.length ||
+      targetIdx >= draftItems.length
+    ) {
+      return;
+    }
+    const rowCount = draftItems.length;
+    setActiveSearchRowIdx(null);
+    setRowSearchMap((prev) =>
+      remapRowIndexMapAfterReorder(prev, rowCount, fromIdx, targetIdx),
+    );
+    setCustomUomRowMap((prev) =>
+      remapRowIndexMapAfterReorder(prev, rowCount, fromIdx, targetIdx),
+    );
+    setQtyInputMap((prev) =>
+      remapRowIndexMapAfterReorder(prev, rowCount, fromIdx, targetIdx),
+    );
+    setConversionInputMap((prev) =>
+      remapRowIndexMapAfterReorder(prev, rowCount, fromIdx, targetIdx),
+    );
+    setDiscountPctInputMap((prev) =>
+      remapRowIndexMapAfterReorder(prev, rowCount, fromIdx, targetIdx),
+    );
+    setDraftItems((prev) => reorderArrayByIndex(prev, fromIdx, targetIdx));
   };
 
   const handleImportExcelFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -1815,6 +1903,9 @@ export function PurchasesAdminPanel({
     setCustomUomRowMap({});
     setQtyInputMap({});
     setConversionInputMap({});
+    setDiscountPctInputMap({});
+    setDraggedDraftRowIdx(null);
+    setDragOverDraftRowIdx(null);
     setActiveSearchRowIdx(null);
     setPendingCompletionSummary(null);
     setIsConflictModalOpen(false);
@@ -1946,6 +2037,9 @@ export function PurchasesAdminPanel({
     setCustomUomRowMap(restoredCustomUom);
     setQtyInputMap({});
     setConversionInputMap({});
+    setDiscountPctInputMap({});
+    setDraggedDraftRowIdx(null);
+    setDragOverDraftRowIdx(null);
     setDraftExtraFees(normalizeExtraFees(draft.extraFees));
     setCustomFeeLabel('');
     setCustomFeeAmount('');
@@ -2010,6 +2104,9 @@ export function PurchasesAdminPanel({
     setCustomUomRowMap({});
     setQtyInputMap({});
     setConversionInputMap({});
+    setDiscountPctInputMap({});
+    setDraggedDraftRowIdx(null);
+    setDragOverDraftRowIdx(null);
     setDraftExtraFees(hydrated.extraFees);
     setCustomFeeLabel('');
     setCustomFeeAmount('');
@@ -2161,11 +2258,15 @@ export function PurchasesAdminPanel({
     const prefilled: PurchaseOrderItem[] = checkedNeedRows.map((row) => {
       const baseLabel =
         row.product.baseUnit?.trim() || row.product.unit?.trim() || 'Cái';
-      const unitCost = Math.max(0, Math.round(row.lastImportPrice));
+      const resolvedPricing = resolveUnitPricingForPack({
+        latestPricing: latestPricingMap.get(row.product.id),
+        fallbackBaseCost: row.lastImportPrice,
+        conversionFactor: 1,
+      });
       const { netUnitCost, lineTotal } = computePurchaseLineTotal(
         row.quantity,
-        unitCost,
-        0,
+        resolvedPricing.unitCost,
+        resolvedPricing.discountAmount,
       );
       return {
         productId: row.product.id,
@@ -2175,9 +2276,9 @@ export function PurchasesAdminPanel({
         unitLabel: baseLabel,
         conversionFactor: 1,
         quantity: row.quantity,
-        unitCost,
-        discountPercent: 0,
-        discountAmount: 0,
+        unitCost: resolvedPricing.unitCost,
+        discountPercent: resolvedPricing.discountPercent,
+        discountAmount: resolvedPricing.discountAmount,
         netUnitCost,
         sellingPrice: row.product.price,
         lineTotal,
@@ -3780,7 +3881,7 @@ export function PurchasesAdminPanel({
                       <table className="w-full min-w-[1060px] text-left border-collapse text-sm">
                         <thead>
                           <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                            <th className="py-2.5 px-2 text-center w-9">#</th>
+                            <th className="py-2.5 px-2 text-center w-14">#</th>
                             <th className="py-2.5 px-2.5 w-36">Mã hàng / Mã vạch</th>
                             <th className="py-2.5 px-2.5 min-w-[230px]">Mặt hàng (gõ tên / mã hàng)</th>
                             <th className="py-2.5 px-2.5 min-w-[165px]">ĐVT &amp; Quy đổi</th>
@@ -3819,11 +3920,43 @@ export function PurchasesAdminPanel({
                               matchedProd?.unit ??
                               item.newProductBaseUnit ??
                               item.unitLabel;
+                            const oldPricing = matchedProd
+                              ? latestPricingMap.get(matchedProd.id)
+                              : undefined;
                             const oldImportCost = matchedProd
-                              ? latestCostMap.get(matchedProd.id) ??
+                              ? oldPricing?.baseNetCost ??
                                 matchedProd.costPrice ??
                                 0
                               : 0;
+                            const oldBaseGrossCost = oldPricing
+                              ? Math.round(oldPricing.baseGrossCost)
+                              : 0;
+                            const oldBaseDiscountAmt = oldPricing
+                              ? Math.round(oldPricing.baseDiscountAmount)
+                              : 0;
+                            const oldHasDiscount =
+                              Boolean(oldPricing?.hasHistory) &&
+                              oldBaseGrossCost > 0 &&
+                              (oldBaseDiscountAmt > 0 ||
+                                (oldPricing?.discountPercent ?? 0) > 0);
+                            const oldDiscountLabel = oldPricing
+                              ? oldPricing.discountPercent > 0
+                                ? `${formatVnNumber(oldPricing.discountPercent, {
+                                    maximumFractionDigits: 2,
+                                  })}%`
+                                : formatVnd(oldBaseDiscountAmt)
+                              : '';
+                            const isDraggingDraftRow =
+                              draggedDraftRowIdx === idx;
+                            const isDragOverDraftRow =
+                              dragOverDraftRowIdx === idx &&
+                              draggedDraftRowIdx !== null &&
+                              draggedDraftRowIdx !== idx;
+                            const dragOverBorderClass = isDragOverDraftRow
+                              ? draggedDraftRowIdx < idx
+                                ? 'border-b-2 border-b-blue-600 bg-blue-50/60'
+                                : 'border-t-2 border-t-blue-600 bg-blue-50/60'
+                              : '';
                             const rowConflict = draftConflictByRow.get(idx);
                             const rowBarcodeValue =
                               item.barcode ??
@@ -3834,12 +3967,49 @@ export function PurchasesAdminPanel({
                             return (
                               <tr
                                 key={`draft-row-${idx}`}
-                                className={`align-top ${
-                                  rowConflict ? 'bg-amber-50/60' : ''
-                                }`}
+                                data-testid={`purchase-draft-row-${idx}`}
+                                draggable
+                                onDragStart={(e) => {
+                                  setActiveSearchRowIdx(null);
+                                  setDraggedDraftRowIdx(idx);
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', String(idx));
+                                }}
+                                onDragOver={(e) => {
+                                  if (draggedDraftRowIdx === null) return;
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = 'move';
+                                  if (dragOverDraftRowIdx !== idx) {
+                                    setDragOverDraftRowIdx(idx);
+                                  }
+                                }}
+                                onDragLeave={() => {
+                                  if (dragOverDraftRowIdx === idx) {
+                                    setDragOverDraftRowIdx(null);
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  handleDropDraftRow(idx);
+                                }}
+                                onDragEnd={() => {
+                                  setDraggedDraftRowIdx(null);
+                                  setDragOverDraftRowIdx(null);
+                                }}
+                                className={`align-top transition-colors ${
+                                  dragOverBorderClass ||
+                                  (rowConflict ? 'bg-amber-50/60' : '')
+                                } ${isDraggingDraftRow ? 'opacity-40' : ''}`}
                               >
-                                <td className="py-2.5 px-2 text-center text-xs text-slate-500 tabular-nums pt-4">
-                                  {idx + 1}
+                                <td className="py-2.5 px-1.5 text-center text-xs text-slate-500 tabular-nums pt-3.5">
+                                  <div
+                                    title="Kéo thả để sắp xếp dòng"
+                                    aria-label={`Kéo thả sắp xếp dòng ${idx + 1}`}
+                                    className="inline-flex items-center justify-center gap-0.5 text-slate-400 hover:text-slate-700 cursor-grab active:cursor-grabbing select-none"
+                                  >
+                                    <GripVertical className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                    <span className="text-slate-500">{idx + 1}</span>
+                                  </div>
                                 </td>
                                 <td className="py-2.5 px-2.5 w-36">
                                   <div className="space-y-1.5">
@@ -4051,6 +4221,13 @@ export function PurchasesAdminPanel({
                                         {oldImportCost > 0 && (
                                           <span>
                                             · Nhập cũ: {formatVnd(oldImportCost)}
+                                            {oldHasDiscount && (
+                                              <span className="text-slate-400">
+                                                {' '}
+                                                (gốc {formatVnd(oldBaseGrossCost)} · CK{' '}
+                                                {oldDiscountLabel})
+                                              </span>
+                                            )}
                                           </span>
                                         )}
                                         {item.identityConfirmed && (
@@ -4339,6 +4516,11 @@ export function PurchasesAdminPanel({
                                         đ
                                       </span>
                                     </div>
+                                    {item.unitCost > 0 && item.discountAmount > 0 && (
+                                      <p className="text-[11px] font-mono text-emerald-700 text-right tabular-nums pr-4">
+                                        Sau CK: {formatVnd(item.netUnitCost)}
+                                      </p>
+                                    )}
                                   </div>
                                 </td>
                                 <td className="py-2.5 px-2.5 text-right font-semibold tabular-nums text-slate-900 whitespace-nowrap pt-4">
