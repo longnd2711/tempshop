@@ -8,6 +8,7 @@ import {
   Store,
   X,
 } from 'lucide-react';
+import { APP_BUILD_TIME } from '../utils/buildInfo';
 import type {
   AdminTab,
   AdminUser,
@@ -371,6 +372,11 @@ export function Header({
                   </button>
                 )}
               </div>
+              {onSignOut && (
+                <p className="text-[11px] font-mono text-slate-400 text-right tabular-nums select-none">
+                  {APP_BUILD_TIME}
+                </p>
+              )}
             </div>
           ) : (
             <ul className="divide-y divide-slate-100">

@@ -124,7 +124,7 @@ export async function processExpiredPosTab(params: {
           )
         : undefined);
 
-    const resolvedPhone = cleanPhone || cleanName;
+    const resolvedPhone = cleanPhone;
     const resolvedName = cleanName || resolvedPhone;
 
     const customerRes = await upsertPosCustomerInSupabase({

@@ -1,5 +1,6 @@
 import { ClipboardList, LogOut } from 'lucide-react';
 import type { ShopSettings } from '../types/shop';
+import { APP_BUILD_TIME } from '../utils/buildInfo';
 import { DEFAULT_SHOP_SETTINGS } from '../utils/shopSettings';
 
 interface FooterProps {
@@ -33,14 +34,19 @@ export function Footer({
 
         <div className="flex items-center shrink-0">
           {isAuthenticated ? (
-            <button
-              type="button"
-              onClick={onSignOut}
-              className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 py-2 text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
-            >
-              <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Đăng xuất</span>
-            </button>
+            <div className="flex flex-col items-start sm:items-end gap-1">
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 py-2 text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+              >
+                <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Đăng xuất</span>
+              </button>
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums select-none">
+                {APP_BUILD_TIME}
+              </span>
+            </div>
           ) : (
             <a
               href="#/admin"

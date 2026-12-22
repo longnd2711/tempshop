@@ -21,6 +21,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { BulkOrderAction } from '../lib/supabaseOrders';
+import { APP_BUILD_TIME } from '../utils/buildInfo';
 import type {
   AdminTab,
   AdminUser,
@@ -698,14 +699,19 @@ export function AdminPortal({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void onSignOut()}
-            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[40px] px-4 py-2 text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
-          >
-            <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Đăng xuất</span>
-          </button>
+          <div className="flex flex-col items-start sm:items-end gap-1 shrink-0 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => void onSignOut()}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[40px] px-4 py-2 text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Đăng xuất</span>
+            </button>
+            <span className="text-[11px] font-mono text-slate-400 tabular-nums select-none">
+              {APP_BUILD_TIME}
+            </span>
+          </div>
         </div>
 
         <nav

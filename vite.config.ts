@@ -4,9 +4,29 @@ import fs from 'fs';
 import path from 'path';
 import { defineConfig } from 'vite';
 
+function formatBuildTime(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const month = parts.find((p) => p.type === 'month')?.value ?? '00';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '00';
+  const rawHour = parts.find((p) => p.type === 'hour')?.value ?? '00';
+  const hour = rawHour === '24' ? '00' : rawHour;
+  const minute = parts.find((p) => p.type === 'minute')?.value ?? '00';
+  return `${month}${day} ${hour}:${minute}`;
+}
+
 export default defineConfig(({ command }) => {
   return {
     base: command === 'build' ? process.env.VITE_BASE_PATH || './' : '/',
+    define: {
+      __APP_BUILD_TIME__: JSON.stringify(formatBuildTime(new Date())),
+    },
     plugins: [
       react(),
       tailwindcss(),
