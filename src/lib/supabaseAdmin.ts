@@ -425,6 +425,12 @@ export async function upsertAdminCustomer(
             'Cần chạy script db_creat/upgrade_schema_13.sql trong Supabase SQL Editor để cho phép lưu nhiều khách hàng chưa có số điện thoại.',
         };
       }
+      if (error && /uq_customers_nonempty_full_name/i.test(error.message)) {
+        return {
+          errorMessage:
+            'Tên khách hàng này đã tồn tại (không phân biệt chữ hoa/thường và dấu cách thừa). Vui lòng chọn khách cũ hoặc đặt tên khác để phân biệt.',
+        };
+      }
       return { errorMessage: error?.message ?? 'Không thể lưu thông tin khách hàng.' };
     }
     return {
@@ -577,6 +583,12 @@ export async function upsertPosCustomerInSupabase(input: {
             'Cần chạy script db_creat/upgrade_schema_13.sql trong Supabase SQL Editor để cho phép tạo nhiều khách hàng POS mới chưa có SĐT.',
         };
       }
+      if (error && /uq_customers_nonempty_full_name/i.test(error.message)) {
+        return {
+          errorMessage:
+            'Tên khách hàng này đã tồn tại trong danh sách khách hàng. Vui lòng chọn khách cũ hoặc đổi tên khác để phân biệt.',
+        };
+      }
       return {
         errorMessage: error?.message ?? 'Không thể lưu khách hàng mới.',
       };
@@ -699,6 +711,12 @@ export async function mergeCustomersInSupabase(input: {
     });
 
     if (error) {
+      if (/uq_customers_nonempty_full_name/i.test(error.message)) {
+        return {
+          errorMessage:
+            'Tên khách hàng sau khi gộp đã trùng với một khách hàng khác. Vui lòng chọn tên khác hoặc gộp luôn khách hàng đó.',
+        };
+      }
       return {
         errorMessage: /merge_customers|function|schema cache/i.test(error.message)
           ? 'Chưa có hàm gộp khách hàng merge_customers trên Supabase. Vui lòng chạy script db_creat/upgrade_schema_06.sql trong Supabase SQL Editor.'

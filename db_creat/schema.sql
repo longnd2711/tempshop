@@ -486,8 +486,19 @@ CREATE TABLE public.customers (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE OR REPLACE FUNCTION public.normalize_customer_full_name(p_name TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+AS $$
+    SELECT LOWER(REGEXP_REPLACE(TRIM(COALESCE(p_name, '')), '\s+', ' ', 'g'));
+$$;
+
 CREATE INDEX idx_customers_phone ON public.customers(phone);
 CREATE UNIQUE INDEX uq_customers_nonempty_phone ON public.customers(phone) WHERE phone <> '';
+CREATE UNIQUE INDEX uq_customers_nonempty_full_name
+    ON public.customers (public.normalize_customer_full_name(full_name))
+    WHERE public.normalize_customer_full_name(full_name) NOT IN ('', 'khách lẻ', 'khách sỉ');
 CREATE INDEX idx_customers_phone_tokens
     ON public.customers USING GIN (public.customer_phone_tokens(phone))
     WHERE phone <> '';
